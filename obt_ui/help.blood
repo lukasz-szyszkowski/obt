@@ -167,8 +167,9 @@ priv fn App.help_lines(app: App, width: u64) -> Vec<Line> {
 }
 
 /// Lines of text a help window has room for on a screen of `height` lines.
+/// Lines of help in a window that leaves the header in sight.
 priv fn help_room(height: u64) -> u64 {
-    if height > 5 { height - 4 } else { 1 }
+    if height > 6 { height - 5 } else { 1 }
 }
 
 pub fn App.help_draw(app: App, mut screen: Vec<Line>) {

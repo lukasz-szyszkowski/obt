@@ -78,7 +78,7 @@ test "a sign narrows the search to one kind" {
     let agents = pal_found(mut app, "@")
     assert agents.len() == 3 && agents[0] == "@ Tester"
     assert std.text.join(pal_found(mut app, "#"), ",") == "# Launch room"
-    assert std.text.join(pal_found(mut app, "/"), ",") == "/ Fix flaky deploy"
+    assert std.text.join(pal_found(mut app, "/"), ",") == "/ Main,+ New thread with Tester,/ Fix flaky deploy"
     assert std.text.join(pal_found(mut app, ":"), ",") == ": vps-frankfurt,: home"
     for it in pal_found(mut app, ">") { assert it.starts_with("> ") }
     assert std.text.join(pal_found(mut app, ":ho"), ",") == ": home"

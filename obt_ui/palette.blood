@@ -139,10 +139,11 @@ fn recent_key(chat: obt_model.ChatRef) -> str {
     if chat.is_agent() { "@${chat.owner_id}" } else { "#${chat.owner_id}" }
 }
 
-priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, mark: str) -> str {
+/// `exact`: what waits in the threads of a main conversation does not count.
+priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, mark: str, exact: bool) -> str {
     let permit = false
     let question = false
-    if chat.is_main() {
+    if chat.is_main() && !exact {
         let (p, q) = app.asking(chat)
         permit = p
         question = q
@@ -162,7 +163,7 @@ priv fn App.where_it_is(app: App, owner_id: str) -> str {
 priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
     for a in app.agents {
         let chat = obt_model.ChatRef.main(a.id)
-        let it = item(.Agents, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "@"), a.name)
+        let it = item(.Agents, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "@", false), a.name)
         it.detail = app.where_it_is(a.id)
         it.also = it.detail.clone()
         it.words = a.title.clone()
@@ -172,7 +173,7 @@ priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
     for c in app.channels {
         if c.archived || !c.parent_id.is_empty() { continue }
         let chat = obt_model.ChatRef.channel(c.id)
-        let it = item(.Channels, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "#"), c.name)
+        let it = item(.Channels, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "#", false), c.name)
         it.detail = app.where_it_is(c.id)
         it.also = it.detail.clone()
         it.words = c.title.clone()
@@ -183,7 +184,7 @@ priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
 
 priv fn App.thread_item(app: App, chat: obt_model.ChatRef, title: str, updated_at: str, mut out: Vec<PaletteItem>) {
     let name = if title.is_empty() { "Thread" } else { title.clone() }
-    let it = item(.Threads, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "/"), name)
+    let it = item(.Threads, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "/", true), name)
     it.detail = app.owner_label(chat)
     it.also = it.detail.clone()
     it.updated_at = updated_at.clone()
@@ -199,12 +200,32 @@ priv fn App.threads_of(app: App, owner: obt_model.ChatRef, mut out: Vec<PaletteI
     }
 }
 
-priv fn App.thread_items(app: App, mut out: Vec<PaletteItem>) {
-    for a in app.agents { app.threads_of(obt_model.ChatRef.main(a.id), mut out) }
+/// The conversations of the agent or channel on screen: the main one, its threads, a new one.
+priv fn App.own_threads(app: App, mut out: Vec<PaletteItem>) {
+    if app.current.owner_id.is_empty() { return }
+    let root = app.current.root()
+    app.thread_item(root, "Main", "", mut out)
+    app.threads_of(root, mut out)
+    if !app.available(.NewThread) { return }
+    let spec = app.spec_of(.NewThread)
+    let it = item(.Threads, ">${spec.id}", .NewThread, "+", spec.title)
+    it.right = spec.keys.clone()
+    it.words = spec.words.clone()
+    out.push(move it)
+}
+
+/// `own`: the list of threads alone, which starts with those of the chat on screen.
+priv fn App.thread_items(app: App, own: bool, mut out: Vec<PaletteItem>) {
+    if own { app.own_threads(mut out) }
+    for a in app.agents {
+        let owner = obt_model.ChatRef.main(a.id)
+        if !own || !owner.same_owner(app.current) { app.threads_of(owner, mut out) }
+    }
     for c in app.channels {
         if c.archived { continue }
         if c.parent_id.is_empty() {
-            app.threads_of(obt_model.ChatRef.channel(c.id), mut out)
+            let owner = obt_model.ChatRef.channel(c.id)
+            if !own || !owner.same_owner(app.current) { app.threads_of(owner, mut out) }
             continue
         }
         // A thread of a channel that only the list of channels knows about.
@@ -301,7 +322,7 @@ priv fn App.all_items(app: App, scope: Scope, servers_window: bool) -> Vec<Palet
     let all = scope == .All
     if all || scope == .Agents || scope == .Channels { app.chat_items(mut out) }
     if all || scope == .Servers { app.server_items(servers_window, mut out) }
-    if all || scope == .Threads { app.thread_items(mut out) }
+    if all || scope == .Threads { app.thread_items(!all, mut out) }
     if all { app.folder_items(mut out) }
     if all || scope == .Actions { app.action_items(mut out) }
     out
@@ -433,7 +454,7 @@ fn App.matches(app: App) -> Vec<PaletteItem> {
     if needle.is_empty() {
         // One kind: the recent choices first, the rest as the host orders them.
         let chosen: Vec<str> = []
-        if scope != .Servers {
+        if scope != .Servers && scope != .Threads {
             for key in app.palette.recent {
                 for x in all {
                     if x.kind != scope || x.key != key { continue }

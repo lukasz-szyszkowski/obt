@@ -50,6 +50,7 @@ priv fn step(text: str, st: St, move act: Act) -> Span {
 
 /// The path with its marks and the state, as wide as it comes out.
 priv fn App.header_parts(app: App, p: Path, narrow: bool, permit: bool) -> (Line, Line) {
+    let roomy = !p.state.is_empty()
     let more = if narrow { "" } else { " ▾" }
     let left = blank()
     left.add(" ", St {})
@@ -76,7 +77,7 @@ priv fn App.header_parts(app: App, p: Path, narrow: bool, permit: bool) -> (Line
     }
     if !p.waiting.is_empty() {
         right.spans.push(step("${if permit { "!" } else { "?" }} ${p.waiting}", St { ink: .Warn, bold: true }, .NextWaiting))
-        right.add(if narrow { "  " } else { "   " }, St {})
+        right.add(if roomy { "   " } else { "  " }, St {})
     }
     match app.link {
         .Online => right.add(if p.state.is_empty() { "●" } else { "● ${p.state}" }, St { ink: .Ok }),

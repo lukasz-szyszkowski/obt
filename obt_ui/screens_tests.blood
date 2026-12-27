@@ -1,0 +1,335 @@
+namespace obt_ui
+
+// Whole screens of the mock-ups in DESIGN.md, and that nothing on them is for the mouse alone.
+
+priv fn screen_line(screen: str, needle: str) -> str {
+    for l in screen.lines() {
+        if l.contains(needle) { return l.clone() }
+    }
+    ""
+}
+
+priv fn screen_row(screen: str, at: u64) -> str {
+    let n: u64 = 0
+    for l in screen.lines() {
+        if n == at { return l.clone() }
+        n += 1
+    }
+    ""
+}
+
+/// Every row is as wide as the window or shorter, and the frame of a window is closed.
+priv fn whole(screen: str, cols: u64) -> bool {
+    for l in screen.lines() {
+        if ui.tokens.str_width_with(l, .Unicode) > cols { return false }
+        if l.contains("╭") != l.contains("╮") || l.contains("╰") != l.contains("╯") { return false }
+    }
+    true
+}
+
+/// The conversation of the mock-ups: an answer with steps and code, and an approval that waits.
+priv fn mock_talk() -> App {
+    let app = tree_demo()
+    app.apply(.Supports(tree_features()))
+    let first = msg("u1", .User, "Deploy fails every third run. Find out why.")
+    let second = msg("r1", .Assistant, "The health check starts before the migration ends. I moved it after the migration and added a retry.\n\n```diff\n+wait_for_migration 60\n curl -fsS localhost:8080/health\n```")
+    let third = msg("u2", .User, "Good. Make a clean release build.")
+    app.apply(.PageLoaded(obt_model.Page { chat: tree_side("release", "flaky"), active_turn_id: "t7", revision: 1, messages: [first, second, third], older_cursor: "", older: false, turn_age_ms: 72_000 }))
+    let _ = app.take_commands()
+    app
+}
+
+/// The channel of the mock-ups: three at work, a fourth asks for an approval.
+priv fn mock_channel() -> App {
+    let app = crew()
+    app.apply(.Supports(tree_features()))
+    app.apply(crew_page(1, [crew_said("m1", 1, "", "Draft the launch page."), crew_said("m2", 2, "scout", "Both start at 12 EUR."), crew_said("m3", 3, "copy", "First draft in a minute.")]))
+    app.apply(crew_running(["copy", "scout", "banner", "log"]))
+    let ask = obt_model.Approval { request_id: "\"k1\"", chat: crew_room(), agent_id: "log", kind: "command", command: "make release-notes", cwd: "/srv/project", reason: "", detail: "" }
+    app.apply(.ApprovalAsked(ask))
+    let _ = app.take_commands()
+    app
+}
+
+test "the conversation of the 160x50 mock-up" {
+    let t = tui.TestApp.new<u8>(160, 50)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    assert whole(s, 160)
+    let head = screen_row(s, 0)
+    assert head.starts_with(" vps-frankfurt ▾ › Release Helper Sonnet ▾ › Fix flaky deploy ▾")
+    assert head.contains("2 waiting   ● online")
+    assert s.contains("SERVERS") && s.contains("WAITING FOR YOU") && s.contains("▾ Operations")
+    assert s.contains("[ Copy code ]")
+    assert screen_line(s, "Approval").contains("1 of 1")
+    assert s.contains("$ make release")
+    assert screen_line(s, "Allow once").contains("[ Allow once  Ctrl+Y ]   [ Deny  Ctrl+N ]")
+    assert screen_line(s, "Waiting for your approval").contains("[ Stop ]")
+    assert screen_line(s, "› Message Release Helper Sonnet").contains("model-x")
+    let foot = screen_row(s, 49)
+    assert foot.starts_with(" Ctrl+Y allow · Ctrl+N deny") && foot.contains("Ctrl+P commands · F1 help")
+}
+
+test "the conversation of the 100x30 mock-up" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    assert whole(s, 100)
+    let head = screen_row(s, 0)
+    assert head.contains("vps-frankfurt ▾ › Release Helper Sonnet ▾ › Fix flaky deploy ▾") && head.contains("! 2 waiting   ● online")
+    assert !s.contains("SERVERS") && s.contains("› Filter…")
+    assert s.contains("[ Allow once  Ctrl+Y ]   [ Deny  Ctrl+N ]")
+    assert screen_row(s, 29).contains("Ctrl+Y allow · Ctrl+N deny")
+}
+
+test "the conversation of the 80x24 mock-up has the whole width" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    assert whole(s, 80) && !s.contains("Filter…")
+    let head = screen_row(s, 0)
+    // The name of the agent keeps its end, which tells it from the others.
+    assert head.starts_with(" ≡ ") && head.contains("Fix flaky") && head.contains("! 2") && head.contains("●")
+    assert s.contains("╭─ ! Approval · 1 of 1")
+    assert s.contains("Waiting for your approval")
+    let _ = ctrl(mut app, 'l')
+    let list = draw(mut t, mut app)
+    assert whole(list, 80) && list.contains("WAITING FOR YOU") && !list.contains("› Message")
+    assert screen_row(list, 0).starts_with(" ≡ ")
+    assert screen_row(list, 23).contains("Esc close")
+}
+
+test "the conversation of the 60x15 mock-up keeps the command, the buttons and the box" {
+    let t = tui.TestApp.new<u8>(60, 15)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    assert whole(s, 60) && !s.contains("╭")
+    assert screen_row(s, 0).contains("! 2") && screen_row(s, 0).contains("●")
+    assert s.contains("! Approval · 1 of 1") && s.contains("$ make release")
+    assert s.contains("[ Allow once  Ctrl+Y ]   [ Deny  Ctrl+N ]")
+    assert screen_line(s, "Waiting for").contains("[ Stop ]")
+    assert screen_row(s, 13).contains("› Message")
+    let _ = ctrl(mut app, 'l')
+    let list = draw(mut t, mut app)
+    assert list.contains("Release Helper Sonnet") && list.contains("Invoice Checker Flash")
+    assert screen_row(list, 14).contains("Esc close")
+}
+
+test "the channel of the 100x30 mock-up says who works, for how long and who waits" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_channel()
+    let s = draw(mut t, mut app)
+    assert whole(s, 100)
+    assert screen_row(s, 0).contains("# Launch room ▾ › Main ▾") && screen_row(s, 0).contains("6 members   ! 1 waiting   ● online")
+    assert s.contains("! Approval · Łódź [test] Bot · 1 of 1")
+    assert screen_line(s, "4 working").contains("[ Stop all ]")
+    for name in ["Copy Helper Sonnet", "Market Scout Flash", "Banner Maker Sonnet"] { assert screen_line(s, "⠋ $name").contains("[ Stop ]") || s.contains("[ Stop ]") }
+    assert s.contains("needs your approval")
+    assert screen_line(s, "› Message Launch room").contains("To: lead decides")
+    assert screen_row(s, 29).contains("Esc ×2 stop")
+}
+
+test "a channel at 80x24 and 60x15: the names under @ lie above the bar" {
+    for size in [Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = mock_channel()
+        app.apply(.InputResolved(crew_room(), "\"k1\""))
+        let _ = draw(mut t, mut app)
+        type_text(mut app, "@cop")
+        let s = draw(mut t, mut app)
+        assert whole(s, size.cols.to_u64())
+        assert row_of(s, "Send to") < row_of(s, "4 working") && row_of(s, "4 working") < row_of(s, "› @cop")
+        assert s.contains("Copy Helper Sonnet") && s.contains("Copy Helper Flash")
+        assert screen_row(s, 0).contains("Launch room")
+    }
+}
+
+test "the palette lies in the upper part, on a narrow screen over its whole width" {
+    for size in [Size { cols: 160, rows: 50 }, Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = mock_talk()
+        let _ = draw(mut t, mut app)
+        let _ = ctrl(mut app, 'p')
+        let s = draw(mut t, mut app)
+        assert whole(s, size.cols.to_u64())
+        assert s.contains("WAITING FOR YOU") && s.contains("Fix flaky deploy")
+        assert row_of(s, "╭") < size.rows.to_u64() / 3
+        assert screen_line(s, "Enter run").contains("↑↓")
+        // The header stays, so that it is still known where one is.
+        assert screen_row(s, 0).contains("vps")
+        type_text(mut app, "turn mouse")
+        assert draw(mut t, mut app).contains("▌> Turn mouse off")
+    }
+}
+
+test "the windows fit every size and close with a click beside them" {
+    for size in [Size { cols: 160, rows: 50 }, Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        let acts: Vec<Act> = [.Palette(.Servers), .Palette(.Threads), .Help, .Members, .Stop, .Menu(.Chat(crew_room()))]
+        for act in acts {
+            let t = tui.TestApp.new<u8>(size.cols, size.rows)
+            let app = mock_channel()
+            let _ = draw(mut t, mut app)
+            let _ = app.perform(act.clone())
+            assert app.window_open()
+            let s = draw(mut t, mut app)
+            for l in s.lines() { assert ui.tokens.str_width_with(l, .Unicode) <= size.cols.to_u64() }
+            // The header stays in sight.
+            assert screen_row(s, 0).contains("Launch room")
+            assert s.contains("╭─") && screen_row(s, size.rows.to_u64() - 1).contains("Esc close")
+            let _ = hand(mut app, terminal.MOUSE_PRESS, (0, 0))
+            let _ = hand(mut app, terminal.MOUSE_RELEASE, (0, 0))
+            assert !app.window_open()
+        }
+    }
+}
+
+test "a window too small for the program says what is needed" {
+    let t = tui.TestApp.new<u8>(39, 9)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    assert s.contains("40x10")
+    assert !s.contains("Allow once")
+    // An approval that is not on screen cannot be given.
+    app.set_now(app.now_ms + 5000)
+    let _ = ctrl(mut app, 'y')
+    assert !has(sent_commands(mut app), "approval")
+}
+
+test "a long path in the header is cut from the thread on, never the signs" {
+    let app = mock_talk()
+    for cols in 40..=160u64 {
+        app.layout.cols = cols
+        let row = app.header_row(cols)
+        assert row.cols(app.wm) == cols
+        let text = row.plain()
+        assert text.contains("! 2") && text.contains("●")
+    }
+    app.apply(.Offline("gone", 8))
+    for cols in 40..=160u64 {
+        let text = app.header_row(cols).plain()
+        assert text.contains("○ offline") && text.contains("! 2")
+    }
+    assert app.header_row(160).plain().contains("offline · retry in 8 s")
+    app.set_now(app.now_ms + 3000)
+    assert app.header_row(160).plain().contains("retry in 5 s")
+    app.set_now(app.now_ms + 6000)
+    assert app.header_row(160).plain().contains("offline · retrying…")
+}
+
+// ---- nothing for the mouse alone ----
+
+/// How the keyboard does what the action does. A new action does not compile without an answer.
+priv fn by_keyboard(app: App, act: Act) -> bool {
+    match act {
+        // Keys of the program or an entry in the palette.
+        .Palette(_) | .MarkAllRead | .Members | .StopTask(_) | .StopAll | .NewThread | .RenameThread | .ArchiveThread
+        | .ShowArchived | .NextWaiting | .PrevChat | .NextChat | .ToggleSidebar | .WiderSidebar | .NarrowerSidebar | .Stop
+        | .Queue | .Reconnect | .ScrollStart | .ScrollEnd | .CopyReply | .CopyCode | .Redo | .ToggleMouse | .SetTheme(_) | .SignOut
+        | .MarkRead(_) | .Pin(_) | .Unpin(_) | .MoveToFolder(_) => in_registry(app, act),
+        .List | .Undo | .Help | .Quit | .Close | .Allow | .Deny => !keys_of(act).is_empty(),
+        // Enter on their row of the list, or the palette.
+        .OpenChat(chat) => in_list(app, act) || app.owner_label(chat) != "agent",
+        .SelectServer(_) => in_registry(app, .Palette(.Servers)),
+        .ToggleThreads(_) | .MoreThreads(_) | .ToggleFolder(_) | .RestoreThread(_) => in_list(app, act),
+        // Alt+Enter on the row, F2 on a folder, entries of the menu.
+        .Menu(_) | .RenameFolder(_) | .NewFolder(_) => true,
+        // Enter in the list of names, in a window, on a message; digits on a question.
+        .PickMention(_) | .Row(_) | .Expand(_) | .CopyText(_) | .Choose(_) | .SendAnswer | .QuestionBack | .CancelQueued(_) => true,
+        // The palette copies the last block; a block further up is taken by its message.
+        .CopyBlock(_, _) => in_registry(app, .CopyCode),
+        // PgUp and PgDn in the list.
+        .ListPage(_) => true,
+        // Does nothing.
+        .Surface => true,
+    }
+}
+
+priv fn in_registry(app: App, act: Act) -> bool {
+    if !keys_of(act).is_empty() { return true }
+    for s in app.actions() {
+        if s.act == act { return true }
+        // The bar stops the only one at work by its task, the palette by "stop".
+        if act is .StopTask(_) && s.act is .StopAll { return true }
+    }
+    false
+}
+
+priv fn in_list(app: App, act: Act) -> bool {
+    for r in app.tree_rows() {
+        if r.act == act { return true }
+        if act is .ToggleThreads(chat) && r.act == Act.OpenChat(chat.clone()) { return true }
+    }
+    false
+}
+
+/// What a click would do in each cell of the frame, each action once.
+priv fn all_clicks(mut app: App, cols: u16, rows: u16) -> Vec<Act> {
+    let out: Vec<Act> = []
+    for y in 0..rows.to_u64() {
+        for x in 0..cols.to_u64() {
+            app.now_ms += 1000
+            let _ = app.mouse.event(MouseIn { kind: terminal.MOUSE_PRESS, button: 0, col: x, row: y, mods: 0 }, app.now_ms)
+            if app.mouse.event(MouseIn { kind: terminal.MOUSE_RELEASE, button: 0, col: x, row: y, mods: 0 }, app.now_ms) is .Click(act) {
+                if !out.contains(act) { out.push(act.clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "whatever can be clicked has a key or an entry in the palette" {
+    for size in [Size { cols: 160, rows: 50 }, Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        for scene in 0..6u64 {
+            let t = tui.TestApp.new<u8>(size.cols, size.rows)
+            let app = if scene % 2 == 0 { mock_talk() } else { mock_channel() }
+            let _ = draw(mut t, mut app)
+            if scene == 2 || scene == 3 { let _ = ctrl(mut app, 'l') }
+            if scene == 4 { app.apply(.Offline("gone", 5)) }
+            if scene == 5 { let _ = app.perform(.Members) }
+            let _ = draw(mut t, mut app)
+            let acts = all_clicks(mut app, size.cols, size.rows)
+            assert acts.len() > 3
+            for act in acts { assert by_keyboard(app, act) }
+        }
+    }
+}
+
+/// Clicks a word of the last row.
+priv fn click_foot(mut t: tui.TestApp<u8>, mut app: App, needle: str) {
+    let s = draw(mut t, mut app)
+    app.set_now(app.now_ms + 1000)
+    let at = spot(screen_row(s, 29), needle)
+    let _ = hand(mut app, terminal.MOUSE_PRESS, (at.0, 29))
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (at.0, 29))
+}
+
+test "the hints of the footer do what they say when clicked" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_channel()
+    click_foot(mut t, mut app, "Ctrl+P commands")
+    assert app.panel == .Palette
+    click_foot(mut t, mut app, "Esc close")
+    assert app.panel == .None
+    click_foot(mut t, mut app, "F1 help")
+    assert app.panel == .Help
+    click_foot(mut t, mut app, "Esc close")
+    assert app.panel == .None
+}
+
+test "the threads of the chat on screen come first, with the main one and a new one" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_talk()
+    let s = draw(mut t, mut app)
+    let at = spot(s, "Fix flaky deploy ▾")
+    let _ = hand(mut app, terminal.MOUSE_PRESS, at)
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
+    assert app.panel == .Palette
+    let found = pal_found(mut app, "")
+    assert found[0] == "/ Main" && found.contains("! Fix flaky deploy")
+    assert found[8] == "+ New thread with Release Helper Sonnet" && found[9] == "/ Banner sizes"
+    // An agent without threads still offers one.
+    let none = online()
+    none.apply(.Supports(tree_features()))
+    let _ = none.perform(.Palette(.Threads))
+    assert pal_found(mut none, "").len() == 2
+}

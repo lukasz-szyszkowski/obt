@@ -48,7 +48,7 @@ pub struct App {
     pub restoring: bool
     pub agents: Vec<obt_model.Agent>
     pub channels: Vec<obt_model.Channel>
-    // Tasks by `ChatRef.owner_key` of the channel.
+    // Tasks by `tasks_key` of the channel or of its thread.
     pub tasks: Map<str, Vec<obt_model.ChannelTask>>
     pub folders: obt_model.FolderLayout
     pub pins: obt_model.PinSet
@@ -520,7 +520,7 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
         .ChannelTasks(chat, list) => {
             let safe: Vec<obt_model.ChannelTask> = []
             for t in move list { safe.push(clean_task(t)) }
-            app.tasks.insert(chat.owner_key(), move safe)
+            app.tasks.insert(tasks_key(chat), move safe)
         },
         .Folders(layout) => {
             app.folders = clean_folders(layout)

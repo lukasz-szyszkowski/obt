@@ -371,7 +371,7 @@ fn App.available(app: App, act: Act) -> bool {
             .Servers => app.servers.len() > 0,
             .Agents => app.agents.len() > 0,
             .Channels => app.features.channels && app.channels.len() > 0,
-            .Threads => (app.features.threads || app.features.channel_threads) && app.threads.len() > 0,
+            .Threads => here && (app.features.threads || app.features.channel_threads),
             _ => true,
         },
         .Menu(_) => here,

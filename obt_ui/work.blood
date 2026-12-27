@@ -52,10 +52,13 @@ priv fn unfinished(t: obt_model.ChannelTask) -> bool {
     t.state == .Queued || t.state == .Running || t.state == .Waiting
 }
 
+/// A thread of a channel has work of its own.
+fn tasks_key(chat: obt_model.ChatRef) -> str { "${chat.owner_key()}/${chat.thread_id}" }
+
 /// Tasks of a channel that are not finished and not stopped.
 pub fn App.active_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
     let out: Vec<obt_model.ChannelTask> = []
-    let tasks = try { app.tasks.get(chat.owner_key())? } catch { std.NotFound { .. } => return out }
+    let tasks = try { app.tasks.get(tasks_key(chat))? } catch { std.NotFound { .. } => return out }
     for t in tasks {
         if unfinished(t) { out.push(t.clone()) }
     }
@@ -63,7 +66,7 @@ pub fn App.active_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.Chan
 }
 
 priv fn App.all_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
-    app.tasks.get(chat.owner_key()) ?? []
+    app.tasks.get(tasks_key(chat)) ?? []
 }
 
 /// Whether a request of the agent waits for the user in this channel, and whether it is an approval.
@@ -137,7 +140,7 @@ priv fn App.last_said(app: App, chat: obt_model.ChatRef) -> str {
 
 /// Remembers who works now and who just stopped.
 priv fn App.work_sync(mut app: App, chat: obt_model.ChatRef) {
-    let owner = chat.owner_key()
+    let owner = tasks_key(chat)
     let busy = app.busy_rows(chat)
     let tasks = app.all_tasks(chat)
     let mark = app.last_said(chat)
@@ -199,7 +202,7 @@ priv fn App.nothing_said_since(app: App, chat: obt_model.ChatRef, request_messag
 
 /// The rows of the bar: by the start of the work, whoever waits for the user last.
 priv fn App.work_list(app: App, chat: obt_model.ChatRef) -> Vec<WorkRow> {
-    let owner = chat.owner_key()
+    let owner = tasks_key(chat)
     let busy = app.busy_rows(chat)
     let tasks = app.all_tasks(chat)
     let rows: Vec<WorkRow> = []
@@ -417,7 +420,7 @@ priv fn right_button(mut l: Line, label: str, move act: Act, width: u64, wm: ui.
 priv fn App.bar_line(app: App, chat: obt_model.ChatRef, r: WorkRow, name_w: u64, width: u64, lead: bool) -> Line {
     let (mark, st) = work_mark(app, r.kind)
     let l = line("$mark ", st)
-    let name = span(padded(app, app.worker_name(r.agent_id), name_w), St {})
+    let name = span(padded(app, app.name_fit(app.worker_name(r.agent_id), name_w), name_w), St {})
     if !r.agent_id.is_empty() { name.hit = .Some(Act.OpenChat(obt_model.ChatRef.main(r.agent_id))) }
     l.spans.push(move name)
     l.add("  ", St {})
@@ -479,7 +482,7 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
     // One clock for the times and the marks; no clock when nobody works.
     if ticking && app.link == .Online && !app.covered() { app.redraw_at(app.now_ms + 1000) }
     for s in app.work.seen {
-        if s.owner == chat.owner_key() && s.ended_ms != 0 && app.now_ms < s.ended_ms + DONE_MS { app.redraw_at(s.ended_ms + DONE_MS) }
+        if s.owner == tasks_key(chat) && s.ended_ms != 0 && app.now_ms < s.ended_ms + DONE_MS { app.redraw_at(s.ended_ms + DONE_MS) }
     }
 
     let lead = app.channel_of(chat) is .Some(ch) && !app.channels[ch].lead_agent_id.is_empty()
@@ -601,7 +604,17 @@ priv fn App.member_rows(app: App, inner: u64, room: u64, mut marked: u64) -> Vec
         role_w = std.num.max<u64>(role_w, ui.tokens.str_width_with(m.role, app.wm))
     }
     name_w = std.num.min<u64>(name_w, if inner > 24 { inner / 2 } else { inner })
-    role_w = std.num.min<u64>(role_w, 16)
+    // The state is never cut, so the roles take what it leaves.
+    let states: Vec<str> = []
+    let state_w: u64 = 0
+    for m in members {
+        let (state, _) = app.member_state(chat, m.id)
+        if m.id == lead { state = if state.is_empty() { "lead" } else { "lead · $state" } }
+        state_w = std.num.max<u64>(state_w, ui.tokens.str_width_with(state, app.wm))
+        states.push(move state)
+    }
+    let whole_w = std.num.min<u64>(role_w, 24)
+    role_w = std.num.min<u64>(whole_w, inner.saturating_sub(name_w + state_w + 7))
     let pick = if members.len() == 0 { 0 } else { std.num.min<u64>(app.work.pick, members.len() - 1) }
     let from = window_start(members.len(), room, pick)
     let body: Vec<Line> = []
@@ -610,13 +623,10 @@ priv fn App.member_rows(app: App, inner: u64, room: u64, mut marked: u64) -> Vec
         let on = i == pick
         if on { marked = body.len() }
         let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
-        l.add(padded(app, members[i].name, name_w), St {})
-        let (state, _) = app.member_state(chat, members[i].id)
-        if members[i].id == lead { state = if state.is_empty() { "lead" } else { "lead · $state" } }
+        l.add(padded(app, app.name_fit(members[i].name, name_w), name_w), St {})
+        if role_w > 0 && (role_w >= 12 || role_w == whole_w) { l.add("  ${padded(app, members[i].role, role_w)}", dim()) }
+        let state = states[i].clone()
         let used = l.cols(app.wm)
-        let tail = ui.tokens.str_width_with(state, app.wm)
-        if role_w > 0 && inner >= used + 2 + role_w + 3 + tail { l.add("  ${padded(app, members[i].role, role_w)}", dim()) }
-        used = l.cols(app.wm)
         if !state.is_empty() && inner > used + 5 { l.add(app.cut("  $state", inner - used - 1), dim()) }
         for k in 0..l.spans.len() { l.spans[k].hit = .Some(.Row(i)) }
         body.push(move l)
