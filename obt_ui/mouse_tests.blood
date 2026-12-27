@@ -31,3 +31,152 @@ test "turning the mouse off tells the terminal once" {
     assert app.mouse.switch_bytes().is_none()
     assert app.mouse.event(MouseIn { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, 0) is .Nothing
 }
+
+priv fn report(mut m: Mouse, kind: u8, button: u8, col: u64, row: u64) -> Gesture {
+    m.event(MouseIn { kind, button, col, row, mods: 0 }, 10_000)
+}
+
+priv fn button(text: str, move act: Act) -> Span {
+    Span { text: text.clone(), st: St {}, hit: .Some(act) }
+}
+
+/// A list 30 columns wide with one row, a header and two buttons on the same line.
+priv fn plot() -> (Mouse, Vec<Line>) {
+    let m = Mouse.new()
+    m.region(.Chat, Rect { x: 32, y: 1, w: 67, h: 9 }, .None)
+    m.region(.List, Rect { x: 0, y: 0, w: 30, h: 10 }, .Some(.List))
+    m.region(.Header, Rect { x: 32, y: 0, w: 10, h: 1 }, .Some(.Members))
+    m.region(.Footer, Rect { x: 0, y: 10, w: 100, h: 1 }, .None)
+    let l = line("    ", St {})
+    l.spans.push(button("[ One ]", .Help))
+    l.add(" ", St {})
+    l.spans.push(button("[ Two ]", .Quit))
+    let screen: Vec<Line> = [l]
+    m.map(mut screen, .Unicode)
+    (m, screen)
+}
+
+test "a button acts when let go on the element it was pressed on" {
+    let (m, _screen) = plot()
+    assert report(mut m, terminal.MOUSE_PRESS, 0, 5, 0) is .Nothing
+    assert report(mut m, terminal.MOUSE_RELEASE, 0, 10, 0) is .Click(act) && act == .Help
+    // Let go on the other button, or on nothing: nothing happens.
+    let _ = report(mut m, terminal.MOUSE_PRESS, 0, 5, 0)
+    assert report(mut m, terminal.MOUSE_RELEASE, 0, 13, 0) is .Nothing
+    let _ = report(mut m, terminal.MOUSE_PRESS, 0, 5, 0)
+    let _ = report(mut m, terminal.MOUSE_DRAG, 0, 45, 5)
+    assert report(mut m, terminal.MOUSE_RELEASE, 0, 45, 5) is .Nothing
+    // A release without a press does nothing either.
+    assert report(mut m, terminal.MOUSE_RELEASE, 0, 5, 0) is .Nothing
+}
+
+test "the right button opens a menu on the list and the header only, the middle one nothing" {
+    let (m, _screen) = plot()
+    let _ = report(mut m, terminal.MOUSE_PRESS, 2, 2, 3)
+    assert report(mut m, terminal.MOUSE_RELEASE, 2, 2, 3) is .Context(act) && act == .List
+    let _ = report(mut m, terminal.MOUSE_PRESS, 2, 34, 0)
+    assert report(mut m, terminal.MOUSE_RELEASE, 2, 34, 0) is .Context(head) && head == .Members
+    // Elsewhere, or let go somewhere else.
+    let _ = report(mut m, terminal.MOUSE_PRESS, 2, 60, 5)
+    assert report(mut m, terminal.MOUSE_RELEASE, 2, 60, 5) is .Nothing
+    let _ = report(mut m, terminal.MOUSE_PRESS, 2, 2, 3)
+    assert report(mut m, terminal.MOUSE_RELEASE, 2, 60, 5) is .Nothing
+    assert report(mut m, terminal.MOUSE_PRESS, 1, 5, 0) is .Nothing
+    assert report(mut m, terminal.MOUSE_RELEASE, 1, 5, 0) is .Nothing
+}
+
+test "a right click on a list row opens the menu of that row" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let screen = draw(mut t, mut app)
+    let row = row_of(screen, "Release Bot")
+    // The rows of the list declare what they are by their spans; one is put there by hand.
+    app.mouse.begin()
+    app.mouse.region(.List, Rect { x: 0, y: row, w: 26, h: 1 }, .Some(.OpenChat(on("a2"))))
+    let none: Vec<Line> = []
+    app.mouse.map(mut none, app.wm)
+    let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 2, col: 3, row: row.to_u32(), mods: 0 }, b"")
+    let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 2, col: 3, row: row.to_u32(), mods: 0 }, b"")
+    assert app.panel == .Menu
+}
+
+test "the click that brings the window forward presses nothing" {
+    let (m, _screen) = plot()
+    m.focused(10_000)
+    assert m.event(MouseIn { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 0, mods: 0 }, 10_299) is .Nothing
+    assert m.event(MouseIn { kind: terminal.MOUSE_RELEASE, button: 0, col: 5, row: 0, mods: 0 }, 10_299) is .Nothing
+    let _ = m.event(MouseIn { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: 0, mods: 0 }, 10_300)
+    assert m.event(MouseIn { kind: terminal.MOUSE_RELEASE, button: 0, col: 5, row: 0, mods: 0 }, 10_300) is .Click(_)
+}
+
+test "only the element under the pointer is marked, and it redraws only when that changes" {
+    let (m, screen) = plot()
+    for s in screen[0].spans { assert s.st.ground == .Base }
+    assert report(mut m, terminal.MOUSE_MOVE, 3, 50, 5) is .Nothing
+    assert report(mut m, terminal.MOUSE_MOVE, 3, 5, 0) is .Redraw
+    for i in 0..100u64 { assert report(mut m, terminal.MOUSE_MOVE, 3, 4 + i % 7, 0) is .Nothing }
+    m.map(mut screen, .Unicode)
+    for s in screen[0].spans { assert (s.st.ground == .Select) == (s.text == "[ One ]") }
+    assert report(mut m, terminal.MOUSE_MOVE, 3, 13, 0) is .Redraw
+    assert report(mut m, terminal.MOUSE_LEAVE, 3, 0, 0) is .Redraw
+    assert report(mut m, terminal.MOUSE_LEAVE, 3, 0, 0) is .Nothing
+}
+
+test "a hundred moves over one element write nothing to the screen" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(approval("a1", "ls"))
+        let screen = draw(mut t, mut app)
+        let row = row_of(screen, "[ Deny").to_u32()
+        let line_text = ""
+        for l in screen.lines() {
+            if l.contains("[ Deny") { line_text = l.clone() }
+        }
+        let col = ui.tokens.str_width_with(line_text[0..line_text.find("[ Deny") ?? 0], .Unicode).to_u32()
+        assert mouse(mut app, terminal.MOUSE_MOVE, col + 1, row) == .Redraw
+        let _ = draw(mut t, mut app)
+        assert t.ansi_len() > 0
+        for i in 0..100u32 {
+            assert mouse(mut app, terminal.MOUSE_MOVE, col + i % 6, row) == .None
+        }
+        let _ = draw(mut t, mut app)
+        assert t.ansi_len() == 0
+    }
+}
+
+test "the edge of the list is dragged between its limits" {
+    let t = tui.TestApp.new<u8>(160, 50)
+    let app = online()
+    let screen = draw(mut t, mut app)
+    let side = app.sidebar_width(160)
+    let edge = side.to_u32()
+    assert screen.contains("│")
+    // A press alone changes nothing.
+    assert mouse(mut app, terminal.MOUSE_PRESS, edge, 5) == .None
+    assert mouse(mut app, terminal.MOUSE_RELEASE, edge, 5) == .None
+    assert app.side.width == side
+
+    for col in [edge, edge + 1] {
+        app.side.width = side
+        let _ = draw(mut t, mut app)
+        let _ = mouse(mut app, terminal.MOUSE_PRESS, col, 5)
+        let _ = mouse(mut app, terminal.MOUSE_DRAG, 40 + col - edge, 9)
+        assert app.side.width == 40
+        assert mouse(mut app, terminal.MOUSE_DRAG, 40 + col - edge, 12) == .None
+        let _ = mouse(mut app, terminal.MOUSE_DRAG, 150, 5)
+        assert app.side.width == 48
+        let _ = mouse(mut app, terminal.MOUSE_DRAG, 2, 5)
+        assert app.side.width == 24
+        let _ = mouse(mut app, terminal.MOUSE_RELEASE, 2, 5)
+    }
+    // Nothing was selected on the way.
+    assert app.take_copy().is_none()
+
+    // The conversation keeps 60 columns.
+    t.resize(100, 30)
+    let _ = draw(mut t, mut app)
+    let _ = mouse(mut app, terminal.MOUSE_PRESS, app.sidebar_width(100).to_u32(), 5)
+    let _ = mouse(mut app, terminal.MOUSE_DRAG, 99, 5)
+    assert 100 - app.side.width - 1 >= 60
+}

@@ -29,6 +29,14 @@ pub struct Span {
     pub hit: Option<Act> = .None
     // Frame, marker or padding: not part of the text when it is copied.
     pub deco: bool = false
+    // What stood between this text and the line above, where wrapping took it out.
+    pub glue: str = ""
+    // 1 plus the table column of the text; 0 outside tables.
+    pub cell: u64 = 0
+    // Which question or approval drew this.
+    pub card: u64 = 0
+    // 1 plus the line of the card body; 0 for its frame and buttons.
+    pub row: u64 = 0
 }
 
 pub struct Line {
@@ -41,6 +49,10 @@ pub fn span(text: str, st: St) -> Span {
     Span { text: text.clone(), st }
 }
 
+pub fn deco_span(text: str, st: St) -> Span {
+    Span { text: text.clone(), st, deco: true }
+}
+
 pub fn blank() -> Line {
     Line { spans: [] }
 }
@@ -51,6 +63,11 @@ pub fn line(text: str, st: St) -> Line {
 
 pub fn Line.add(mut l: Line, text: str, st: St) {
     if !text.is_empty() { l.spans.push(span(text, st)) }
+}
+
+/// Adds what is drawn around the text and never copied with it.
+pub fn Line.frame(mut l: Line, text: str, st: St) {
+    if !text.is_empty() { l.spans.push(deco_span(text, st)) }
 }
 
 pub fn Line.plain(l: Line) -> str {
@@ -81,7 +98,7 @@ pub fn rule(n: u64) -> str {
 pub fn prefixed(mut out: Vec<Line>, move body: Vec<Line>, first: str, first_st: St) {
     let head = true
     for l in move body {
-        let spans: Vec<Span> = [span(if head { first } else { "  " }, first_st)]
+        let spans: Vec<Span> = [deco_span(if head { first } else { "  " }, first_st)]
         for s in l.spans { spans.push(s.clone()) }
         out.push(Line { spans, joined: l.joined })
         head = false
@@ -105,23 +122,34 @@ pub fn clean_line(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// For the command in an approval: removes nothing, shows control characters as `\x1b`.
-/// Stripping a whole sequence would hide part of what the user is allowing.
+/// Characters that take no room on screen and are not controls.
+priv fn unseen_char(c: u32) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x180E || c == 0x3164 || c == 0xFEFF || c == 0xFFA0 || (c >= 0x115F && c <= 0x1160) || (c >= 0x200B && c <= 0x200D) || (c >= 0x2060 && c <= 0x206F) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+/// For the command in an approval: removes nothing, shows control and invisible characters as
+/// `\x1b` or `\u{200b}`. Stripping them would hide part of what the user is allowing.
 pub fn reveal(s: str) -> str {
-    if !terminal.has_term_hazard(s) { return s.clone() }
+    let plain = !terminal.has_term_hazard(s) && for c in s.chars() {
+        if unseen_char(c) { break false }
+    } else {
+        true
+    }
+    if plain { return s.clone() }
     let out = ""
     for c in s.chars() {
         if c == '\n' {
             out.push("\n")
         } else if c == '\t' {
             out.push("    ")
-        } else if terminal.is_term_hazard(c) {
+        } else if terminal.is_term_hazard(c) || unseen_char(c) {
             if c < 256 {
                 out.push("\\x")
                 out.push(hex(c / 16))
                 out.push(hex(c % 16))
             } else {
                 out.push("\\u{")
+                if c > 0xFFFF { out.push(hex((c / 65536) % 16)) }
                 out.push(hex((c / 4096) % 16))
                 out.push(hex((c / 256) % 16))
                 out.push(hex((c / 16) % 16))
@@ -141,10 +169,10 @@ priv fn hex(d: u32) -> str {
     digits[at..at + 1].clone()
 }
 
-@derive(Copy)
 priv struct Mark {
     priv end: u64
     priv st: St
+    priv hit: Option<Act>
 }
 
 /// A paragraph before wrapping: the text and the styles of its pieces.
@@ -164,9 +192,14 @@ pub fn Flow.of(text: str, st: St) -> Flow {
 }
 
 pub fn Flow.add(mut f: Flow, text: str, st: St) {
+    f.add_hit(text, st, .None)
+}
+
+/// Text that does something when clicked.
+pub fn Flow.add_hit(mut f: Flow, text: str, st: St, move hit: Option<Act>) {
     if text.is_empty() { return }
     f.text.push(text)
-    f.marks.push(Mark { end: f.text.len(), st })
+    f.marks.push(Mark { end: f.text.len(), st, hit })
 }
 
 priv fn spans_between(f: Flow, from: u64, to: u64, mut out: Vec<Span>) {
@@ -176,10 +209,17 @@ priv fn spans_between(f: Flow, from: u64, to: u64, mut out: Vec<Span>) {
         let lo = if from > start { from } else { start }
         let hi = if to < end { to } else { end }
         if lo < hi {
-            out.push(Span { text: f.text[lo..hi].clone(), st: f.marks[i].st })
+            out.push(Span { text: f.text[lo..hi].clone(), st: f.marks[i].st, hit: f.marks[i].hit.clone() })
         }
         start = end
     }
+}
+
+/// The prefix spans of a wrapped line: none of them is part of the text.
+priv fn lead_spans(prefix: Vec<Span>) -> Vec<Span> {
+    let out = prefix.clone()
+    for i in 0..out.len() { out[i].deco = true }
+    out
 }
 
 /// Word wrap. `first` and `rest` prefix the first and later lines and are equally wide.
@@ -192,13 +232,18 @@ pub fn wrap(mut out: Vec<Line>, f: Flow, width: u64, wm: ui.tokens.WidthMethod, 
     loop {
         let nl = f.text.find_from("\n", at) ?? n
         let pos = at
+        // Spaces the break swallowed, given to the next piece of text.
+        let gap = ""
         loop {
             let br = ui.tokens.wrap_break_with(f.text, pos, nl, room, wm)
-            let l = Line { spans: if head { first.clone() } else { rest.clone() } }
+            let l = Line { spans: lead_spans(if head { first } else { rest }), joined: pos > at }
+            let lead = l.spans.len()
             spans_between(f, pos, br.end, mut l.spans)
+            if l.spans.len() > lead { l.spans[lead].glue = std.mem.replace(mut gap, "") }
             out.push(move l)
             head = false
             if br.next >= nl || br.next <= pos { break }
+            gap.push(f.text[br.end..br.next])
             pos = br.next
         }
         if nl >= n { break }
@@ -239,10 +284,13 @@ pub fn hard_wrap(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.token
     let prefix_cols = Line { spans: prefix.clone() }.cols(wm)
     let room = if width > prefix_cols + 1 { width - prefix_cols } else { 2 }
     let ranges = hard_ranges(text, room, wm)
-    for r in ranges {
-        let (a, b) = r
-        let l = Line { spans: prefix.clone() }
+    let last: u64 = 0
+    for i in 0..ranges.len() {
+        let (a, b) = ranges[i]
+        // A piece that starts where the previous one ended was cut only for width.
+        let l = Line { spans: lead_spans(prefix), joined: i > 0 && a == last }
         if a < b { l.spans.push(Span { text: text[a..b].clone(), st }) }
         out.push(move l)
+        last = b
     }
 }

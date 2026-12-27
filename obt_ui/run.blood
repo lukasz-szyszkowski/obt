@@ -90,7 +90,7 @@ pub fn run(
     wake: terminal.WakeChannel,
     events: std.sync.Channel<obt_model.Incoming>,
     commands: std.sync.Channel<obt_model.Command>,
-) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Random } {
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random } {
     let config = tui.RunConfig { title: "obt" }
     let caps = terminal.caps_from_env()
     let mux = caps.mux
@@ -176,7 +176,7 @@ pub fn run(
         forward(mut app, commands)
         if app.mouse.switch_bytes() is .Some(bytes) { let _ = h.write(bytes) }
         if app.take_copy() is .Some(text) {
-            let sequence = clipboard_export(text, mux)
+            let sequence = clipboard_hand_over(text, mux)
             if !sequence.is_empty() { let _ = h.write(sequence) }
         }
     }

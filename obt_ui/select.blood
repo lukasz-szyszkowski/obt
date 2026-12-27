@@ -1,29 +1,416 @@
 namespace obt_ui
 
-// Selecting text with the mouse.
+// Selecting text with the mouse. The selection holds places in messages, not cells of the screen,
+// so it stays on its text while the conversation scrolls.
 
-/// The selection. Nothing can be selected yet.
-@derive(Copy)
-pub struct Select {}
+// Pause between two lines while the pointer is held past an edge.
+const PULL_MS: u64 = 80
+
+/// A cell of a formatted message.
+priv struct Spot {
+    priv id: str
+    priv line: u64
+    priv col: u64
+}
+
+/// A `Spot` with the message as its index in the conversation.
+@derive(Copy, Eq)
+priv struct TextAt {
+    priv entry: u64
+    priv line: u64
+    priv col: u64
+}
+
+pub struct Select {
+    // Conversation and width the spots belong to.
+    priv chat: obt_model.ChatRef
+    priv width: u64
+    priv anchor: Option<Spot>
+    priv head: Option<Spot>
+    // 1 takes characters, 2 words, 3 lines.
+    priv unit: u64
+    priv dragging: bool
+    // The pointer, and the screen row the drag started on.
+    priv col: u64
+    priv row: u64
+    priv start_row: u64
+    // Scrolling while the pointer is past an edge: -1, 0 or 1, and when the next line is due.
+    priv pull: i64
+    priv pull_ms: u64
+}
 
 pub fn Select.new() -> Select {
-    Select {}
+    Select { chat: obt_model.ChatRef.main(""), width: 0, anchor: .None, head: .None, unit: 1, dragging: false, col: 0, row: 0, start_row: 0, pull: 0, pull_ms: 0 }
+}
+
+/// Whether a window lies over the conversation.
+priv fn App.select_covered(app: App) -> bool {
+    app.screen != .Chats || (app.panel != .None && !(app.panel == .Agents && app.layout.cols >= NARROW))
+}
+
+/// Message and line shown on row `row` of the conversation, counted from its top.
+priv fn App.place_on(app: App, c: u64, row: u64) -> Option<(u64, u64)> {
+    let n = app.chats[c].entries.len()
+    let vh = app.view_h.to_i64()
+    if n == 0 || vh == 0 { return .None }
+    let total = app.chats[c].list.total_rows()
+    // A conversation shorter than the view sits at its bottom, as `Chat.window` draws it.
+    let y = if total < vh { row.to_i64() - (vh - total) } else { app.chats[c].list.visible_range(vh, 0).offset_y + row.to_i64() }
+    if y < 0 || y >= total { return .None }
+    let at = app.chats[c].list.seek(y).row
+    let entry = if at >= n { n - 1 } else { at }
+    let line = (y - app.chats[c].list.top(entry)).to_u64()
+    if line >= app.chats[c].entries[entry].lines.len() { return .None }
+    .Some((entry, line))
+}
+
+/// The cell under the pointer, pulled into the conversation when the pointer is outside it.
+priv fn App.spot_at(app: App, col: u64, row: u64) -> Option<Spot> {
+    let .Some(c) = app.chat_index(app.current) else { return .None }
+    let n = app.chats[c].entries.len()
+    if n == 0 || app.view_h == 0 { return .None }
+    let area = app.mouse.chat_rect()
+    let down = row.saturating_sub(area.y)
+    let inside = if down >= app.view_h { app.view_h - 1 } else { down }
+    let x = col.saturating_sub(area.x)
+    if app.place_on(c, inside) is .Some(found) {
+        let (entry, line) = found
+        return .Some(Spot { id: app.chats[c].entries[entry].msg.id.clone(), line, col: x })
+    }
+    // Above the first message, or below the last one.
+    if app.chats[c].list.total_rows() < app.view_h.to_i64() && down.to_i64() < app.view_h.to_i64() - app.chats[c].list.total_rows() {
+        return .Some(Spot { id: app.chats[c].entries[0].msg.id.clone(), line: 0, col: 0 })
+    }
+    .Some(Spot { id: app.chats[c].entries[n - 1].msg.id.clone(), line: app.chats[c].entries[n - 1].lines.len().saturating_sub(1), col: std.u64.MAX })
 }
 
 /// A drag over the conversation, in screen coordinates.
 pub fn App.select_drag(mut app: App, phase: DragPhase, col: u64, row: u64, clicks: u64) -> tui.Action {
-    .None
+    match phase {
+        .Start => {
+            let had = app.select_clear()
+            let area = app.mouse.chat_rect()
+            let inside = col >= area.x && col < area.x + area.w && row >= area.y && row < area.y + app.view_h
+            if inside && !app.select_covered() && app.spot_at(col, row) is .Some(spot) {
+                app.sel.chat = app.current.clone()
+                app.sel.width = app.view_w
+                app.sel.head = .Some(Spot { id: spot.id.clone(), line: spot.line, col: spot.col })
+                app.sel.anchor = .Some(move spot)
+                app.sel.unit = clicks
+                app.sel.dragging = true
+                app.sel.col = col
+                app.sel.row = row
+                app.sel.start_row = row
+            }
+            if had || app.select_range().is_some() { .Redraw } else { .None }
+        },
+        .Move => {
+            if !app.sel.dragging { return .None }
+            app.sel.col = col
+            app.sel.row = row
+            let area = app.mouse.chat_rect()
+            // The top row scrolls only for a drag that came from below it.
+            app.sel.pull = if row <= area.y && app.sel.start_row > area.y {
+                -1
+            } else if row >= area.y + app.view_h {
+                1
+            } else {
+                0
+            }
+            let before = app.select_range()
+            app.sel.head = app.spot_at(col, row)
+            let after = app.select_range()
+            let same = match before {
+                .Some(a) => after is .Some(b) && a.0 == b.0 && a.1 == b.1,
+                .None => after.is_none(),
+            }
+            if same && app.sel.pull == 0 { .None } else { .Redraw }
+        },
+        .End => {
+            if !app.sel.dragging { return .None }
+            app.sel.dragging = false
+            app.sel.pull = 0
+            app.sel.head = app.spot_at(col, row)
+            let text = app.selected_text()
+            if text.is_empty() { return .None }
+            app.copy_text(text)
+            .Redraw
+        },
+    }
+}
+
+priv fn App.place_of(app: App, c: u64, spot: Spot) -> Option<TextAt> {
+    let .Some(entry) = app.chats[c].find(spot.id) else { return .None }
+    .Some(TextAt { entry, line: spot.line, col: spot.col })
+}
+
+priv fn earlier(a: TextAt, b: TextAt) -> bool {
+    if a.entry != b.entry { return a.entry < b.entry }
+    if a.line != b.line { return a.line < b.line }
+    a.col < b.col
+}
+
+/// First and last selected cell, both included. None when nothing is selected.
+priv fn App.select_range(app: App) -> Option<(TextAt, TextAt)> {
+    if app.sel.chat != app.current || app.sel.width != app.view_w { return .None }
+    let .Some(c) = app.chat_index(app.current) else { return .None }
+    let a: TextAt = TextAt { entry: 0, line: 0, col: 0 }
+    let b: TextAt = TextAt { entry: 0, line: 0, col: 0 }
+    match app.sel.anchor {
+        .Some(spot) => { if app.place_of(c, spot) is .Some(p) { a = p } else { return .None } },
+        .None => return .None,
+    }
+    match app.sel.head {
+        .Some(spot) => { if app.place_of(c, spot) is .Some(p) { b = p } else { return .None } },
+        .None => return .None,
+    }
+    if app.sel.unit <= 1 {
+        // A press that did not move selects nothing.
+        if a == b { return .None }
+        return .Some(if earlier(a, b) { (a, b) } else { (b, a) })
+    }
+    let (a0, a1) = app.unit_of(c, a)
+    let (b0, b1) = app.unit_of(c, b)
+    .Some((if earlier(b0, a0) { b0 } else { a0 }, if earlier(a1, b1) { b1 } else { a1 }))
+}
+
+/// One character of a line, for finding where a word ends.
+@derive(Copy)
+priv struct Glyph {
+    priv line: u64
+    priv from: u64
+    priv to: u64
+    priv cell: u64
+    priv letter: bool
+    // Wrapping took a space out before it.
+    priv apart: bool
+}
+
+priv fn word_break(g: str) -> bool {
+    g == " " || g == "\t" || "()[]{}<>\"'`,;|".contains(g)
+}
+
+/// The word or the whole line, as the author wrote it, around `at`.
+priv fn App.unit_of(app: App, c: u64, at: TextAt) -> (TextAt, TextAt) {
+    let total = app.chats[c].entries[at.entry].lines.len()
+    if total == 0 { return (at, at) }
+    let first = if at.line >= total { total - 1 } else { at.line }
+    let last = first
+    while first > 0 && app.chats[c].entries[at.entry].lines[first].joined { first -= 1 }
+    while last + 1 < total && app.chats[c].entries[at.entry].lines[last + 1].joined { last += 1 }
+    if app.sel.unit >= 3 {
+        return (TextAt { entry: at.entry, line: first, col: 0 }, TextAt { entry: at.entry, line: last, col: std.u64.MAX })
+    }
+
+    let glyphs: Vec<Glyph> = []
+    for k in first..=last {
+        let col: u64 = 0
+        for s in app.chats[c].entries[at.entry].lines[k].spans {
+            if s.deco {
+                col += ui.tokens.str_width_with(s.text, app.wm)
+                continue
+            }
+            let pos: u64 = 0
+            while pos < s.text.len() {
+                let next = std.text.next_grapheme(s.text, pos)
+                let w = ui.tokens.cluster_width_with(s.text, pos, next, app.wm)
+                glyphs.push(Glyph { line: k, from: col, to: col + w, cell: s.cell, letter: !word_break(s.text[pos..next]), apart: pos == 0 && !s.glue.is_empty() })
+                col += w
+                pos = next
+            }
+        }
+    }
+    if glyphs.len() == 0 { return (at, at) }
+    let hit: u64 = 0
+    for i in 0..glyphs.len() {
+        if glyphs[i].line > at.line { break }
+        hit = i
+        if glyphs[i].line == at.line && glyphs[i].to > at.col { break }
+    }
+    let lo = hit
+    let hi = hit
+    if glyphs[hit].letter {
+        while lo > 0 && same_word(glyphs[lo - 1], glyphs[lo]) { lo -= 1 }
+        while hi + 1 < glyphs.len() && same_word(glyphs[hi], glyphs[hi + 1]) { hi += 1 }
+    }
+    (
+        TextAt { entry: at.entry, line: glyphs[lo].line, col: glyphs[lo].from },
+        TextAt { entry: at.entry, line: glyphs[hi].line, col: glyphs[hi].to.saturating_sub(1) },
+    )
+}
+
+priv fn same_word(a: Glyph, b: Glyph) -> bool {
+    a.letter && b.letter && a.cell == b.cell && !b.apart && (a.line != b.line || a.to == b.from)
+}
+
+/// The part of `text`, which starts at column `at`, that lies in columns `from..=to`.
+priv fn cut_columns(text: str, at: u64, from: u64, to: u64, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    let col = at
+    let pos: u64 = 0
+    let start = text.len()
+    let end = text.len()
+    while pos < text.len() {
+        let next = std.text.next_grapheme(text, pos)
+        let w = ui.tokens.cluster_width_with(text, pos, next, wm)
+        // A wide character is taken whole, whichever half was touched.
+        if col + w > from && col <= to {
+            if start == text.len() { start = pos }
+            end = next
+        }
+        col += w
+        pos = next
+    }
+    (start, end)
+}
+
+/// Columns of line `line` of message `entry` that are selected.
+priv fn columns_in(range: (TextAt, TextAt), entry: u64, line: u64) -> Option<(u64, u64)> {
+    let (a, b) = range
+    let here = TextAt { entry, line, col: 0 }
+    if earlier(here, TextAt { entry: a.entry, line: a.line, col: 0 }) || earlier(TextAt { entry: b.entry, line: b.line, col: 0 }, here) { return .None }
+    let from = if entry == a.entry && line == a.line { a.col } else { 0 }
+    let to = if entry == b.entry && line == b.line { b.col } else { std.u64.MAX }
+    .Some((from, to))
+}
+
+/// Table cells of one line of the source, tabs between them.
+priv fn flush_cells(mut out: Vec<str>, mut cells: Vec<str>) {
+    let first: u64 = 0
+    while first + 1 < cells.len() && cells[first].is_empty() { first += 1 }
+    let text = ""
+    for i in first..cells.len() {
+        if i > first { text.push("\t") }
+        text.push(cells[i])
+    }
+    out.push(move text)
+    cells.truncate(0)
+}
+
+/// The selected text as its author wrote it: no frames, markers, indents or breaks added here.
+priv fn App.selected_text(mut app: App) -> str {
+    let .Some(range) = app.select_range() else { return "" }
+    let .Some(c) = app.chat_index(app.current) else { return "" }
+    let out: Vec<str> = []
+    let cells: Vec<str> = []
+    let open = false
+    for e in range.0.entry..=range.1.entry {
+        // Lines of a message scrolled far away may have been dropped.
+        let _ = app.chats[c].ensure(e, app.view_w, app.wm)
+        for k in 0..app.chats[c].entries[e].lines.len() {
+            let .Some(span_of) = columns_in(range, e, k) else { continue }
+            let (from, to) = span_of
+            if open && !app.chats[c].entries[e].lines[k].joined { flush_cells(mut out, mut cells) }
+            open = true
+            let col: u64 = 0
+            for s in app.chats[c].entries[e].lines[k].spans {
+                let w = ui.tokens.str_width_with(s.text, app.wm)
+                if !s.deco {
+                    let (a, b) = cut_columns(s.text, col, from, to, app.wm)
+                    if a < b {
+                        for _ in cells.len()..=s.cell { cells.push("") }
+                        if !cells[s.cell].is_empty() { cells[s.cell].push(s.glue) }
+                        cells[s.cell].push(s.text[a..b])
+                    }
+                }
+                col += w
+            }
+        }
+    }
+    if open { flush_cells(mut out, mut cells) }
+    let lo: u64 = 0
+    let hi = out.len()
+    while lo < hi && out[lo].is_empty() { lo += 1 }
+    while hi > lo && out[hi - 1].is_empty() { hi -= 1 }
+    let text = ""
+    for i in lo..hi {
+        if i > lo { text.push("\n") }
+        text.push(out[i])
+    }
+    text
+}
+
+/// Gives the selected ground to columns `from..=to` of a screen line, decoration left as it is.
+priv fn mark_columns(mut l: Line, from: u64, to: u64, wm: ui.tokens.WidthMethod) {
+    let col: u64 = 0
+    let out: Vec<Span> = []
+    for s in move std.mem.replace(mut l.spans, []) {
+        let w = ui.tokens.str_width_with(s.text, wm)
+        let none: (u64, u64) = (0, 0)
+        let (a, b) = if s.deco { none } else { cut_columns(s.text, col, from, to, wm) }
+        col += w
+        if a >= b {
+            out.push(move s)
+            continue
+        }
+        if a > 0 {
+            let before = s.clone()
+            before.text = s.text[0..a].clone()
+            out.push(move before)
+        }
+        let picked = s.clone()
+        picked.text = s.text[a..b].clone()
+        picked.st.ground = .Select
+        out.push(move picked)
+        if b < s.text.len() {
+            let after = s.clone()
+            after.text = s.text[b..].clone()
+            out.push(move after)
+        }
+    }
+    l.spans = move out
 }
 
 /// Marks the selected text in the finished frame.
-pub fn App.select_paint(mut app: App, mut screen: Vec<Line>) {}
-
-/// Drops the selection. True when there was one.
-pub fn App.select_clear(mut app: App) -> bool {
-    false
+pub fn App.select_paint(mut app: App, mut screen: Vec<Line>) {
+    // This is the one place that sees every frame as it goes out: an approval counts what of it
+    // is really on screen.
+    app.card_frame(screen)
+    if app.sel.anchor.is_none() || app.select_covered() { return }
+    let pulling = app.sel.dragging && app.sel.pull != 0
+    if pulling { app.sel.head = app.spot_at(app.sel.col, app.sel.row) }
+    let .Some(c) = app.chat_index(app.current) else { return }
+    if app.select_range() is .Some(range) {
+        let area = app.mouse.chat_rect()
+        for row in 0..app.view_h {
+            let at = area.y + row
+            if at >= screen.len() { break }
+            let .Some(found) = app.place_on(c, row) else { continue }
+            let (entry, line) = found
+            let .Some(picked) = columns_in(range, entry, line) else { continue }
+            let (from, to) = picked
+            let end = if to >= area.w { area.w - 1 } else { to }
+            if from <= end { mark_columns(mut screen[at], area.x + from, area.x + end, app.wm) }
+        }
+    }
+    if pulling && app.now_ms >= app.sel.pull_ms {
+        let before = app.chats[c].list.visible_range(app.view_h.to_i64(), 0).offset_y
+        app.scroll(app.sel.pull)
+        if app.chats[c].list.visible_range(app.view_h.to_i64(), 0).offset_y == before {
+            app.sel.pull = 0
+        } else {
+            app.sel.pull_ms = app.now_ms + PULL_MS
+            app.redraw_at(app.sel.pull_ms)
+        }
+    } else if pulling {
+        app.redraw_at(app.sel.pull_ms)
+    }
 }
 
-/// Copies the selected text. False when nothing is selected.
+/// Drops the selection. True when there was one to see.
+pub fn App.select_clear(mut app: App) -> bool {
+    let had = app.select_range().is_some()
+    app.sel.anchor = .None
+    app.sel.head = .None
+    app.sel.dragging = false
+    app.sel.pull = 0
+    had
+}
+
+/// Copies the selected text and drops the selection. False when nothing is selected.
 pub fn App.select_copy(mut app: App) -> bool {
-    false
+    let text = app.selected_text()
+    if text.is_empty() { return false }
+    app.copy_text(text)
+    let _ = app.select_clear()
+    true
 }

@@ -46,7 +46,14 @@ pub fn App.on_event(mut app: App, ev: terminal.Event, rx: [u8]) -> tui.Action {
     match ev {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
-            app.key(Key { code, mods })
+            let k = Key { code, mods }
+            // A held key answers no approval.
+            if kind == terminal.KEY_REPEAT && (k.ctrl('y') || k.ctrl('n')) { return .None }
+            app.key(k)
+        },
+        .Resize { .. } => {
+            app.card_restart()
+            .Redraw
         },
         .Paste { span } => {
             let from = span.off.to_u64()
@@ -86,6 +93,7 @@ priv fn App.gesture(mut app: App, gesture: Gesture) -> tui.Action {
 priv fn App.wheel(mut app: App, area: Area, dy: i64) -> tui.Action {
     if app.panel != .None { return app.panel_input(.Wheel(dy)) }
     if area == .List { return app.sidebar_input(.Wheel(dy)) }
+    if area == .Card && app.card_chat() is .Some(card) && app.card_input(card, .Wheel(dy)) { return .Redraw }
     app.scroll(dy)
     .Redraw
 }
