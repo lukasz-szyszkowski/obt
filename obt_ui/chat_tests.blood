@@ -12,6 +12,10 @@ test "a 2000-message conversation formats only what is visible" {
         let count = app.chats[0].formatted
         for _ in 0..50u64 { let _ = draw(mut t, mut app) }
         assert app.chats[0].formatted == count
+        // Nor does the same page again, or a scrolled view under it.
+        app.apply(page("a1", numbered(0, 2000), "", false))
+        let _ = draw(mut t, mut app)
+        assert app.chats[0].formatted == count && t.ansi_len() == 0
 
         for _ in 0..40u64 {
             press(mut app, terminal.KEY_PAGE_UP)
@@ -56,4 +60,378 @@ test "back at the end the oldest fetched pages are released" {
     press(mut app, terminal.KEY_HOME)
     let _ = draw(mut t, mut app)
     assert has(sent_commands(mut app), "older a1 c")
+}
+
+/// `n` messages of a channel; `grown` lengthens the answer at position `at`.
+priv fn talk(n: u64, at: u64, grown: u64) -> Vec<obt_model.Message> {
+    let out: Vec<obt_model.Message> = []
+    for i in 0..n {
+        let text = "line number $i"
+        if i == at {
+            for k in 0..grown { text.push("\n\nmore text $k") }
+        }
+        let who = if i % 3 == 0 { "" } else if i % 3 == 1 { "copy" } else { "scout" }
+        out.push(crew_said("m$i", i + 1, who, text))
+    }
+    out
+}
+
+test "the same channel page again writes nothing" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        app.apply(crew_page(1, talk(40, 0, 0)))
+        let _ = draw(mut t, mut app)
+        for revision in 2..5u64 {
+            app.apply(crew_page(revision, talk(40, 0, 0)))
+            let _ = draw(mut t, mut app)
+            assert t.ansi_len() == 0
+        }
+        press(mut app, terminal.KEY_PAGE_UP)
+        press(mut app, terminal.KEY_PAGE_UP)
+        let _ = draw(mut t, mut app)
+        app.apply(crew_page(5, talk(40, 0, 0)))
+        let _ = draw(mut t, mut app)
+        assert t.ansi_len() == 0
+    }
+}
+
+test "a scrolled channel stands still while every refresh changes what is below" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        app.apply(crew_page(1, talk(40, 0, 0)))
+        let _ = draw(mut t, mut app)
+        for _ in 0..3u64 { press(mut app, terminal.KEY_PAGE_UP) }
+        let before = draw(mut t, mut app)
+        assert before.contains("scrolled up")
+        let top = before.lines()[0].clone()
+        let second = before.lines()[1].clone()
+        for step in 1..8u64 {
+            // The answer at the end grows and new messages arrive.
+            app.apply(crew_page(1 + step, talk(40 + step, 39, step * 3)))
+            let after = draw(mut t, mut app)
+            assert after.lines()[0] == top && after.lines()[1] == second
+            assert after.contains("New messages")
+        }
+        // Who works comes and goes: the bar changes height, the top stays.
+        app.apply(crew_running(["copy", "scout", "banner"]))
+        assert draw(mut t, mut app).lines()[0] == top
+        app.apply(crew_tasks([]))
+        app.set_now(10_000)
+        assert draw(mut t, mut app).lines()[0] == top
+        press(mut app, terminal.KEY_END)
+        assert draw(mut t, mut app).contains("line number 46")
+    }
+}
+
+test "a view held on a message that folds into updates stays on the content after it" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    let first = talk(30, 0, 0)
+    first.push(crew_update("u1", 31, "banner", "job", "drawing the small one"))
+    for i in 0..12u64 { first.push(crew_said("z$i", 32 + i, "", "after $i")) }
+    app.apply(crew_page(1, move first))
+    let _ = draw(mut t, mut app)
+    press(mut app, terminal.KEY_HOME)
+    let _ = draw(mut t, mut app)
+    // The update is the top line of the view.
+    let c = app.chat_at(crew_room())
+    let row = app.chats[c].find("u1") ?? 0
+    app.chats[c].list.scroll_to(app.chats[c].list.top(row), app.view_h.to_i64())
+    let before = draw(mut t, mut app)
+    assert before.lines()[0].contains("Banner Maker Sonnet") && before.lines()[1].contains("▸ 1 update")
+    let at = row_of(before, "after 0")
+
+    let second = talk(30, 0, 0)
+    second.push(crew_update("u1", 31, "banner", "job", "drawing the small one"))
+    for i in 0..12u64 { second.push(crew_said("z$i", 32 + i, "", "after $i")) }
+    second.push(crew_update("u2", 50, "banner", "job", "drawing the wide one"))
+    app.apply(crew_page(2, move second))
+    let after = draw(mut t, mut app)
+    assert row_of(after, "after 0") == at
+}
+
+test "closing and opening steps does not move the view, at the end or scrolled up" {
+    for s in sizes() {
+        for scrolled in [false, true] {
+            let t = tui.TestApp.new<u8>(s.cols, s.rows)
+            let app = online()
+            let asked = numbered(0, 30)
+            let answer = msg("done", .Assistant, "all fixed")
+            answer.turn_id = "t9"
+            app.apply(page("a1", move asked, "", false))
+            app.apply(.TurnStarted(on("a1"), "t9"))
+            app.apply(.TurnSteps(on("a1"), [
+                obt_model.Step { call_id: "1", detail: "read health.sh", error: "" },
+                obt_model.Step { call_id: "2", detail: "make test", error: "boom" },
+                obt_model.Step { call_id: "3", detail: "git diff", error: "" },
+            ]))
+            let all = numbered(0, 30)
+            all.push(move answer)
+            if scrolled {
+                for i in 0..20u64 { all.push(msg("later$i", .User, "later $i")) }
+            }
+            app.apply(page("a1", move all, "", false))
+            app.apply(.TurnCompleted(on("a1"), "completed"))
+            let _ = draw(mut t, mut app)
+            if scrolled {
+                press(mut app, terminal.KEY_HOME)
+                // Down until the closed row is in the upper part of the screen.
+                for _ in 0..200u64 {
+                    let screen = draw(mut t, mut app)
+                    if screen.contains("3 steps") && row_of(screen, "3 steps") <= s.rows / 3 { break }
+                    let _ = key(mut app, terminal.KEY_DOWN, terminal.MOD_SHIFT)
+                }
+            }
+            let before = draw(mut t, mut app)
+            assert before.contains("▸ 3 steps") && before.contains("1 failed") && !before.contains("✓ read health.sh")
+
+            let _ = app.perform(.Expand("steps:t9"))
+            let open = draw(mut t, mut app)
+            // Everything that opened is on screen.
+            assert open.contains("▾ 3 steps") && open.contains("✓ read health.sh") && open.contains("make test: boom") && open.contains("git diff")
+            if scrolled {
+                // It fits below the row, so nothing moved.
+                assert row_of(open, "▾ 3 steps") == row_of(before, "▸ 3 steps") && open.lines()[0] == before.lines()[0]
+            } else {
+                assert !open.contains("scrolled up")
+            }
+
+            let _ = app.perform(.Expand("steps:t9"))
+            let closed = draw(mut t, mut app)
+            assert row_of(closed, "▸ 3 steps") == row_of(open, "▾ 3 steps") && closed.lines()[0] == open.lines()[0]
+            let _ = draw(mut t, mut app)
+            assert t.ansi_len() == 0
+        }
+    }
+}
+
+test "closing at the end leaves room that new messages fill without moving the view" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    let messages = talk(30, 0, 0)
+    for i in 0..6u64 { messages.push(crew_update("u$i", 31 + i, "banner", "job", "update number $i")) }
+    messages.push(crew_said("z", 40, "banner", "finished"))
+    messages[36].turn_id = "job"
+    app.apply(crew_page(1, move messages))
+    let _ = draw(mut t, mut app)
+    let _ = app.perform(.Expand("updates:banner/job"))
+    let _ = draw(mut t, mut app)
+    press(mut app, terminal.KEY_END)
+    let open = draw(mut t, mut app)
+    assert open.contains("▾ 6 updates") && open.contains("update number 5")
+    let top = open.lines()[0].clone()
+    let head = row_of(open, "6 updates")
+    let _ = app.perform(.Expand("updates:banner/job"))
+    let closed = draw(mut t, mut app)
+    assert closed.lines()[0] == top && row_of(closed, "▸ 6 updates") == head
+    assert !closed.contains("scrolled up")
+
+    let more = talk(30, 0, 0)
+    for i in 0..6u64 { more.push(crew_update("u$i", 31 + i, "banner", "job", "update number $i")) }
+    more.push(crew_said("z", 40, "banner", "finished"))
+    more[36].turn_id = "job"
+    more.push(crew_said("y", 41, "", "thank you"))
+    app.apply(crew_page(2, move more))
+    let filled = draw(mut t, mut app)
+    assert filled.contains("thank you") && filled.lines()[0] == top
+}
+
+test "older messages arrive above without moving the view, date row and all" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.set_wall(CREW_NOW_MS)
+    let new: Vec<obt_model.Message> = numbered(100, 140)
+    for i in 0..new.len() { new[i].created_at = "2026-12-26T10:00:00Z" }
+    app.apply(.PageLoaded(obt_model.Page { chat: on("a1"), active_turn_id: "", revision: 1, messages: move new, older_cursor: "c1", older: false, turn_age_ms: 0 }))
+    let _ = draw(mut t, mut app)
+    press(mut app, terminal.KEY_HOME)
+    let top = draw(mut t, mut app)
+    assert top.lines()[0].contains("Yesterday") && top.lines()[2].contains("You · 10:00")
+    let older: Vec<obt_model.Message> = numbered(60, 100)
+    for i in 0..older.len() { older[i].created_at = "2026-12-26T09:00:00Z" }
+    app.apply(page("a1", move older, "", true))
+    let after = draw(mut t, mut app)
+    assert after.lines()[2] == top.lines()[2] && after.lines()[3] == top.lines()[3]
+}
+
+test "every message names its author and time, days are separated, the coordinator is one line" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        app.set_wall(CREW_NOW_MS)
+        app.set_zone(3600)
+        let old = crew_said("m0", 1, "", "from before")
+        old.created_at = "2026-12-20T08:05:00Z"
+        let asked = crew_said("m1", 2, "", "please")
+        asked.created_at = "2026-12-26T23:30:00Z"
+        let note = crew_said("m2", 3, "", "Copy Helper Sonnet, Market Scout Flash")
+        note.author = .System
+        note.created_at = "2026-12-26T23:31:00Z"
+        let one = crew_said("m3", 4, "scout", "first answer")
+        one.created_at = "2026-12-26T23:32:00Z"
+        let two = crew_said("m4", 5, "scout", "second answer")
+        two.created_at = "2026-12-26T23:33:00Z"
+        two.status = .Streaming
+        let other = crew_said("m5", 6, "", "from a colleague")
+        other.sender_id = "u7"
+        other.sender = "Ola"
+        other.created_at = "2026-12-26T23:34:00Z"
+        app.apply(crew_page(1, [old, asked, note, one, two, other]))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_HOME)
+        let top = draw(mut t, mut app)
+        assert top.contains("Sun 20 Dec") && top.contains("You · 09:05")
+        press(mut app, terminal.KEY_END)
+        let big = tui.TestApp.new<u8>(100, 40)
+        let screen = draw(mut big, mut app)
+        // Half past midnight here: the message of the 26th in UTC is from today.
+        assert screen.contains("── Today ──") && screen.contains("You · 00:30")
+        assert screen.contains("→ Copy Helper Sonnet, Market Scout Flash")
+        assert screen.contains("Market Scout Flash · 00:32") && screen.contains("Market Scout Flash · 00:33 ⠹")
+        assert screen.contains("Ola · 00:34")
+    }
+}
+
+test "updates of one turn are counted above the answer, the latest is in the bar" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.apply(crew_running(["scout"]))
+    app.apply(crew_page(1, [
+        crew_said("m1", 1, "", "Compare them"),
+        crew_update("m2", 2, "scout", "a", "opening the first page"),
+        crew_said("m3", 3, "copy", "meanwhile I draft"),
+        crew_update("m4", 4, "scout", "a", "opening the second page"),
+    ]))
+    let working = draw(mut t, mut app)
+    assert working.contains("▸ 2 updates") && !working.contains("opening the first page")
+    assert working.split("opening the second page").len() == 2
+    assert row_of(working, "opening the second page") > row_of(working, "1 working")
+
+    app.apply(crew_page(2, [
+        crew_said("m1", 1, "", "Compare them"),
+        crew_update("m2", 2, "scout", "a", "opening the first page"),
+        crew_said("m3", 3, "copy", "meanwhile I draft"),
+        crew_update("m4", 4, "scout", "a", "opening the second page"),
+        crew_update("m5", 5, "scout", "a", "done with both"),
+    ]))
+    let answer = crew_said("m6", 6, "scout", "Both cost the same")
+    answer.turn_id = "a"
+    app.apply(crew_page(3, [
+        crew_said("m1", 1, "", "Compare them"),
+        crew_update("m2", 2, "scout", "a", "opening the first page"),
+        crew_said("m3", 3, "copy", "meanwhile I draft"),
+        crew_update("m4", 4, "scout", "a", "opening the second page"),
+        crew_update("m5", 5, "scout", "a", "done with both"),
+        answer,
+    ]))
+    app.apply(crew_tasks([]))
+    let done = draw(mut t, mut app)
+    assert row_of(done, "▸ 3 updates") + 1 == row_of(done, "Both cost the same")
+    let _ = app.perform(.Expand("updates:scout/a"))
+    let open = draw(mut t, mut app)
+    assert open.contains("opening the first page") && open.contains("done with both")
+}
+
+test "a sent channel message gets the host's id: once on screen, never lost" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        app.apply(crew_page(1, [crew_said("m1", 1, "", "yes")]))
+        let _ = draw(mut t, mut app)
+        type_text(mut app, "@zrodla marketing flash yes")
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "send c1 [@[Źródła Marketing Flash](agent:zr) yes]")
+        assert draw(mut t, mut app).contains("sending")
+
+        // A colleague writes the same words; a page without mine keeps the waiting one.
+        let theirs = crew_said("m2", 2, "", "@[Źródła Marketing Flash](agent:zr) yes")
+        theirs.sender_id = "u7"
+        theirs.sender = "Ola"
+        app.apply(crew_page(2, [crew_said("m1", 1, "", "yes"), theirs.clone()]))
+        app.apply(.Sent("test-1"))
+        let waiting = draw(mut t, mut app)
+        assert app.chats[app.chat_at(crew_room())].entries.len() == 3 && !waiting.contains("sending")
+
+        // The host writes the name in its own case.
+        app.apply(crew_page(3, [crew_said("m1", 1, "", "yes"), theirs.clone(), crew_said("m3", 3, "", "@[Źródła Marketing Flash](agent:zr) yes")]))
+        let after = draw(mut t, mut app)
+        let c = app.chat_at(crew_room())
+        assert app.chats[c].entries.len() == 3 && app.chats[c].entries[2].msg.id == "m3" && !app.chats[c].entries[2].pending
+        assert after.contains("@Źródła Marketing Flash yes") && !after.contains("agent:zr") && !after.contains("sending")
+    }
+}
+
+test "two equal messages wait for two copies, an old one does not take their place" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    app.apply(crew_page(1, [crew_said("m5", 5, "", "go")]))
+    type_text(mut app, "go")
+    press(mut app, terminal.KEY_ENTER)
+    type_text(mut app, "go")
+    press(mut app, terminal.KEY_ENTER)
+    let c = app.chat_at(crew_room())
+    // An older equal message shows up only now, in a page that does not join what is here.
+    app.apply(crew_page(2, [crew_said("m4", 4, "", "go")]))
+    assert app.chats[c].entries.len() == 3
+    app.apply(crew_page(3, [crew_said("m4", 4, "", "go"), crew_said("m5", 5, "", "go"), crew_said("m6", 6, "", "go")]))
+    assert app.chats[c].entries.len() == 4 && app.chats[c].entries[3].pending
+    app.apply(crew_page(4, [crew_said("m4", 4, "", "go"), crew_said("m5", 5, "", "go"), crew_said("m6", 6, "", "go"), crew_said("m7", 7, "", "go")]))
+    assert app.chats[c].entries.len() == 4 && !app.chats[c].entries[3].pending
+    let _ = draw(mut t, mut app)
+}
+
+test "empty, loading, connecting and offline are four different screens" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        assert draw(mut t, mut app).contains("No messages yet. Write the first one below.")
+        app.switch_to(on("a2"))
+        assert draw(mut t, mut app).contains("Loading messages…")
+        app.apply(.Connecting("home"))
+        app.set_now(1000)
+        let connecting = draw(mut t, mut app)
+        assert connecting.contains("Connecting to home…") && !connecting.contains("Still trying")
+        assert app.wake_ms() == 11_000
+        app.set_now(11_000)
+        assert draw(mut t, mut app).contains("Still trying.")
+        app.apply(.Offline("gone", 5))
+        let off = draw(mut t, mut app)
+        assert off.contains("home is offline.") && off.contains("[ Try again  Ctrl+R ]")
+        // What is on screen stays while offline.
+        app.switch_to(on("a1"))
+        app.apply(page("a1", numbered(0, 3), "", false))
+        assert draw(mut t, mut app).contains("message number 2")
+    }
+}
+
+test "messages are chosen with the arrows: Enter opens blocks or copies the link" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let first = msg("m1", .Assistant, "see https://example.test/page, please")
+    let second = msg("m2", .Assistant, "checked")
+    second.turn_id = "t5"
+    app.apply(page("a1", [first, msg("m0", .User, "and")], "", false))
+    app.apply(.TurnStarted(on("a1"), "t5"))
+    app.apply(.TurnSteps(on("a1"), [obt_model.Step { call_id: "1", detail: "make check", error: "" }]))
+    app.apply(page("a1", [msg("m1", .Assistant, "see https://example.test/page, please"), second], "", false))
+    app.apply(.TurnCompleted(on("a1"), "completed"))
+    let _ = draw(mut t, mut app)
+    assert !app.transcript_input(.Key(Key { code: terminal.KEY_UP, mods: 0 }))
+    let _ = app.focus_transcript()
+    assert app.transcript_focused() && app.chats[0].selected == "m2"
+    assert app.transcript_input(.Key(Key { code: terminal.KEY_ENTER, mods: 0 }))
+    assert draw(mut t, mut app).contains("✓ make check")
+    assert app.transcript_input(.Key(Key { code: terminal.KEY_LEFT, mods: 0 }))
+    assert !draw(mut t, mut app).contains("✓ make check")
+    assert app.transcript_input(.Key(Key { code: terminal.KEY_UP, mods: 0 }))
+    assert app.chats[0].selected == "m1"
+    assert app.transcript_input(.Key(Key { code: terminal.KEY_ENTER, mods: 0 }))
+    assert app.take_copy() is .Some(url) && url == "https://example.test/page" && app.notice == "Link copied"
+    assert app.transcript_input(.Key(Key { code: 'c', mods: terminal.MOD_CTRL }))
+    assert app.take_copy() is .Some(all) && all.starts_with("see https")
+    // Typing belongs to the message box.
+    assert !app.transcript_input(.Key(Key { code: 'h', mods: 0 }))
+    assert !app.transcript_focused()
 }

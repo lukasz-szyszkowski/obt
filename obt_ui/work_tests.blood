@@ -1,28 +1,250 @@
 namespace obt_ui
 
-fn running(id: str, agent_id: str) -> obt_model.ChannelTask {
-    obt_model.ChannelTask {
-        id: id.clone(), parent_id: "", agent_id: agent_id.clone(), state: .Running, starting: false,
-        request_message_id: "m1", requested_at: "", instruction: "draft", error: "",
-    }
+// Helpers of the channel tests, also used by the tests of mentions and of the conversation.
+
+priv fn crew_member(id: str, name: str, role: str) -> obt_model.Agent {
+    let a = agent(id, name)
+    a.title = role.clone()
+    a
 }
+
+priv fn crew_room() -> obt_model.ChatRef {
+    obt_model.ChatRef.channel("c1")
+}
+
+priv fn crew_channel(lead: str, move members: Vec<str>) -> obt_model.Event {
+    .Channels([obt_model.Channel { id: "c1", parent_id: "", name: "Launch room", title: "", lead_agent_id: lead.clone(), member_ids: move members, archived: false, unread: 0, active_tasks: 0, open_tasks: 0, preview_author: "", preview: "", updated_at: "", stopped_agent_ids: [] }])
+}
+
+/// A signed-in app looking at a channel with a lead and six members.
+priv fn crew() -> App {
+    let app = online()
+    app.apply(.Agents([
+        crew_member("copy", "Copy Helper Sonnet", "writer"),
+        crew_member("flash", "Copy Helper Flash", "writer"),
+        crew_member("scout", "Market Scout Flash", "research"),
+        crew_member("banner", "Banner Maker Sonnet", "design"),
+        crew_member("zr", "Źródła Marketing Flash", "sources"),
+        crew_member("log", "Łódź [test] Bot", "tests"),
+    ]))
+    app.apply(crew_channel("copy", ["copy", "flash", "scout", "banner", "zr", "log"]))
+    app.switch_to(crew_room())
+    let _ = app.take_commands()
+    app
+}
+
+/// A message of a channel; an empty `who` is the user.
+priv fn crew_said(id: str, seq: u64, who: str, text: str) -> obt_model.Message {
+    let m = msg(id, if who.is_empty() { .User } else { .Agent }, text)
+    m.sequence = seq
+    m.sender_id = who.clone()
+    m.sender = if who.is_empty() { "" } else if who == "scout" { "Market Scout Flash" } else if who == "banner" { "Banner Maker Sonnet" } else { "Copy Helper Sonnet" }
+    m
+}
+
+priv fn crew_update(id: str, seq: u64, who: str, turn: str, text: str) -> obt_model.Message {
+    let m = crew_said(id, seq, who, text)
+    m.item_type = "commentary"
+    m.turn_id = turn.clone()
+    m
+}
+
+priv fn crew_page(revision: u64, move messages: Vec<obt_model.Message>) -> obt_model.Event {
+    .PageLoaded(obt_model.Page { chat: crew_room(), active_turn_id: "", revision, messages, older_cursor: "", older: false, turn_age_ms: 0 })
+}
+
+priv fn crew_task(id: str, who: str, state: obt_model.TaskState, at: str) -> obt_model.ChannelTask {
+    obt_model.ChannelTask { id: id.clone(), parent_id: "", agent_id: who.clone(), state, starting: false, request_message_id: "m1", requested_at: at.clone(), instruction: "draft", error: "" }
+}
+
+priv fn crew_tasks(move tasks: Vec<obt_model.ChannelTask>) -> obt_model.Event {
+    .ChannelTasks(crew_room(), tasks)
+}
+
+priv fn crew_running(who: Vec<str>) -> obt_model.Event {
+    let tasks: Vec<obt_model.ChannelTask> = []
+    for i in 0..who.len() { tasks.push(crew_task("t$i", who[i], .Running, "2026-12-27T13:0$i:00Z")) }
+    .ChannelTasks(crew_room(), move tasks)
+}
+
+/// 2026-12-27T13:10:00Z
+const CREW_NOW_MS: u64 = 1_798_377_000_000
 
 test "stopping one busy agent of a channel is direct, several are asked about first" {
     let t = tui.TestApp.new<u8>(100, 30)
-    let app = online()
-    let channel = obt_model.ChatRef.channel("c1")
-    app.switch_to(channel)
-    app.apply(.ChannelTasks(channel.clone(), [running("t1", "a1")]))
-    let _ = app.take_commands()
+    let app = crew()
+    app.apply(crew_running(["copy"]))
     let _ = app.stop()
     assert has(sent_commands(mut app), "interrupt c1")
-    app.apply(.ChannelTasks(channel.clone(), [running("t1", "a1"), running("t2", "a2")]))
+    app.apply(crew_running(["copy", "scout"]))
     assert draw(mut t, mut app).contains("2 working")
     let _ = app.stop()
     assert app.panel == .Work && sent_commands(mut app).len() == 0
-    assert draw(mut t, mut app).contains("Stop all 2 tasks")
+    let window = draw(mut t, mut app)
+    assert window.contains("Stop all 2 agents") && window.contains("Stop Market Scout Flash")
     press(mut app, terminal.KEY_ENTER)
     assert app.panel == .None && has(sent_commands(mut app), "interrupt c1")
-    let _ = app.perform(.StopTask("t2"))
-    assert has(sent_commands(mut app), "stop c1 t2")
+
+    // Any single agent can be stopped from the window with the keys.
+    let _ = app.stop()
+    press(mut app, terminal.KEY_DOWN)
+    press(mut app, terminal.KEY_DOWN)
+    press(mut app, terminal.KEY_ENTER)
+    let out = sent_commands(mut app)
+    assert out.len() == 1 && out[0] == "stop c1 t1"
+
+    let _ = app.stop()
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .None && sent_commands(mut app).len() == 0
+}
+
+test "the work bar: one, three and six agents, one row on a small screen" {
+    for s in sizes() {
+        for size in [1u64, 3, 6] {
+            let t = tui.TestApp.new<u8>(s.cols, s.rows)
+            let app = crew()
+            app.set_wall(CREW_NOW_MS)
+            app.apply(crew_page(1, [crew_said("m1", 1, "", "Draft it"), crew_update("m2", 2, "copy", "a", "Reading the old page")]))
+            let all = ["copy", "flash", "scout", "banner", "zr", "log"]
+            let names: Vec<str> = []
+            for i in 0..size { names.push(if size == 3 && i == 1 { "scout" } else if size == 3 && i == 2 { "banner" } else { all[i] }.clone()) }
+            let n = names.len()
+            app.apply(crew_running(names))
+            let screen = draw(mut t, mut app)
+            assert screen.contains("$n working")
+            if s.rows < 20 {
+                assert app.work.drawn == 1 && screen.contains("10m 0s")
+                assert screen.contains(if n == 1 { "[ Stop ]" } else { "[ Stop… ]" })
+            } else {
+                assert screen.contains("[ Stop all ]") && screen.contains("Copy Helper Sonnet")
+                assert screen.contains("Reading the old page")
+                assert app.work.drawn == (if n > 4 { 6 } else { n + 1 })
+                assert screen.contains("+2 more") == (n == 6)
+            }
+        }
+    }
+}
+
+test "the clock of the bar runs only while someone works" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.set_wall(CREW_NOW_MS)
+    app.set_now(10_000)
+    app.apply(crew_page(1, [crew_said("m1", 1, "", "Draft it")]))
+    let _ = draw(mut t, mut app)
+    assert app.wake_ms() == 0 && app.work.drawn == 0
+
+    app.apply(crew_tasks([crew_task("t1", "copy", .Running, "2026-12-27T13:08:48Z")]))
+    assert draw(mut t, mut app).contains("1m 12s")
+    assert app.wake_ms() == 11_000
+    // A second later only the time and the mark change.
+    app.set_now(11_000)
+    app.set_wall(CREW_NOW_MS + 1000)
+    assert draw(mut t, mut app).contains("1m 13s")
+    assert t.ansi_len() < 1000
+
+    // Who finished stays for two seconds as done.
+    app.apply(crew_tasks([crew_task("t1", "copy", .Completed, "2026-12-27T13:08:48Z")]))
+    assert draw(mut t, mut app).contains("✓ Copy Helper Sonnet")
+    assert app.wake_ms() == 13_000
+    app.set_now(12_900)
+    assert draw(mut t, mut app).contains("done")
+    app.set_now(13_000)
+    assert !draw(mut t, mut app).contains("✓ Copy Helper Sonnet")
+    assert app.wake_ms() == 0 && app.work.drawn == 0
+}
+
+test "rows keep the order of the start and whoever waits for the user is last" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.apply(crew_running(["copy", "scout", "banner"]))
+    let _ = draw(mut t, mut app)
+    // The host lists them in another order, one now waits for an approval.
+    app.apply(crew_tasks([
+        crew_task("t2", "banner", .Running, "2026-12-27T13:02:00Z"),
+        crew_task("t0", "copy", .Waiting, "2026-12-27T13:00:00Z"),
+        crew_task("t1", "scout", .Running, "2026-12-27T13:01:00Z"),
+        crew_task("t3", "flash", .Queued, "2026-12-27T13:03:00Z"),
+    ]))
+    app.apply(.ApprovalAsked(obt_model.Approval { request_id: "9", chat: crew_room(), agent_id: "copy", kind: "command", command: "make notes", cwd: "", reason: "", detail: "" }))
+    let screen = draw(mut t, mut app)
+    let bar: Vec<str> = []
+    for l in screen.lines() {
+        if l.contains("[ Stop ]") { bar.push(l.clone()) }
+    }
+    assert bar.len() == 4
+    assert bar[0].contains("Market Scout Flash") && bar[1].contains("Banner Maker Sonnet")
+    assert bar[2].contains("⋮ Copy Helper Flash") && bar[2].contains("queued")
+    assert bar[3].contains("! Copy Helper Sonnet") && bar[3].contains("needs your approval")
+}
+
+test "stopped and failed work stays until the next message" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.apply(crew_page(1, [crew_said("m1", 1, "", "Draft it")]))
+    app.apply(crew_running(["copy", "scout"]))
+    let _ = draw(mut t, mut app)
+    let failed = crew_task("t1", "scout", .Failed, "2026-12-27T13:01:00Z")
+    failed.error = "no access to the page"
+    app.apply(crew_tasks([crew_task("t0", "copy", .Paused, "2026-12-27T13:00:00Z"), failed]))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("■ Copy Helper Sonnet") && screen.contains("write “continue” to resume")
+    assert screen.contains("✗ Market Scout Flash") && screen.contains("no access to the page")
+    assert !screen.contains("[ Stop")
+    app.set_now(60_000)
+    assert draw(mut t, mut app).contains("■ Copy Helper Sonnet")
+    type_text(mut app, "continue")
+    press(mut app, terminal.KEY_ENTER)
+    let after = draw(mut t, mut app)
+    assert !after.contains("■") && !after.contains("✗")
+
+    // Old failures of a channel opened later are not brought up.
+    let other = crew()
+    other.apply(crew_page(1, [crew_said("m1", 1, "", "Draft it"), crew_said("m2", 2, "", "thanks")]))
+    other.apply(crew_tasks([crew_task("t0", "copy", .Failed, "")]))
+    assert !draw(mut t, mut other).contains("✗")
+}
+
+test "stopping an agent takes all its tasks and says whom else it stops" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    let child = crew_task("t3", "banner", .Running, "2026-12-27T13:03:00Z")
+    child.parent_id = "t1"
+    app.apply(crew_tasks([
+        crew_task("t1", "copy", .Running, "2026-12-27T13:01:00Z"),
+        crew_task("t2", "copy", .Queued, "2026-12-27T13:02:00Z"),
+        child,
+    ]))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("also stops Banner Maker Sonnet")
+    let _ = app.stop()
+    assert draw(mut t, mut app).contains("also stops Banner Maker Sonnet")
+    press(mut app, terminal.KEY_ESCAPE)
+    let _ = app.perform(.StopTask("t1"))
+    let out = sent_commands(mut app)
+    assert out.len() == 2 && out[0] == "stop c1 t1" && out[1] == "stop c1 t2"
+    let _ = app.perform(.StopAll)
+    assert has(sent_commands(mut app), "interrupt c1")
+}
+
+test "the list of members says role, state and lead and leads to their chats" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        app.apply(crew_running(["scout"]))
+        let _ = app.perform(.Members)
+        assert app.panel == .Work
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Members · # Launch room") && screen.contains("Źródła Marketing Flash")
+        assert screen.contains("lead") && screen.contains("research") && screen.contains("working")
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, '@')
+        assert app.panel == .None && app.current == crew_room()
+        assert app.chats[app.chat_at(crew_room())].draft.text() == "@Copy Helper Flash "
+        let _ = app.perform(.Members)
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, terminal.KEY_ENTER)
+        assert app.current == on("scout") && app.panel == .None
+    }
 }
