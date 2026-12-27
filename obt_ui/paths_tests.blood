@@ -384,3 +384,43 @@ test "Ctrl+C in the conversation copies the message and pressed again quits" {
     assert ctrl(mut app, 'c') == .Redraw && app.take_copy() is .Some(text) && text.contains("hi")
     assert ctrl(mut app, 'c') == .Quit
 }
+
+test "the text of a thread not started yet can be found again, also after another server" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = two_places()
+    let _ = ctrl(mut app, 't')
+    assert app.current.is_draft()
+    type_text(mut app, "plan for later")
+    hit_on(mut t, mut app, "Banner Maker Sonnet")
+    assert app.current == on("banner")
+    hit_on(mut t, mut app, "New thread  ")
+    assert app.current.is_draft() && draw(mut t, mut app).contains("› plan for later")
+    hit_on(mut t, mut app, "Banner Maker Sonnet")
+
+    let _ = ctrl(mut app, 'g')
+    type_text(mut app, "office")
+    press(mut app, terminal.KEY_ENTER)
+    office(mut app)
+    let _ = ctrl(mut app, 'g')
+    type_text(mut app, "home")
+    press(mut app, terminal.KEY_ENTER)
+    home_again(mut app)
+    app.switch_to(on("flash"))
+    let _ = ctrl(mut app, 't')
+    assert draw(mut t, mut app).contains("› plan for later")
+}
+
+test "an open question in a thread of a channel is answered from its card once" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = two_places()
+    app.apply(asked_in(crew_room(), "\"q7\"", [question("q1", "Which month?", false, false, [choice("March", ""), choice("April", "")])]))
+    let _ = ctrl(mut app, 'o')
+    assert app.current == crew_room()
+    let _ = draw(mut t, mut app)
+    press(mut app, '2')
+    press(mut app, terminal.KEY_ENTER)
+    let out = sent_commands(mut app)
+    assert has(out, "answer \"q7\" q1=April")
+    press(mut app, terminal.KEY_ENTER)
+    assert !has(sent_commands(mut app), "answer")
+}

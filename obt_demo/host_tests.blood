@@ -122,7 +122,7 @@ priv fn Run.said(r: Run) -> str {
 }
 
 priv fn Run.tasks_in(r: Run, channel: str, state: obt_model.TaskState) -> u64 {
-    let tasks = try { r.app.tasks.get(obt_model.ChatRef.channel(channel).owner_key())? } catch { std.NotFound { .. } => return 0 }
+    let tasks = r.app.all_tasks(obt_model.ChatRef.channel(channel))
     let n: u64 = 0
     for t in tasks {
         if t.state == state { n += 1 }

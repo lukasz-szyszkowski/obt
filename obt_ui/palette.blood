@@ -698,8 +698,8 @@ priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on:
     let taken = l.cols(app.wm) - used
     if !it.detail.is_empty() && room > taken + 9 { l.add("   ${app.cut(it.detail, room - taken - 3)}", dim()) }
     if right_cols > 0 {
-        let at = l.cols(app.wm)
-        if inner > at + right_cols + 1 { l.add(spaces(inner - at - right_cols - 1), St {}) }
+        let left_cols = l.cols(app.wm)
+        if inner > left_cols + right_cols + 1 { l.add(spaces(inner - left_cols - right_cols - 1), St {}) }
         l.add(right, dim())
     }
     for s in 0..l.spans.len() { l.spans[s].hit = .Some(.Row(at)) }

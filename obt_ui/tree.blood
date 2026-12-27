@@ -519,6 +519,8 @@ priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: 
 
     // Which threads are shown, and which of them.
     let draft = app.current.same_owner(chat) && app.current.is_draft()
+    // One that was written and left; its text would be out of sight without a row.
+    let parked: Option<obt_model.ChatRef> = if draft { .None } else { app.unsent_thread(chat) }
     let picked: Vec<u64> = []
     let hidden: Vec<u64> = []
     let order = app.tree_thread_order(chat, threads)
@@ -549,7 +551,7 @@ priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: 
     for i in picked {
         if app.current.same_owner(chat) && app.current.thread_id == threads[i].id { current_shown = true }
     }
-    let expandable = threads.len() > 0 || draft || (app.agent_index(chat.owner_id) is .Some(a) && chat.is_agent() && app.agents[a].thread_unread > 0)
+    let expandable = threads.len() > 0 || draft || parked is .Some(_) || (app.agent_index(chat.owner_id) is .Some(a) && chat.is_agent() && app.agents[a].thread_unread > 0)
     let out: Vec<ListRow> = [ListRow {
         kind: .Chat,
         label: c.label.clone(),
@@ -564,6 +566,9 @@ priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: 
 
     if draft && !filtering {
         out.push(ListRow { kind: .Thread, label: "New thread", act: .OpenChat(app.current.clone()), depth: 1, current: true })
+    }
+    if !filtering && parked is .Some(left) {
+        out.push(ListRow { kind: .Thread, label: "New thread", act: .OpenChat(left.clone()), depth: 1, detail: "draft, not sent" })
     }
     for i in picked { out.push(app.tree_thread(chat, threads[i])) }
     if !open { return out }

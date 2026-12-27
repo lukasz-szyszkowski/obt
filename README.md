@@ -6,7 +6,7 @@ Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not
 
 > **Status: early MVP.** It works with a real server on macOS arm64. The Linux x86_64 build has not been run yet.
 
-It offers live chat with agents, history, questions and approvals, turn interruption and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
+It offers live chat with agents, channels and threads, folders and pins, history, questions and approvals, stopping work and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
 ## Running
 
@@ -20,31 +20,54 @@ On first start, enter your account email address, then the code sent to it. If t
 
 ## Keys
 
+`F1` shows the full list inside the program. Everything can be done with the keyboard alone or with the mouse alone.
+
 | Key | Action |
 |---|---|
+| Ctrl+P | commands: finds agents, channels, threads, servers and actions |
+| Ctrl+G | switch server |
+| Ctrl+L | chat list; type to filter it, Alt+Enter for the actions of a row |
+| Ctrl+O | next chat that waits for you |
+| Ctrl+T | new thread |
+| F2 | rename the thread or the selected folder |
+| Alt+Up, Alt+Down | previous, next chat |
+| Tab, Shift+Tab | next, previous area: message, question, list, conversation |
+| Esc | one step back; twice stops the turn, or asks which agent to stop |
+| Ctrl+Y, Ctrl+N | allow, deny an approval, once it has been on screen for a second |
 | Enter | send |
 | Alt+Enter, Ctrl+J | new line |
+| @ in a channel | pick who gets the message |
 | Up, Down in an empty box | earlier messages of yours |
 | PgUp, PgDn, Shift+Up, Shift+Down, mouse wheel | scroll |
 | Home, End in an empty box | start and end of the conversation |
-| Ctrl+K | quick agent switch |
-| Ctrl+L | agent list |
-| Alt+Up, Alt+Down | previous, next agent |
-| Ctrl+O | message queue; Delete or x cancels the selected message |
-| Tab | switch between a question and the message box |
-| Ctrl+Y, Ctrl+N | allow, deny an approval |
-| Esc | interrupt the turn (press twice if the box has text) |
-| Ctrl+R | reconnect |
-| F1, or ? in an empty box | help |
-| Ctrl+C twice | quit |
+| Ctrl+K, Ctrl+U, Ctrl+W, Ctrl+Z | delete to the end, to the start, a word; undo |
+| Ctrl+R | reconnect, while offline |
+| Ctrl+C | copy the selection or the chosen message; twice quits |
+
+### Mouse
+
+Click a row, a button or a name in the header. The right button opens the actions of a row. Drag over the conversation to select and copy, drag the edge of the list to resize it. To use the selection of the terminal, hold Shift (Option in iTerm2) or turn the mouse off in the commands.
+
+An approval takes two clicks: `Allow once`, then `Confirm`.
+
+### Cmd+P
+
+Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings are untested):
+
+| Terminal | Setting |
+|---|---|
+| Ghostty | `keybind = cmd+p=text:\x10` |
+| iTerm2 | Settings, Keys, Key Bindings: Cmd+P, Send Hex Code `0x10` |
+| kitty | `map cmd+p send_text all \x10` |
 
 ## Known limitations
 
-- Only one connection per account at a time.
+- Only one server is connected at a time. The others show what was last known of them.
 - The server must have the Team relay enabled. Private network mode turns it off.
 - Replies of Claude agents arrive whole, not as a stream, because the host sends them that way.
-- No attachments, channels or threads.
-- No sign-out inside the program.
+- No attachments.
+- Threads, channels and folders need a host recent enough to offer them.
+- The window needs at least 40 columns and 10 rows.
 
 ## Packages
 
@@ -54,6 +77,7 @@ On first start, enter your account email address, then the code sent to it. If t
 | `obt_net` | sign-in, connection, protocol |
 | `obt_ui` | screens and keys |
 | `obt` | the program |
+| `obt_demo` | the same interface with made-up data, without a network: `blood run obt_demo.main` |
 
 ## Building
 

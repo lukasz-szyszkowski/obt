@@ -661,7 +661,7 @@ priv fn App.list_archive_row(mut app: App, rows: Vec<ListRow>) {
             app.notice = "Stop the thread first."
         } else {
             let panel = app.panel
-            app.archive_thread(chat.clone())
+            app.archive_thread(chat)
             // The list keeps the focus, also when the thread on screen was archived.
             app.panel = panel
         }

@@ -65,7 +65,8 @@ pub fn App.active_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.Chan
     out
 }
 
-priv fn App.all_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
+/// Everything known of the work in this conversation, finished work too.
+pub fn App.all_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
     app.tasks.get(tasks_key(chat)) ?? []
 }
 

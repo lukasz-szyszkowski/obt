@@ -160,8 +160,9 @@ fn Demo.run_command(mut d: Demo, chat: obt_model.ChatRef, text: str) {
             d.launch_work(s, 200)
         }
     } else if command == "/noagents" {
-        d.tell(300, .Agents([]))
+        // Channels first: without agents the program opens a channel that is still listed.
         d.tell(300, .Channels([]))
+        d.tell(300, .Agents([]))
         d.later(8000, "", .Welcome(.Agents))
         d.later(8010, "", .Welcome(.Channels))
     } else if command == "/noservers" {
