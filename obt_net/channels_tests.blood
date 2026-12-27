@@ -1,7 +1,477 @@
 namespace obt_net
 
-test "without channel support a command is answered and nothing is scheduled" {
-    let e = Engine.new("/tmp/obt-channels")
-    e.channels_command(.StopTask(obt_model.ChatRef.channel("c1"), "t1"))
-    assert e.take_events().len() == 1 && e.channels_due() == NEVER
+// Channels against the fake host of engine_tests.blood. Its `muted` keeps it from answering, and
+// the rig below answers instead, so each test says what the host holds.
+
+const ALL_PARTS: str = r#"["channel-chats-v1","channel-attention-v1","sidebar-folders-v1","sidebar-pins-v1","agent-hidden-v1"]"#
+const OWN_MEMBER: str = r#"{"id":"m-me","name":"Tester"}"#
+const GENERAL: str = r#"[{"id":"c1","name":"general","title":"","leadAgentId":"a1","members":[{"agentId":"a1"},{"agentId":"a2"}],"archived":false,"unreadCount":2,"activeTasks":1,"openTasks":1,"createdAt":"2026-01-01T10:00:00.000Z","lastMessage":{"authorName":"Alpha","text":"done, @[Beta](agent:a2)","at":"2026-01-02T10:00:00.000Z"},"threads":[{"agentId":"a1","threadId":"ct-1"}]}]"#
+const ONE_THREAD: str = r#"{"threads":[{"id":"th1","parentChannelId":"c1","title":"release","archived":false,"createdAt":"2026-01-01T11:00:00.000Z","updatedAt":"2026-01-01T12:00:00.000Z","unreadCount":1,"activeTasks":0,"openTasks":0,"lastMessage":null,"threads":[{"agentId":"a2","threadId":"ct-th"}]}]}"#
+const TALK: str = r#"{"id":"cm1","sequence":1,"author":{"kind":"member","id":"m-me","name":"Tester"},"message":{"id":"x1","author":"user","text":"@[Alpha](agent:a1) go","createdAt":"2026-01-02T09:00:00.000Z","status":"completed"}},{"id":"cm2","sequence":2,"author":{"kind":"agent","id":"a1","name":"old name"},"superseded":true,"message":{"id":"x2","author":"assistant","text":"draft","status":"completed"}},{"id":"cm3","sequence":3,"author":{"kind":"agent","id":"a1","name":"old name"},"message":{"id":"x3","author":"assistant","text":"working","createdAt":"2026-01-02T09:01:00.000Z","status":"streaming"}},{"id":"cm4","sequence":4,"author":{"kind":"member","id":"m-other","name":"Colleague"},"message":{"id":"x4","author":"user","text":"thanks","status":"completed"}}"#
+const WORK: str = r#"{"id":"t1","ownerAgentId":"a1","state":"running","requestMessageId":"cm1","instruction":"go","parentTaskId":null},{"id":"t2","ownerAgentId":"a2","state":"queued","requestMessageId":"cm3","instruction":"help","parentTaskId":"t1"},{"id":"t3","ownerAgentId":"a2","state":"completed","requestMessageId":"cm1","instruction":"old","parentTaskId":null}"#
+
+priv struct Rig {
+    e: Engine
+    h: FakeHost
+    /// Requests of the host already dealt with.
+    next: u64
+    seen: Vec<obt_model.Event>
+    capabilities: str
+    /// Replies by "METHOD path", and for a history read by "METHOD path channelId".
+    replies: Map<str, str>
+    /// Same keys: answered with this status and an error.
+    refused: Map<str, u64>
+    /// Requests containing this wait for `rig_answer`; "" for none.
+    held: str
+    /// Test-clock time of each history read.
+    read_times: Vec<u64>
+}
+
+priv fn history_of(channel_id: str, revision: u64, messages: str, tasks: str) -> str {
+    "{\"channel\":{\"id\":\"${channel_id}\",\"revision\":${revision}},\"messages\":[${messages}],\"tasks\":[${tasks}],\"startingTaskIds\":[\"t2\"],\"olderCursor\":5,\"throughSequence\":6}"
+}
+
+priv fn rig_new() -> Rig {
+    let h = fake_host()
+    h.muted = "/v1/"
+    let replies: Map<str, str> = Map.new()
+    replies.insert("GET /v1/me", OWN_MEMBER.clone())
+    replies.insert("GET /v1/channels", GENERAL.clone())
+    replies.insert("POST /v1/channel-threads/list", ONE_THREAD.clone())
+    replies.insert("POST /v1/channels/read c1", history_of("c1", 1, TALK, WORK))
+    Rig {
+        e: Engine.new(TEST_DIR), h, next: 0, seen: [], capabilities: ALL_PARTS, replies, refused: Map.new(),
+        held: "", read_times: [],
+    }
+}
+
+priv fn rig_collect(mut r: Rig) {
+    let ready = r.e.take_events()
+    for i in 0..ready.len() {
+        r.seen.push(ready[i].event.clone())
+        note(mut r.h, ready[i])
+    }
+}
+
+/// Answers the request at `index` of the host.
+priv fn rig_answer(mut r: Rig, index: u64) fails { LinkError } {
+    let line = r.h.requests[index].clone()
+    let key = if line == "POST /v1/channels/read" { "$line ${json_text(r.h.bodies[index], "channelId")}" } else { line.clone() }
+    let id = r.h.ids[index].clone()
+    let refusal = r.refused.lookup(key)
+    if refusal is .None { refusal = r.refused.lookup(line) }
+    if refusal is .Some(status) {
+        host_send(mut r.h, CHANNEL_RPC, "{\"version\":2,\"type\":\"response\",\"requestId\":\"${id}\",\"result\":{\"status\":${status},\"body\":{\"error\":{\"message\":\"not allowed here\"}}}}")?
+        return
+    }
+    let body = if line == "GET /v1/compatibility" {
+        "{\"protocol\":{\"minimum\":9,\"maximum\":9},\"capabilities\":${r.capabilities}}"
+    } else if r.replies.lookup(key) is .Some(set) {
+        set
+    } else if r.replies.lookup(line) is .Some(set) {
+        set
+    } else {
+        let path = line.replace("GET ", "").replace("POST ", "")
+        reply_for(r.h, path)
+    }
+    respond(mut r.h, id, body)?
+}
+
+priv fn rig_settle(mut r: Rig) needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    loop {
+        flush_host(mut r.e, mut r.h)
+        rig_collect(mut r)
+        pump(mut r.e, mut r.h)?
+        let answered = false
+        while r.next < r.h.requests.len() {
+            let index = r.next
+            r.next += 1
+            if r.h.requests[index] == "POST /v1/channels/read" { r.read_times.push(now_ms()) }
+            if !r.held.is_empty() && r.h.requests[index].contains(r.held) { continue }
+            rig_answer(mut r, index)?
+            answered = true
+        }
+        if !answered { break }
+    }
+}
+
+priv fn rig_command(mut r: Rig, move order: obt_model.Command)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let _ = r.e.command(order)
+    rig_collect(mut r)
+    rig_settle(mut r)?
+}
+
+/// Moves the clock the way the network loop sleeps: in small steps, a tick after each.
+priv fn rig_advance(mut r: Rig, ms: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let left = ms
+    loop {
+        let step = std.num.min<u64>(left, 100)
+        std.sys.Clock.Test.advance(std.time.millis(step.to_i64()))
+        r.e.tick()
+        rig_collect(mut r)
+        rig_settle(mut r)?
+        left -= step
+        if left == 0 { break }
+    }
+}
+
+priv fn rig_event(mut r: Rig, payload: str) needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    queue_event(mut r.h, payload)?
+    rig_settle(mut r)?
+}
+
+priv fn rig_connect(mut r: Rig)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    saved_session()?
+    r.e.start()
+    rig_command(mut r, obt_model.Command.SelectServer(TEST_HOST, 1))?
+    rig_advance(mut r, 0)?
+    assert r.e.phase == Phase.Online
+}
+
+priv fn channel_changed(r: Rig, id: str, revision: u64) -> str {
+    "{\"type\":\"channels-changed\",\"channelId\":\"${id}\",\"revision\":${revision}}"
+}
+
+priv fn sent_to(r: Rig, request: str) -> u64 { count(r.h.requests, request) }
+
+priv fn last_body(r: Rig, request: str) -> str {
+    let out = "<no such request>"
+    for i in 0..r.h.requests.len() {
+        if r.h.requests[i] == request { out = r.h.bodies[i].clone() }
+    }
+    out
+}
+
+priv fn pages_seen(r: Rig) -> Vec<obt_model.Page> {
+    let out: Vec<obt_model.Page> = []
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .PageLoaded(page) { out.push(page.clone()) }
+    }
+    out
+}
+
+priv fn channels_seen(r: Rig) -> Vec<obt_model.Channel> {
+    let out: Vec<obt_model.Channel> = []
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .Channels(list) { out = list.clone() }
+    }
+    out
+}
+
+priv fn tasks_seen(r: Rig) -> Vec<obt_model.ChannelTask> {
+    let out: Vec<obt_model.ChannelTask> = []
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .ChannelTasks(_, list) { out = list.clone() }
+    }
+    out
+}
+
+fn channel_of(id: str) -> obt_model.ChatRef { obt_model.ChatRef.channel(id) }
+
+fn thread_of(channel_id: str, thread_id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Channel, owner_id: channel_id.clone(), thread_id: thread_id.clone() }
+}
+
+test "a server with channels lists them with their threads and tells own messages apart" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        assert sent_to(r, "GET /v1/me") == 1 && sent_to(r, "GET /v1/channels") == 1
+        let supports = 0u64
+        let threads_supported = false
+        for i in 0..r.seen.len() {
+            if r.seen[i] is .Supports(features) {
+                supports += 1
+                assert features.channels && features.folders && features.pins
+                threads_supported = features.channel_threads
+            }
+        }
+        assert supports == 2 && threads_supported
+        let list = channels_seen(r)
+        assert list.len() == 2
+        assert list[0].id == "c1" && list[0].unread == 2 && list[0].active_tasks == 1
+        assert list[0].preview_author == "Alpha" && list[0].preview == "done, @Beta"
+        assert list[1].id == "th1" && list[1].parent_id == "c1" && list[1].name == "release"
+        assert list[1].member_ids.len() == 2 && list[1].lead_agent_id == "a1"
+        assert sent_to(r, "POST /v1/channels/read") == 0
+
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        assert sent_to(r, "POST /v1/channels/read") == 1
+        assert json_text(last_body(r, "POST /v1/channels/read"), "channelId") == "c1"
+        let pages = pages_seen(r)
+        assert pages.len() == 1 && pages[0].chat == channel_of("c1") && pages[0].revision == 1
+        assert pages[0].older_cursor == "5" && !pages[0].older
+        let messages = pages[0].messages
+        assert messages.len() == 3
+        assert messages[0].sender_id == "" && messages[0].sender == "" && messages[0].text == "@Alpha go"
+        assert messages[1].sender == "Alpha" && messages[1].sender_id == "a1"
+        assert messages[2].sender == "Colleague" && messages[2].sender_id == "m-other"
+        let tasks = tasks_seen(r)
+        assert tasks.len() == 3 && tasks[0].requested_at == "2026-01-02T09:00:00.000Z"
+        assert tasks[1].parent_id == "t1" && tasks[1].starting && !tasks[0].starting
+    }
+}
+
+test "hundreds of channels-changed give one read a second and the last change arrives" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        let lists = sent_to(r, "GET /v1/channels")
+        for i in 0..300 {
+            let revision = i + 2
+            r.replies.insert("POST /v1/channels/read c1", history_of("c1", revision, TALK, WORK))
+            rig_event(mut r, channel_changed(r, "c1", revision))?
+            rig_advance(mut r, 100)?
+        }
+        rig_advance(mut r, 2000)?
+        let reads = r.read_times.len()
+        assert reads >= 29 && reads <= 33
+        for i in 1..reads { assert r.read_times[i] - r.read_times[i - 1] >= 1000 }
+        assert sent_to(r, "GET /v1/channels") - lists <= 17
+        let pages = pages_seen(r)
+        assert pages[pages.len() - 1].revision == 301
+        // Nothing more once the screen is up to date.
+        rig_advance(mut r, 5000)?
+        assert r.read_times.len() == reads
+    }
+}
+
+test "one read at a time, a signal during it is kept, the same revision asks for nothing" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        r.held = "/v1/channels/read"
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        let first = r.h.requests.len() - 1
+        rig_event(mut r, channel_changed(r, "c1", 2))?
+        rig_advance(mut r, 3000)?
+        assert r.read_times.len() == 1
+        rig_answer(mut r, first)?
+        r.held = ""
+        r.replies.insert("POST /v1/channels/read c1", history_of("c1", 2, TALK, ""))
+        rig_settle(mut r)?
+        assert r.read_times.len() == 2
+        let pages = pages_seen(r)
+        assert pages.len() == 2 && pages[1].revision == 2 && tasks_seen(r).len() == 0
+        // Read marks and renames signal the revision already shown.
+        rig_event(mut r, channel_changed(r, "c1", 2))?
+        rig_advance(mut r, 3000)?
+        assert r.read_times.len() == 2
+    }
+}
+
+test "only the channel on screen has its history read" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_event(mut r, channel_changed(r, "c1", 2))?
+        rig_advance(mut r, 3000)?
+        assert r.read_times.len() == 0 && sent_to(r, "GET /v1/channels") >= 2
+
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_command(mut r, obt_model.Command.OpenChat(obt_model.ChatRef.main("a1")))?
+        rig_advance(mut r, 100)?
+        rig_event(mut r, channel_changed(r, "c1", 9))?
+        rig_advance(mut r, 5000)?
+        assert r.read_times.len() == 1
+    }
+}
+
+test "a failed read is tried again after longer and longer pauses" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        r.refused.insert("POST /v1/channels/read", 500)
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_advance(mut r, 10000)?
+        assert r.read_times.len() == 3
+        assert count(r.h.events, "Failure not allowed here") == 1
+        let _ = r.refused.remove("POST /v1/channels/read")
+        rig_advance(mut r, 10000)?
+        assert pages_seen(r).len() == 1
+    }
+}
+
+test "a message is sent under its client id and is confirmed together with its page" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_advance(mut r, 2000)?
+        r.replies.insert("POST /v1/channels/read c1", history_of("c1", 2, TALK, WORK))
+        r.held = "/v1/channels/read"
+        rig_command(mut r, obt_model.Command.Send(channel_of("c1"), "@Alpha again", "client-1"))?
+        let sent = last_body(r, "POST /v1/channels/commands")
+        assert json_text(sent, "type") == "send" && json_text(sent, "operationId") == "client-1"
+        assert json_text(sent, "channelId") == "c1" && json_text(sent, "text") == "@Alpha again"
+        assert count(r.h.events, "Sent client-1") == 0
+        r.held = ""
+        rig_answer(mut r, r.h.requests.len() - 1)?
+        rig_settle(mut r)?
+        assert count(r.h.events, "Sent client-1") == 1
+        let n = r.h.events.len()
+        assert r.h.events[n - 3] == "Sent client-1" && r.h.events[n - 1] == "PageLoaded c1"
+
+        // A channel that is not on screen has no page to wait for.
+        rig_command(mut r, obt_model.Command.Send(channel_of("c2"), "hi", "client-2"))?
+        assert count(r.h.events, "Sent client-2") == 1
+
+        r.refused.insert("POST /v1/channels/commands", 409)
+        rig_command(mut r, obt_model.Command.Send(channel_of("c1"), "no", "client-3"))?
+        assert count(r.h.events, "SendFailed client-3") == 1
+    }
+}
+
+test "a message without a reply is sent again after reconnecting, under the same id" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        r.held = "/v1/channels/commands"
+        rig_command(mut r, obt_model.Command.Send(channel_of("c1"), "hello", "client-1"))?
+        r.e.socket_failed("the connection broke", 0)
+        rig_collect(mut r)
+        r.held = ""
+        rig_settle(mut r)?
+        rig_advance(mut r, 2000)?
+        assert r.e.phase == Phase.Online
+        assert sent_to(r, "POST /v1/channels/commands") == 2
+        assert json_text(last_body(r, "POST /v1/channels/commands"), "operationId") == "client-1"
+        assert count(r.h.events, "Sent client-1") == 1 && count(r.h.events, "SendFailed client-1") == 0
+    }
+}
+
+test "stopping all work stops the top of each tree, stopping one task names it" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_command(mut r, obt_model.Command.Interrupt(channel_of("c1")))?
+        assert sent_to(r, "POST /v1/channels/commands") == 1
+        let stop = last_body(r, "POST /v1/channels/commands")
+        assert json_text(stop, "type") == "stop" && json_text(stop, "channelId") == "c1" && json_text(stop, "taskId") == "t1"
+
+        rig_command(mut r, obt_model.Command.StopTask(channel_of("c1"), "t2"))?
+        assert json_text(last_body(r, "POST /v1/channels/commands"), "taskId") == "t2"
+
+        // The tasks of a channel that is not on screen are read first.
+        rig_advance(mut r, 2000)?
+        r.replies.insert("POST /v1/channels/read c2", history_of("c2", 1, "", r#"{"id":"u1","ownerAgentId":"a2","state":"waiting"}"#))
+        rig_command(mut r, obt_model.Command.Interrupt(channel_of("c2")))?
+        rig_advance(mut r, 2000)?
+        let other = last_body(r, "POST /v1/channels/commands")
+        assert json_text(other, "channelId") == "c2" && json_text(other, "taskId") == "u1"
+        assert tasks_seen(r).len() == 3
+    }
+}
+
+test "reading marks the channel through what was seen, and all of them can be marked" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_command(mut r, obt_model.Command.MarkRead(channel_of("c1"), "cm1"))?
+        assert last_body(r, "POST /v1/channels/commands").contains(r#""throughSequence":1}"#)
+        // Shown at once, before any list.
+        assert channels_seen(r)[0].unread == 0
+        rig_command(mut r, obt_model.Command.MarkRead(channel_of("c1"), "cm1"))?
+        assert sent_to(r, "POST /v1/channels/commands") == 1
+        rig_command(mut r, obt_model.Command.MarkRead(channel_of("c1"), "cm4"))?
+        assert last_body(r, "POST /v1/channels/commands").contains(r#""throughSequence":6}"#)
+
+        r.replies.insert("GET /v1/agents/a1/conversation-page?limit=1",
+            r#"{"agentId":"a1","revision":1,"messages":[{"id":"last","author":"assistant","text":"x"}]}"#)
+        rig_command(mut r, obt_model.Command.MarkAllRead([obt_model.ChatRef.main("a1"), channel_of("c2")]))?
+        assert json_text(last_body(r, "POST /v1/agents/a1/conversation/read"), "throughMessageId") == "last"
+        let mark = last_body(r, "POST /v1/channels/commands")
+        assert json_text(mark, "channelId") == "c2" && mark.contains(r#""throughSequence":9007199254740991}"#)
+        assert count_containing(r.h.events, "Refused") == 0
+    }
+}
+
+test "questions and approvals of a channel go to that channel and agent" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        r.h.prompts = r#"{"prompts":[{"requestId":1,"agentId":"a1","threadId":"ct-1","questions":[]}]}"#
+        rig_connect(mut r)?
+        rig_event(mut r, r#"{"type":"approval","approval":{"requestId":2,"agentId":"a2","threadId":"ct-th","kind":"command","command":"ls"}}"#)?
+        let prompt_chat = obt_model.ChatRef.main("")
+        let approval_chat = obt_model.ChatRef.main("")
+        for i in 0..r.seen.len() {
+            if r.seen[i] is .PromptAsked(prompt) {
+                assert prompt.agent_id == "a1"
+                prompt_chat = prompt.chat.clone()
+            }
+            if r.seen[i] is .ApprovalAsked(approval) {
+                assert approval.agent_id == "a2"
+                approval_chat = approval.chat.clone()
+            }
+        }
+        assert prompt_chat == channel_of("c1") && approval_chat == thread_of("c1", "th1")
+    }
+}
+
+test "a channel thread is made, gets the first message, and can be listed, renamed and archived" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.LoadThreads(channel_of("c1")))?
+        assert count(r.h.events, "Threads c1 1") == 1
+
+        rig_command(mut r, obt_model.Command.StartThread(channel_of("c1"), "look at\nthe build", "client-1"))?
+        let create = ""
+        for i in 0..r.h.requests.len() {
+            if r.h.requests[i] == "POST /v1/channel-threads/command" { create = r.h.bodies[i].clone() }
+        }
+        assert json_text(create, "type") == "create" && json_text(create, "channelId") == "c1"
+        assert json_text(create, "title") == "look at the build"
+        let first = last_body(r, "POST /v1/channels/commands")
+        assert json_text(first, "channelId") == json_text(create, "threadId") && json_text(first, "operationId") == "client-1"
+        assert count(r.h.events, "ThreadStarted client-1") == 1 && count(r.h.events, "Sent client-1") == 1
+
+        r.refused.insert("POST /v1/channel-threads/command", 403)
+        rig_command(mut r, obt_model.Command.RenameThread(thread_of("c1", "th1"), "other"))?
+        assert count(r.h.events, "ThreadFailed c1/th1 not allowed here") == 1
+        let _ = r.refused.remove("POST /v1/channel-threads/command")
+        rig_command(mut r, obt_model.Command.ArchiveThread(thread_of("c1", "th1")))?
+        assert json_text(last_body(r, "POST /v1/channel-threads/command"), "type") == "archive"
+
+        rig_command(mut r, obt_model.Command.LoadArchived(channel_of("c1"), "", ""))?
+        assert count(r.h.events, "ArchivedThreads c1 0 false") == 1
+    }
+}
+
+test "older messages are read before the cursor" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        rig_connect(mut r)?
+        rig_command(mut r, obt_model.Command.OpenChat(channel_of("c1")))?
+        rig_command(mut r, obt_model.Command.LoadOlder(channel_of("c1"), "5"))?
+        rig_advance(mut r, 1000)?
+        assert last_body(r, "POST /v1/channels/read").contains(r#""beforeSequence":5}"#)
+        assert count(r.h.events, "OlderPage c1 3") == 1
+        assert r.read_times.len() == 2 && r.read_times[1] - r.read_times[0] >= 1000
+    }
+}
+
+test "a server without channels works as before" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        r.capabilities = "[]"
+        rig_connect(mut r)?
+        rig_event(mut r, channel_changed(r, "c1", 2))?
+        rig_advance(mut r, 3000)?
+        assert count_containing(r.h.requests, "/v1/channel") == 0 && count(r.h.requests, "GET /v1/me") == 0
+        assert count_containing(r.h.events, "Failure") == 0 && count_containing(r.h.events, "Agents 2") >= 1
+        rig_command(mut r, obt_model.Command.Send(channel_of("c1"), "hi", "client-1"))?
+        rig_command(mut r, obt_model.Command.LoadThreads(channel_of("c1")))?
+        assert count(r.h.events, "SendFailed client-1") == 1 && count(r.h.events, "Threads c1 0") == 1
+        r.replies.insert("GET /v1/agents/a1/conversation-page?limit=1",
+            r#"{"agentId":"a1","revision":1,"messages":[{"id":"last","author":"assistant","text":"x"}]}"#)
+        rig_command(mut r, obt_model.Command.MarkAllRead([obt_model.ChatRef.main("a1")]))?
+        assert sent_to(r, "POST /v1/agents/a1/conversation/read") == 1
+    }
 }
