@@ -1,5 +1,10 @@
 namespace obt_ui
 
+priv fn typed_text(app: App) -> str {
+    let .Some(c) = app.chat_index(app.current) else { return "" }
+    app.chats[c].draft.text()
+}
+
 test "a picked name goes into the box and the text is sent as typed" {
     let app = online()
     let _ = app.perform(.PickMention("a2"))
@@ -7,4 +12,133 @@ test "a picked name goes into the box and the text is sent as typed" {
     press(mut app, terminal.KEY_ENTER)
     assert app.mention_to(app.current).is_empty()
     assert has(sent_commands(mut app), "send a1 [@Release Bot hi]")
+}
+
+test "case and accents do not matter, spaces belong to the name" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = crew()
+        type_text(mut app, "@zrodla m")
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Send to") && screen.contains("Źródła Marketing Flash") && screen.contains("everyone")
+        assert !screen.contains("│ Copy Helper Flash")
+        press(mut app, terminal.KEY_ENTER)
+        assert typed_text(app) == "@Źródła Marketing Flash "
+        assert !draw(mut t, mut app).contains("Send to")
+        assert app.mention_to(app.current) == "To: Źródła Marketing Flash"
+        type_text(mut app, "find sources")
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "send c1 [@[Źródła Marketing Flash](agent:zr) find sources]")
+    }
+}
+
+test "the list: arrows, Tab, Esc closes only the list, no match closes it" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    app.apply(crew_running(["copy"]))
+    type_text(mut app, "@cop")
+    let screen = draw(mut t, mut app)
+    assert screen.contains("▌│ Copy Helper Sonnet") && screen.contains("writer") && screen.contains("working")
+    assert screen.contains("all 6 members")
+    // The list lies above the work bar, not over it.
+    assert row_of(screen, "Send to") < row_of(screen, "1 working")
+    press(mut app, terminal.KEY_DOWN)
+    assert draw(mut t, mut app).contains("▌│ Copy Helper Flash")
+    press(mut app, terminal.KEY_UP)
+    press(mut app, terminal.KEY_UP)
+    assert draw(mut t, mut app).contains("▌│ everyone")
+    press(mut app, terminal.KEY_DOWN)
+    press(mut app, terminal.KEY_TAB)
+    assert typed_text(app) == "@Copy Helper Sonnet "
+
+    type_text(mut app, "@mar")
+    assert draw(mut t, mut app).contains("Send to")
+    let _ = app.take_commands()
+    press(mut app, terminal.KEY_ESCAPE)
+    assert !draw(mut t, mut app).contains("Send to")
+    assert typed_text(app) == "@Copy Helper Sonnet @mar" && app.take_commands().len() == 0
+    type_text(mut app, "k")
+    assert !draw(mut t, mut app).contains("Send to")
+    // A new "@" opens the list again.
+    type_text(mut app, " @ban")
+    assert draw(mut t, mut app).contains("▌│ Banner Maker Sonnet")
+    type_text(mut app, "xyz")
+    assert !draw(mut t, mut app).contains("Send to")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send c1")
+}
+
+test "a name typed in full is sent by one Enter, an address inside a word opens nothing" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    type_text(mut app, "mail a@cop")
+    assert !draw(mut t, mut app).contains("Send to")
+    app.chats[app.chat_at(crew_room())].draft.clear()
+    type_text(mut app, "@Market Scout Flash")
+    assert !draw(mut t, mut app).contains("Send to")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send c1 [@[Market Scout Flash](agent:scout)]")
+}
+
+test "only leading mentions address, every mention of a member becomes a token" {
+    let app = crew()
+    let both = "@copy helper sonnet, and @Market Scout Flash: compare with @Banner Maker Sonnet."
+    app.chats[app.chat_at(crew_room())].draft.set_text(both.clone())
+    assert app.mention_to(crew_room()) == "To: Copy Helper Sonnet, Market Scout Flash"
+    assert app.mention_text(crew_room(), both) == "@[Copy Helper Sonnet](agent:copy), and @[Market Scout Flash](agent:scout): compare with @[Banner Maker Sonnet](agent:banner)."
+    app.chats[app.chat_at(crew_room())].draft.set_text("ask @Market Scout Flash")
+    assert app.mention_to(crew_room()) == "To: lead decides"
+    app.chats[app.chat_at(crew_room())].draft.set_text("@everyone hello")
+    assert app.mention_to(crew_room()) == "To: everyone"
+    assert app.mention_text(crew_room(), "@everyone hello") == "@everyone hello"
+    // A token that is already there stays as it is.
+    let token = "@[Copy Helper Sonnet](agent:copy) go"
+    assert app.mention_text(crew_room(), token) == token
+    // A longer word is not the name.
+    assert app.mention_text(crew_room(), "@Copy Helper Flashy") == "@Copy Helper Flashy"
+}
+
+test "a bracket in a name is encoded the way the host reads it" {
+    let app = crew()
+    let sent = app.mention_text(crew_room(), "@lodz [test] bot run")
+    assert sent == "@[%C5%81%C3%B3d%C5%BA%20%5Btest%5D%20Bot](agent+uri:log) run"
+    assert plain_mentions(sent) == "@Łódź [test] Bot run"
+    assert fold("ŹÓŁĆ Gęś") == "zolc ges"
+}
+
+test "of two members called alike the one picked from the list counts, the longest name wins" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = crew()
+    app.apply(.Agents([agent("x1", "Twin"), agent("x2", "Twin"), agent("x3", "Twin Helper")]))
+    app.apply(crew_channel("x3", ["x1", "x2", "x3"]))
+    assert app.mention_text(crew_room(), "@Twin Helper go") == "@[Twin Helper](agent:x3) go"
+    type_text(mut app, "@Twin go")
+    let _ = app.take_commands()
+    press(mut app, terminal.KEY_ENTER)
+    assert app.take_commands().len() == 0
+    assert draw(mut t, mut app).contains("Two members are called Twin.")
+    app.chats[app.chat_at(crew_room())].draft.clear()
+    type_text(mut app, "@Tw")
+    press(mut app, terminal.KEY_DOWN)
+    press(mut app, terminal.KEY_ENTER)
+    type_text(mut app, "go")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send c1 [@[Twin](agent:x2) go]")
+}
+
+test "a channel without a lead needs an addressee" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.apply(crew_channel("", ["copy", "scout"]))
+    type_text(mut app, "hello")
+    assert app.mention_to(crew_room()) == "To: start with @"
+    let _ = app.take_commands()
+    press(mut app, terminal.KEY_ENTER)
+    assert app.take_commands().len() == 0 && typed_text(app) == "hello"
+    assert draw(mut t, mut app).contains("This channel has no lead. Start with @ to pick an agent.")
+
+    app.apply(crew_channel("", ["scout"]))
+    assert app.mention_to(crew_room()) == "To: Market Scout Flash"
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send c1 [hello]")
 }

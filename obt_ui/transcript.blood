@@ -2,32 +2,49 @@ namespace obt_ui
 
 // The conversation on screen: messages, the running turn, the rule under them and the queue.
 
+/// After this long without a connection the screen says how to switch.
+const STILL_TRYING_MS: u64 = 10_000
+
 /// State of the conversation view that does not belong to one chat.
 @derive(Copy)
 pub struct Transcript {
     // Selected row of the queue window.
     pub queue_pick: u64
+    // Seconds east of UTC of the local clock, for the times of messages.
+    pub zone_s: i64
 }
 
 pub fn Transcript.new() -> Transcript {
-    Transcript { queue_pick: 0 }
+    Transcript { queue_pick: 0, zone_s: 0 }
 }
 
-priv fn App.activity_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
+/// Times and dates of messages are written in this zone.
+pub fn App.set_zone(mut app: App, seconds_east: i64) {
+    app.talk.zone_s = seconds_east
+}
+
+/// The running turn of an agent in one line.
+priv fn App.activity_row(mut app: App, c: u64, width: u64) -> Line {
     if app.chats[c].since_ms == 0 { app.chats[c].since_ms = app.now_ms }
     let seconds = (app.now_ms.saturating_sub(app.chats[c].since_ms) + app.chats[c].before_ms) / 1000
-    let time = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
-    let online = app.link == .Online
-    // The spinner and the clock move while they are on screen.
-    if online && app.panel == .None { app.redraw_at(app.now_ms + 250) }
-    let mark = if online { tui.kit.spinner_glyph(app.now_ms / 250) } else { "·" }
-    let l = line("$mark Working", St { ink: .Accent, bold: true })
-    l.add(" · $time", dim())
-    if app.armed_esc {
-        l.add(" · Esc again to interrupt", St { ink: .Warn, bold: true })
+    app.chats[c].elapsed_s = seconds
+
+    let asking = if app.current == app.chats[c].chat { app.card_chat() } else { Option<u64>.None }
+    let l = blank()
+    if asking is .Some(k) && app.chats[k].cards.asks.len() > 0 {
+        let permit = app.chats[k].cards.asks[0].is_permit
+        l.add(if permit { "! " } else { "? " }, St { ink: .Warn, bold: true })
+        l.add(if permit { "Waiting for your approval" } else { "Waiting for your answer" }, St { ink: .Warn, bold: true })
     } else {
-        l.add(" · Esc interrupts", dim())
+        let online = app.link == .Online
+        // The spinner and the clock move while they are on screen.
+        if online && app.panel == .None { app.redraw_at(app.now_ms + 250) }
+        l.add(if online { "${tui.kit.spinner_glyph(app.now_ms / 250)} " } else { "· " }, St { ink: .Accent, bold: true })
+        l.add("Working", St { ink: .Accent, bold: true })
     }
+    l.add(" · ${duration_text(seconds)}", dim())
+    if app.armed_esc { l.add(" · Esc again to stop", St { ink: .Warn, bold: true }) }
+
     let n = app.chats[c].steps.len()
     let what = app.chats[c].progress.clone()
     let failed = false
@@ -39,38 +56,90 @@ priv fn App.activity_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
             what = "$what: ${app.chats[c].steps[n - 1].error}"
         }
     }
-    let step = line("  ⎿ ", dim())
-    let count = if n > 1 { " (step $n)" } else { "" }
-    let room = if width > 12 + count.len() { width - 4 - ui.tokens.str_width_with(count, app.wm) } else { 4 }
-    step.add(app.cut(if what.is_empty() { "…" } else { what }, room), if failed { St { ink: .Danger } } else { dim() })
-    step.add(count, dim())
-    [l, step]
+
+    let stop = "[ Stop ]"
+    let stop_cols = ui.tokens.str_width_with(stop, app.wm)
+    let used = l.cols(app.wm)
+    if !what.is_empty() && asking.is_none() && width > used + stop_cols + 9 {
+        l.add(app.cut(" · $what", width - used - stop_cols - 1), if failed { St { ink: .Danger } } else { dim() })
+    }
+    used = l.cols(app.wm)
+    if width > used + stop_cols {
+        l.add(spaces(width - used - stop_cols), St {})
+        let button = span(stop, St { bold: true })
+        button.hit = .Some(Act.Stop)
+        l.spans.push(move button)
+    }
+    l
 }
 
 /// The running turn of chat `c` and the messages waiting in its queue.
 pub fn App.status_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    if app.working(app.chats[c].chat) { out.append_move(app.activity_rows(c, width)) }
-    if app.chats[c].queue.len() > 0 {
-        let n = app.chats[c].queue.len()
-        out.push(app.one("⋮ Queued: $n · ${clean_line(app.chats[c].queue[0].text)}", dim(), if width > 9 { width - 9 } else { width }))
-        out[out.len() - 1].add(" · Ctrl+O", dim())
+    // In a channel the work bar says who works.
+    if app.chats[c].chat.is_agent() && app.working(app.chats[c].chat) { out.push(app.activity_row(c, width)) }
+    let n = app.chats[c].queue.len()
+    if n > 0 {
+        let l = app.one("⋮ $n queued: ${clean_line(app.chats[c].queue[0].text)}", dim(), width)
+        l.spans[0].hit = .Some(Act.Queue)
+        out.push(move l)
+    }
+    out
+}
+
+/// The names and colours of the writers of a conversation.
+priv fn App.voices(app: App, chat: obt_model.ChatRef) -> Voices {
+    let name = if chat.is_agent() && app.agent_index(chat.owner_id) is .Some(a) { app.agents[a].name.clone() } else { "" }
+    let members = if app.channel_of(chat) is .Some(ch) { app.channels[ch].member_ids.clone() } else { Vec.new() }
+    Voices { channel: !chat.is_agent(), name, members }
+}
+
+/// What an empty conversation says: empty, loading, connecting and offline are different things.
+priv fn App.empty_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let server = if app.server_name.is_empty() { "the server" } else { app.server_name.clone() }
+    let connecting = !app.chats[c].loaded && app.link == .Connecting
+    if !connecting { app.chats[c].waiting_ms = 0 }
+    if app.chats[c].loaded {
+        app.wrapped(mut out, "No messages yet. Write the first one below.", dim(), width, "  ")
+    } else if connecting {
+        app.wrapped(mut out, "Connecting to $server…", dim(), width, "  ")
+        if app.chats[c].waiting_ms == 0 { app.chats[c].waiting_ms = std.num.max<u64>(app.now_ms, 1) }
+        let late = app.chats[c].waiting_ms + STILL_TRYING_MS
+        if app.now_ms >= late {
+            app.wrapped(mut out, "Still trying. Ctrl+G switches server.", dim(), width, "  ")
+        } else {
+            app.redraw_at(late)
+        }
+    } else if app.link == .Offline {
+        app.wrapped(mut out, "$server is offline. Messages load when the connection is back.", dim(), width, "  ")
+        out.push(blank())
+        let button = span("[ Try again  Ctrl+R ]", St { bold: true })
+        button.hit = .Some(Act.Reconnect)
+        out.push(Line { spans: [Span { text: "  ", st: St {}, deco: true }, move button] })
+    } else {
+        app.wrapped(mut out, "Loading messages…", dim(), width, "  ")
     }
     out
 }
 
 /// Exactly `height` lines of chat `c`. Seeing them asks for older messages and marks the chat read.
 pub fn App.transcript_rows(mut app: App, c: u64, width: u64, height: u64) -> Vec<Line> {
+    let voices = app.voices(app.chats[c].chat)
+    let zone = app.talk.zone_s
+    let today: i64 = if app.wall_ms == 0 { 0 } else { ((app.wall_ms / 1000).to_i64() + zone) / 86400 }
+    app.chats[c].prepare(width, app.wm, move voices, today, zone)
+
     let out: Vec<Line> = []
     if app.chats[c].entries.len() == 0 {
-        let text = if app.chats[c].loaded { "No messages yet. Write the first one." } else { "Loading the conversation…" }
-        while out.len() + 1 < height { out.push(blank()) }
-        if height > 0 { out.push(app.one(text, dim(), width)) }
+        out = app.empty_rows(c, width)
+        out.truncate(height)
+        while out.len() < height { out.push(blank()) }
     } else {
         out = app.chats[c].window(width, height, app.wm)
     }
 
-    let at_top = height > 0 && app.chats[c].list.visible_range(height.to_i64(), 0).offset_y == 0
+    let at_top = height > 0 && app.chats[c].view_offset(height.to_i64()) == 0
     let cursor = app.chats[c].older_cursor.clone()
     if app.chats[c].loaded && at_top && app.link == .Online && !cursor.is_empty() && cursor != app.chats[c].asked_cursor {
         app.chats[c].asked_cursor = cursor.clone()
@@ -84,18 +153,21 @@ pub fn App.transcript_rows(mut app: App, c: u64, width: u64, height: u64) -> Vec
 /// The rule under the conversation, saying where the view stands.
 pub fn App.divider_row(app: App, c: u64, width: u64) -> Line {
     let height = app.view_h
-    let at_top = height > 0 && app.chats[c].list.visible_range(height.to_i64(), 0).offset_y == 0
-    let note = if !app.chats[c].list.is_following_tail() && app.chats[c].new_below {
-        "── ↓ new messages (End) "
+    let at_top = height > 0 && app.chats[c].view_offset(height.to_i64()) == 0
+    let below = !app.chats[c].list.is_following_tail()
+    let fresh = below && app.chats[c].new_below
+    let note = if fresh {
+        "── ↓ New messages (End) "
     } else if at_top && !app.chats[c].older_cursor.is_empty() && app.chats[c].older_cursor == app.chats[c].asked_cursor {
         if app.chats[c].older_failed { "── older not loaded, scroll up to retry " } else { "── ⋯ loading older " }
-    } else if !app.chats[c].list.is_following_tail() {
+    } else if below {
         "── ↑ scrolled up (End) "
     } else {
         ""
     }
     let noted = ui.tokens.str_width_with(note, app.wm)
-    let divider = line(note, St { ink: if app.chats[c].new_below { .Accent } else { .Dim }, bold: app.chats[c].new_below })
+    let divider = line(app.cut(note, width), St { ink: if fresh { .Accent } else { .Dim }, bold: fresh })
+    if below { divider.spans[0].hit = .Some(Act.ScrollEnd) }
     if width > noted { divider.add(rule(width - noted), dim()) }
     divider
 }
@@ -118,10 +190,82 @@ pub fn App.transcript_act(mut app: App, act: Act) -> tui.Action {
             app.chats[c].to_top(vh)
         },
         .ScrollEnd => app.chats[c].to_bottom(vh),
+        .Expand(id) => app.chats[c].toggle(id, .None),
         .CancelQueued(id) => app.emit(.CancelQueued(app.current.clone(), id.clone())),
         _ => {},
     }
     .Redraw
+}
+
+// ---- the conversation with the focus ----
+
+/// Gives the keys to the conversation: the last message on screen is selected.
+pub fn App.focus_transcript(mut app: App) -> tui.Action {
+    if app.current.owner_id.is_empty() { return .Redraw }
+    let c = app.chat_at(app.current)
+    app.chats[c].select_last()
+    .Redraw
+}
+
+pub fn App.transcript_focused(app: App) -> bool {
+    app.chat_index(app.current) is .Some(c) && !app.chats[c].selected.is_empty()
+}
+
+/// Web addresses in a message. The terminal does not open them: the text comes from an agent.
+priv fn links(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("http", at) catch { std.NotFound { .. } => break }
+        let end = start
+        while end < text.len() {
+            let b = text.byte(end)
+            if b <= ' ' || b == ')' || b == ']' || b == '>' || b == '"' || b == '`' { break }
+            end += 1
+        }
+        while end > start && (text.byte(end - 1) == '.' || text.byte(end - 1) == ',') { end -= 1 }
+        let url = text[start..end].clone()
+        if url.starts_with("http://") || url.starts_with("https://") { out.push(move url) }
+        at = std.num.max<u64>(end, start + 4)
+    }
+    out
+}
+
+/// Keys while the conversation has them. False when the key is not for it; a typed character then
+/// belongs to the message box.
+pub fn App.transcript_input(mut app: App, input: Input) -> bool {
+    if !app.transcript_focused() { return false }
+    let c = app.chat_at(app.current)
+    let .Key(k) = input else { return false }
+    let id = app.chats[c].selected.clone()
+    let text = if app.chats[c].find(id) is .Some(i) { clean(app.chats[c].entries[i].msg.text) } else { "" }
+    if k.code == terminal.KEY_ESCAPE {
+        app.chats[c].unselect()
+    } else if k.plain(terminal.KEY_UP) {
+        app.chats[c].select_next(false)
+    } else if k.plain(terminal.KEY_DOWN) {
+        app.chats[c].select_next(true)
+    } else if k.plain(terminal.KEY_RIGHT) {
+        app.chats[c].toggle(id, .Some(true))
+    } else if k.plain(terminal.KEY_LEFT) {
+        app.chats[c].toggle(id, .Some(false))
+    } else if k.plain(terminal.KEY_ENTER) {
+        if app.chats[c].has_blocks(id) {
+            app.chats[c].toggle(id, .None)
+        } else {
+            let found = links(text)
+            if found.len() > 0 {
+                app.copy_text(found[0])
+                app.notice = "Link copied"
+            }
+        }
+    } else if k.ctrl('c') {
+        app.copy_text(text)
+    } else {
+        if k.typed() { app.chats[c].unselect() }
+        return false
+    }
+    true
 }
 
 pub fn App.open_queue(mut app: App) -> tui.Action {

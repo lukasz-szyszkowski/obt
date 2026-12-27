@@ -127,13 +127,13 @@ test "a sent message shows at once and is not doubled by the host reply" {
         type_text(mut app, "hello")
         press(mut app, terminal.KEY_ENTER)
         let screen = draw(mut t, mut app)
-        assert screen.contains("› hello") && screen.contains("sending")
+        assert screen.contains("  hello") && screen.contains("sending")
         app.apply(.Sent("test-1"))
         assert !draw(mut t, mut app).contains("sending")
         // The host assigns its own ids.
         app.apply(page("a1", [msg("host-7", .User, "hello"), msg("host-8", .Assistant, "hi there")], "", false))
         let after = draw(mut t, mut app)
-        assert after.split("› hello").len() == 2
+        assert after.split("hello").len() == 2
         assert after.contains("hi there")
         assert app.chats[0].entries.len() == 2
     }

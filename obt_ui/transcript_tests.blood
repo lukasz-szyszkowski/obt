@@ -32,11 +32,11 @@ test "a scrolled view does not jump and says there is something new" {
         app.apply(delta("a1", "r1", "fresh answer", 2))
         let after = draw(mut t, mut app)
         assert after.lines()[0] == top
-        assert after.contains("new messages")
+        assert after.contains("New messages")
         assert !after.contains("fresh answer")
         press(mut app, terminal.KEY_END)
         let bottom = draw(mut t, mut app)
-        assert bottom.contains("fresh answer") && !bottom.contains("new messages")
+        assert bottom.contains("fresh answer") && !bottom.contains("New messages")
     }
 }
 
@@ -123,7 +123,7 @@ test "turn: last step, duration, extra marker, and no animation when idle" {
         let screen = draw(mut t, mut app)
         assert app.wake_ms() == app.now_ms + 250
         assert screen.contains("Working") && screen.contains("1 min 15 s")
-        assert screen.contains("running tests") && screen.contains("step 2")
+        assert screen.contains("running tests") && screen.contains("▸ 2 steps")
         assert !screen.contains("reading a file")
         assert screen.contains("[image: chart.png]")
 
@@ -182,7 +182,7 @@ test "queue: preview and cancel the selected message" {
         // The message moved to the queue, so it left the conversation.
         assert app.chats[0].entries.len() == 0
         let screen = draw(mut t, mut app)
-        assert screen.contains("Queued: 2") && screen.contains("do this next")
+        assert screen.contains("2 queued") && screen.contains("do this next")
         let _ = ctrl(mut app, 'o')
         let _ = app.take_commands()
         assert draw(mut t, mut app).contains("and that at the end")
@@ -201,12 +201,12 @@ test "the message the agent is working on is not listed as waiting" {
     press(mut app, terminal.KEY_ENTER)
     app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" }]))
     let screen = draw(mut t, mut app)
-    assert !screen.contains("Queued") && screen.contains("› do it now")
+    assert !screen.contains("queued") && screen.contains("  do it now")
     app.apply(.Queue(on("a1"), [
         obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" },
         obt_model.QueueItem { id: "k2", text: "and then this", status: "queued", error: "" },
     ]))
-    assert draw(mut t, mut app).contains("Queued: 1 · and then this")
+    assert draw(mut t, mut app).contains("1 queued: and then this")
 }
 
 test "a late page does not roll back newer text, older pages and a new connection still apply" {

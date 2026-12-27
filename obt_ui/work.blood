@@ -1,14 +1,55 @@
 namespace obt_ui
 
-// Who works in a channel, and stopping them.
+// Who works in a channel, stopping them and the list of members.
 
-@derive(Copy)
+const BAR_ROWS: u64 = 4
+// How long a finished agent stays on the bar, so that it does not shrink under the eyes.
+const DONE_MS: u64 = 2000
+
+@derive(Copy, Eq)
+pub enum WorkView { Stop, Members }
+
+@derive(Copy, Eq)
+pub enum WorkKind { Working, Queued, Blocked, NeedsApproval, NeedsAnswer, Done, Stopped, Failed }
+
+/// One agent on the bar.
+pub struct WorkRow {
+    pub agent_id: str
+    pub task_id: str
+    pub kind: WorkKind
+    pub requested_at: str
+    pub request_message_id: str
+    pub error: str
+}
+
+/// What was seen of an agent that worked: the order of the rows and what happened at the end.
+struct Seen {
+    owner: str
+    agent_id: str
+    task_id: str
+    // Request time of the first task seen; it orders the rows.
+    since: str
+    // When it stopped being active; 0 while it is.
+    ended_ms: u64
+    // The last message of a person at that moment: the next one clears a stopped or failed row.
+    mark: str
+}
+
 pub struct Work {
+    // Selected row of the window.
     pub pick: u64
+    pub view: WorkView
+    // Lines of the bar in the last frame, so that the list of names opens above it.
+    pub drawn: u64
+    seen: Vec<Seen>
 }
 
 pub fn Work.new() -> Work {
-    Work { pick: 0 }
+    Work { pick: 0, view: .Stop, drawn: 0, seen: [] }
+}
+
+priv fn unfinished(t: obt_model.ChannelTask) -> bool {
+    t.state == .Queued || t.state == .Running || t.state == .Waiting
 }
 
 /// Tasks of a channel that are not finished and not stopped.
@@ -16,53 +57,677 @@ pub fn App.active_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.Chan
     let out: Vec<obt_model.ChannelTask> = []
     let tasks = try { app.tasks.get(chat.owner_key())? } catch { std.NotFound { .. } => return out }
     for t in tasks {
-        if t.state == .Queued || t.state == .Running || t.state == .Waiting { out.push(t.clone()) }
+        if unfinished(t) { out.push(t.clone()) }
     }
     out
+}
+
+priv fn App.all_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
+    app.tasks.get(chat.owner_key()) ?? []
+}
+
+/// Whether a request of the agent waits for the user in this channel, and whether it is an approval.
+priv fn App.asked_by(app: App, chat: obt_model.ChatRef, agent_id: str) -> Option<bool> {
+    let question = false
+    for c in 0..app.chats.len() {
+        if !app.chats[c].chat.same_owner(chat) { continue }
+        for a in app.chats[c].cards.asks {
+            if a.asker() != agent_id { continue }
+            if a.is_permit { return .Some(true) }
+            question = true
+        }
+    }
+    if question { .Some(false) } else { .None }
+}
+
+priv fn rank(t: obt_model.ChannelTask) -> u64 {
+    if t.state == .Running || t.starting { 0 } else if t.state == .Waiting { 1 } else { 2 }
+}
+
+/// One row for every agent that has unfinished work, in the order of the host's list.
+priv fn App.busy_rows(app: App, chat: obt_model.ChatRef) -> Vec<WorkRow> {
+    let tasks = app.all_tasks(chat)
+    let best: Vec<u64> = []
+    for i in 0..tasks.len() {
+        if !unfinished(tasks[i]) { continue }
+        let found = false
+        for k in 0..best.len() {
+            let j = best[k]
+            // Work nobody took yet is not one agent.
+            if tasks[i].agent_id.is_empty() || tasks[j].agent_id != tasks[i].agent_id { continue }
+            found = true
+            if rank(tasks[i]) < rank(tasks[j]) { best[k] = i }
+        }
+        if !found { best.push(i) }
+    }
+    let out: Vec<WorkRow> = []
+    for i in best {
+        let kind: WorkKind = if app.asked_by(chat, tasks[i].agent_id) is .Some(permit) {
+            if permit { .NeedsApproval } else { .NeedsAnswer }
+        } else if tasks[i].state == .Running || tasks[i].starting {
+            .Working
+        } else if tasks[i].state == .Waiting {
+            .Blocked
+        } else {
+            .Queued
+        }
+        out.push(WorkRow {
+            agent_id: tasks[i].agent_id.clone(),
+            task_id: tasks[i].id.clone(),
+            kind,
+            requested_at: tasks[i].requested_at.clone(),
+            request_message_id: tasks[i].request_message_id.clone(),
+            error: "",
+        })
+    }
+    out
+}
+
+/// The last message a person wrote in this conversation.
+priv fn App.last_said(app: App, chat: obt_model.ChatRef) -> str {
+    if app.chat_index(chat) is .Some(c) {
+        let i = app.chats[c].entries.len()
+        while i > 0 {
+            i -= 1
+            if app.chats[c].entries[i].msg.author is .User { return app.chats[c].entries[i].msg.id.clone() }
+        }
+    }
+    ""
+}
+
+/// Remembers who works now and who just stopped.
+priv fn App.work_sync(mut app: App, chat: obt_model.ChatRef) {
+    let owner = chat.owner_key()
+    let busy = app.busy_rows(chat)
+    let tasks = app.all_tasks(chat)
+    let mark = app.last_said(chat)
+    let kept: Vec<Seen> = []
+    let had: Vec<str> = []
+    for s in move std.mem.replace(mut app.work.seen, []) {
+        if s.owner != owner {
+            kept.push(move s)
+            continue
+        }
+        let active = false
+        for r in busy {
+            if r.agent_id == s.agent_id && (!s.agent_id.is_empty() || r.task_id == s.task_id) {
+                s.task_id = r.task_id.clone()
+                active = true
+            }
+        }
+        if active {
+            s.ended_ms = 0
+        } else {
+            if s.ended_ms == 0 {
+                s.ended_ms = std.num.max<u64>(app.now_ms, 1)
+                s.mark = mark.clone()
+            }
+            let state: Option<obt_model.TaskState> = .None
+            for t in tasks {
+                if t.id == s.task_id { state = .Some(t.state) }
+            }
+            if state is .Some(now) && now == .Cancelled { continue }
+            let resting = state is .Some(now) && (now == .Paused || now == .Failed)
+            if !resting && app.now_ms >= s.ended_ms + DONE_MS { continue }
+        }
+        had.push(s.agent_id.clone())
+        kept.push(move s)
+    }
+    for r in busy {
+        let known = false
+        for s in kept {
+            if s.owner == owner && s.agent_id == r.agent_id && (!r.agent_id.is_empty() || s.task_id == r.task_id) { known = true }
+        }
+        if !known {
+            kept.push(Seen { owner: owner.clone(), agent_id: r.agent_id.clone(), task_id: r.task_id.clone(), since: r.requested_at.clone(), ended_ms: 0, mark: "" })
+        }
+    }
+    app.work.seen = move kept
+}
+
+/// Whether nobody wrote anything after the request of a task seen only in its end state.
+priv fn App.nothing_said_since(app: App, chat: obt_model.ChatRef, request_message_id: str) -> bool {
+    let .Some(c) = app.chat_index(chat) else { return false }
+    let i = app.chats[c].entries.len()
+    while i > 0 {
+        i -= 1
+        if app.chats[c].entries[i].msg.id == request_message_id { return true }
+        if app.chats[c].entries[i].msg.author is .User { return false }
+    }
+    false
+}
+
+/// The rows of the bar: by the start of the work, whoever waits for the user last.
+priv fn App.work_list(app: App, chat: obt_model.ChatRef) -> Vec<WorkRow> {
+    let owner = chat.owner_key()
+    let busy = app.busy_rows(chat)
+    let tasks = app.all_tasks(chat)
+    let rows: Vec<WorkRow> = []
+    let since: Vec<str> = []
+    let used: Vec<str> = []
+    for s in app.work.seen {
+        if s.owner != owner { continue }
+        if s.ended_ms == 0 {
+            for r in busy {
+                if r.agent_id != s.agent_id || (s.agent_id.is_empty() && r.task_id != s.task_id) { continue }
+                since.push(s.since.clone())
+                used.push(r.task_id.clone())
+                rows.push(WorkRow { agent_id: r.agent_id.clone(), task_id: r.task_id.clone(), kind: r.kind, requested_at: r.requested_at.clone(), request_message_id: r.request_message_id.clone(), error: "" })
+            }
+        } else if app.now_ms < s.ended_ms + DONE_MS {
+            let resting = false
+            for t in tasks {
+                if t.id == s.task_id && (t.state == .Paused || t.state == .Failed) { resting = true }
+            }
+            if !resting {
+                since.push(s.since.clone())
+                used.push(s.task_id.clone())
+                rows.push(WorkRow { agent_id: s.agent_id.clone(), task_id: s.task_id.clone(), kind: .Done, requested_at: "", request_message_id: "", error: "" })
+            }
+        }
+    }
+    // Work that started and was not on a frame yet.
+    for r in busy {
+        let shown = false
+        for id in used {
+            if id == r.task_id { shown = true }
+        }
+        if !shown {
+            since.push(r.requested_at.clone())
+            rows.push(WorkRow { agent_id: r.agent_id.clone(), task_id: r.task_id.clone(), kind: r.kind, requested_at: r.requested_at.clone(), request_message_id: r.request_message_id.clone(), error: "" })
+        }
+    }
+    let said = app.last_said(chat)
+    for t in tasks {
+        if t.state != .Paused && t.state != .Failed { continue }
+        let working = false
+        for r in busy {
+            if r.agent_id == t.agent_id { working = true }
+        }
+        if working { continue }
+        let watched = false
+        let show = false
+        for s in app.work.seen {
+            if s.owner == owner && s.task_id == t.id && s.ended_ms != 0 {
+                watched = true
+                show = s.mark == said
+            }
+        }
+        if !watched { show = app.nothing_said_since(chat, t.request_message_id) }
+        if !show { continue }
+        let at: u64 = rows.len()
+        for i in 0..rows.len() {
+            if rows[i].agent_id == t.agent_id { at = i }
+        }
+        let row = WorkRow {
+            agent_id: t.agent_id.clone(),
+            task_id: t.id.clone(),
+            kind: if t.state == .Paused { .Stopped } else { .Failed },
+            requested_at: "",
+            request_message_id: t.request_message_id.clone(),
+            error: t.error.clone(),
+        }
+        if at < rows.len() {
+            rows[at] = move row
+        } else {
+            since.push(t.requested_at.clone())
+            rows.push(move row)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..rows.len() {
+        let mine = rows[i].kind == .NeedsApproval || rows[i].kind == .NeedsAnswer
+        let at = order.len()
+        while at > 0 && !mine {
+            let j = order[at - 1]
+            let other = rows[j].kind == .NeedsApproval || rows[j].kind == .NeedsAnswer
+            if !other && since[j] <= since[i] { break }
+            at -= 1
+        }
+        order.insert(at, i) catch { std.NotFound { .. } => assert false }
+    }
+    let out: Vec<WorkRow> = []
+    for i in order {
+        out.push(WorkRow {
+            agent_id: rows[i].agent_id.clone(),
+            task_id: rows[i].task_id.clone(),
+            kind: rows[i].kind,
+            requested_at: rows[i].requested_at.clone(),
+            request_message_id: rows[i].request_message_id.clone(),
+            error: rows[i].error.clone(),
+        })
+    }
+    out
+}
+
+priv fn active_kind(kind: WorkKind) -> bool {
+    kind != .Done && kind != .Stopped && kind != .Failed
+}
+
+priv fn work_mark(app: App, kind: WorkKind) -> (str, St) {
+    match kind {
+        .Working => (if app.link == .Online { tui.kit.spinner_glyph(app.now_ms / 1000).clone() } else { "·" }, St { ink: .Accent }),
+        .Queued => ("⋮", dim()),
+        .Blocked => ("·", dim()),
+        .NeedsApproval => ("!", St { ink: .Warn, bold: true }),
+        .NeedsAnswer => ("?", St { ink: .Warn, bold: true }),
+        .Done => ("✓", St { ink: .Ok }),
+        .Stopped => ("■", dim()),
+        .Failed => ("✗", St { ink: .Danger }),
+    }
+}
+
+/// What a member does in the channel, as a short text for lists; "" when nothing.
+pub fn App.member_state(app: App, chat: obt_model.ChatRef, agent_id: str) -> (str, St) {
+    for r in app.work_list(chat) {
+        if r.agent_id != agent_id { continue }
+        let word = match r.kind {
+            .Working => "working",
+            .Queued => "queued",
+            .Blocked => "waiting",
+            .NeedsApproval => "needs approval",
+            .NeedsAnswer => "needs answer",
+            .Done => "done",
+            .Stopped => "stopped",
+            .Failed => "failed",
+        }
+        let (mark, st) = work_mark(app, r.kind)
+        return ("$mark $word", st)
+    }
+    ("", dim())
+}
+
+priv fn App.worker_name(app: App, agent_id: str) -> str {
+    if app.agent_index(agent_id) is .Some(a) { return app.agents[a].name.clone() }
+    if agent_id.is_empty() { "Unassigned" } else { "Unknown agent" }
+}
+
+/// Seconds since the request the agent works on; None when the clock or the time is unknown.
+priv fn App.worked_s(app: App, requested_at: str) -> Option<u64> {
+    if requested_at.is_empty() || app.wall_ms == 0 { return .None }
+    let at = try { std.time.parse_rfc3339(requested_at)?.ns / 1000000 } catch { std.Malformed { .. } => return .None }
+    let ms = app.wall_ms.to_i64() - at
+    .Some(if ms > 0 { ms.to_u64() / 1000 } else { 0 })
+}
+
+priv fn short_time(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds / 60}m ${seconds % 60}s" }
+    "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+}
+
+/// First line of the newest message of the agent since the request.
+priv fn App.latest_words(app: App, chat: obt_model.ChatRef, r: WorkRow) -> str {
+    let .Some(c) = app.chat_index(chat) else { return "" }
+    let i = app.chats[c].entries.len()
+    while i > 0 {
+        i -= 1
+        if app.chats[c].entries[i].msg.id == r.request_message_id { break }
+        if app.chats[c].entries[i].msg.sender_id != r.agent_id || r.agent_id.is_empty() { continue }
+        for l in clean(app.chats[c].entries[i].msg.text).lines() {
+            let text = l.trim()
+            if !text.is_empty() { return text.clone() }
+        }
+    }
+    ""
+}
+
+/// Other agents whose work is part of this agent's and stops with it.
+priv fn App.stops_with(app: App, chat: obt_model.ChatRef, agent_id: str) -> str {
+    if agent_id.is_empty() { return "" }
+    let tasks = app.all_tasks(chat)
+    let names: Vec<str> = []
+    for t in tasks {
+        if !unfinished(t) || t.agent_id == agent_id || t.agent_id.is_empty() { continue }
+        let parent = t.parent_id.clone()
+        let steps: u64 = 0
+        while !parent.is_empty() && steps <= tasks.len() {
+            let above = ""
+            for p in tasks {
+                if p.id != parent { continue }
+                if p.agent_id == agent_id && unfinished(p) {
+                    let name = app.worker_name(t.agent_id)
+                    let known = false
+                    for n in names {
+                        if n == name { known = true }
+                    }
+                    if !known { names.push(move name) }
+                    above = ""
+                    break
+                }
+                above = p.parent_id.clone()
+                break
+            }
+            parent = move above
+            steps += 1
+        }
+    }
+    if names.len() == 0 { "" } else { "also stops ${std.text.join(names, ", ")}" }
+}
+
+priv fn button(mut l: Line, label: str, move act: Act, width: u64, wm: ui.tokens.WidthMethod) {
+    let used = l.cols(wm)
+    let need = ui.tokens.str_width_with(label, wm)
+    if width > used + need { l.add(spaces(width - used - need), St {}) } else { l.add(" ", St {}) }
+    let s = span(label, St { bold: true })
+    s.hit = .Some(move act)
+    l.spans.push(move s)
+}
+
+priv fn App.bar_line(app: App, chat: obt_model.ChatRef, r: WorkRow, name_w: u64, width: u64, lead: bool) -> Line {
+    let (mark, st) = work_mark(app, r.kind)
+    let l = line("$mark ", st)
+    let name = span(padded(app, app.worker_name(r.agent_id), name_w), St {})
+    if !r.agent_id.is_empty() { name.hit = .Some(Act.OpenChat(obt_model.ChatRef.main(r.agent_id))) }
+    l.spans.push(move name)
+    l.add("  ", St {})
+    let can_stop = active_kind(r.kind)
+    let label = "[ Stop ]"
+    let reserved = if can_stop { ui.tokens.str_width_with(label, app.wm) + 1 } else { 0 }
+    let used = l.cols(app.wm)
+    let room = if width > used + reserved { width - used - reserved } else { 0 }
+    let text = match r.kind {
+        .Working | .Queued | .Blocked => {
+            let detail = if r.kind == .Queued { "queued" } else if r.kind == .Blocked { "waiting" } else { app.latest_words(chat, r) }
+            let also = app.stops_with(chat, r.agent_id)
+            if !also.is_empty() { detail = if detail.is_empty() { also } else { "$also · $detail" } }
+            detail
+        },
+        .NeedsApproval => "needs your approval",
+        .NeedsAnswer => "needs your answer",
+        .Done => "done",
+        .Stopped => if lead { "stopped · write “continue” to resume" } else { "stopped · mention it to resume" },
+        .Failed => if r.error.is_empty() { "failed" } else { r.error.clone() },
+    }
+    if r.kind == .Working && room > 8 {
+        let time = if app.worked_s(r.requested_at) is .Some(s) { short_time(s) } else { "" }
+        l.add(padded(app, time, 8), dim())
+        room -= 8
+    }
+    let text_st = if r.kind == .NeedsApproval || r.kind == .NeedsAnswer { St { ink: .Warn } } else if r.kind == .Failed { St { ink: .Danger } } else { dim() }
+    if room > 1 { l.add(app.cut(text, room), text_st) }
+    if can_stop { button(mut l, label, .StopTask(r.task_id.clone()), width, app.wm) }
+    l
 }
 
 /// The rows above the box: none unless someone works in the channel on screen. `with_card` says
 /// that a question or approval takes room too.
 pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> Vec<Line> {
-    if app.current.is_agent() { return [] }
-    let n = app.active_tasks(app.current).len()
-    if n == 0 { return [] }
-    [app.one("$n working", dim(), width)]
+    app.work.drawn = 0
+    let chat = app.current.clone()
+    if chat.is_agent() { return [] }
+    app.work_sync(chat)
+    let rows = app.work_list(chat)
+    if rows.len() == 0 { return [] }
+
+    let active: u64 = 0
+    let waits = false
+    let oldest: u64 = 0
+    let ticking = false
+    for r in rows {
+        if !active_kind(r.kind) { continue }
+        active += 1
+        if r.kind == .NeedsApproval || r.kind == .NeedsAnswer { waits = true }
+        if r.kind == .Working {
+            ticking = true
+            oldest = std.num.max<u64>(oldest, app.worked_s(r.requested_at) ?? 0)
+        }
+    }
+    // One clock for the times and the marks; no clock when nobody works.
+    if ticking && app.link == .Online && app.panel == .None { app.redraw_at(app.now_ms + 1000) }
+    for s in app.work.seen {
+        if s.owner == chat.owner_key() && s.ended_ms != 0 && app.now_ms < s.ended_ms + DONE_MS { app.redraw_at(s.ended_ms + DONE_MS) }
+    }
+
+    let lead = app.channel_of(chat) is .Some(ch) && !app.channels[ch].lead_agent_id.is_empty()
+    let name_w: u64 = 1
+    for r in rows { name_w = std.num.max<u64>(name_w, ui.tokens.str_width_with(app.worker_name(r.agent_id), app.wm)) }
+    name_w = std.num.min<u64>(name_w, std.num.min<u64>(24, std.num.max<u64>(width / 3, 8)))
+
+    let out: Vec<Line> = []
+    // `height` is the screen without its last line.
+    let compact = height + 1 < 20 || (with_card && height + 1 < 28)
+    if compact {
+        if active == 0 {
+            out.push(app.bar_line(chat, rows[0], name_w, width, lead))
+        } else {
+            let l = line(if ticking && app.link == .Online { "${tui.kit.spinner_glyph(app.now_ms / 1000)} " } else { "· " }, St { ink: .Accent })
+            l.add("$active working", St { bold: true })
+            if oldest > 0 { l.add(" · ${short_time(oldest)}", dim()) }
+            if waits { l.add(" · ! needs you", St { ink: .Warn }) }
+            if app.armed_esc { l.add(" · Esc again to stop", St { ink: .Warn, bold: true }) }
+            let only = ""
+            for r in rows {
+                if active_kind(r.kind) { only = r.task_id.clone() }
+            }
+            if active == 1 {
+                button(mut l, "[ Stop ]", .StopTask(move only), width, app.wm)
+            } else {
+                button(mut l, "[ Stop… ]", .Stop, width, app.wm)
+            }
+            out.push(move l)
+        }
+    } else {
+        let title = if active > 0 { "── $active working " } else { "── work " }
+        let head = line(title, dim())
+        if app.armed_esc { head.add("· Esc again to stop ", St { ink: .Warn, bold: true }) }
+        let label = "[ Stop all ]"
+        let reserved = if active > 0 { ui.tokens.str_width_with(label, app.wm) + 1 } else { 0 }
+        let used = head.cols(app.wm)
+        if width > used + reserved { head.add(rule(width - used - reserved), dim()) }
+        if active > 0 { button(mut head, label, .StopAll, width, app.wm) }
+        out.push(move head)
+
+        // Whoever waits for the user is never among the hidden ones; they are last in the list.
+        let mine: u64 = 0
+        for r in rows {
+            if r.kind == .NeedsApproval || r.kind == .NeedsAnswer { mine += 1 }
+        }
+        let others = rows.len() - mine
+        let lead_rows = if rows.len() <= BAR_ROWS { others } else if BAR_ROWS > mine { BAR_ROWS - mine } else { 0 }
+        for i in 0..rows.len() {
+            if i < others && i >= lead_rows { continue }
+            out.push(app.bar_line(chat, rows[i], name_w, width, lead))
+        }
+        if others > lead_rows {
+            let more = span("  +${others - lead_rows} more", dim())
+            more.hit = .Some(Act.Members)
+            out.push(Line { spans: [move more] })
+        }
+    }
+    app.work.drawn = out.len()
+    out
 }
 
 /// Asks before stopping several agents at once.
 pub fn App.stop_window(mut app: App) -> tui.Action {
     app.panel = .Work
+    app.work.view = .Stop
     app.work.pick = 0
     .Redraw
 }
 
+/// The agents the stop window lists under "Stop all".
+priv fn App.stoppable(app: App) -> Vec<WorkRow> {
+    let out: Vec<WorkRow> = []
+    for r in app.work_list(app.current) {
+        if active_kind(r.kind) {
+            out.push(WorkRow { agent_id: r.agent_id.clone(), task_id: r.task_id.clone(), kind: r.kind, requested_at: r.requested_at.clone(), request_message_id: r.request_message_id.clone(), error: "" })
+        }
+    }
+    out
+}
+
+/// A window `width` columns wide around `body`, with a line of hints at the bottom.
+priv fn App.window_box(app: App, title: str, move body: Vec<Line>, hint: str, width: u64) -> Vec<Line> {
+    let inner = if width > 4 { width - 4 } else { 1 }
+    let head = "╭─ ${app.cut(title, if inner > 3 { inner - 3 } else { 1 })} "
+    let used = ui.tokens.str_width_with(head, app.wm)
+    let out: Vec<Line> = [line("$head${rule(if width > used + 1 { width - used - 1 } else { 0 })}╮", St { ink: .Accent, bold: true })]
+    body.push(line(app.cut(hint, inner), dim()))
+    for i in 0..body.len() {
+        if i + 1 == body.len() { out.push(line("├${rule(inner + 2)}┤", dim())) }
+        let l = line("│ ", dim())
+        for s in body[i].spans { l.spans.push(s.clone()) }
+        let filled = l.cols(app.wm)
+        if inner + 2 > filled { l.add(spaces(inner + 2 - filled), St { ground: if body[i].spans.len() > 0 { body[i].spans[0].st.ground } else { .Base } }) }
+        l.add(" │", dim())
+        out.push(move l)
+    }
+    out.push(line("╰${rule(inner + 2)}╯", dim()))
+    out
+}
+
+priv fn App.stop_rows(app: App, width: u64, room: u64) -> Vec<Line> {
+    let agents = app.stoppable()
+    let inner = if width > 4 { width - 4 } else { 1 }
+    let pick = std.num.min<u64>(app.work.pick, agents.len())
+    let body: Vec<Line> = []
+    let many = if agents.len() == 1 { "agent" } else { "agents" }
+    let items = agents.len() + 1
+    let shown = if room > 4 { room - 4 } else { 1 }
+    let from = window_start(items, shown, pick)
+    for i in from..items {
+        if i >= from + shown { break }
+        let on = i == pick
+        let st = St { ground: if on { .Select } else { .Base }, bold: on }
+        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true, ground: st.ground })
+        if i == 0 {
+            l.add(app.cut(if agents.len() == 0 { "Nothing is running." } else { "Stop all ${agents.len()} $many" }, if inner > 2 { inner - 2 } else { 1 }), st)
+            l.spans[l.spans.len() - 1].hit = .Some(Act.StopAll)
+        } else {
+            let name = app.worker_name(agents[i - 1].agent_id)
+            l.add(app.cut("Stop $name", if inner > 2 { inner - 2 } else { 1 }), st)
+            l.spans[l.spans.len() - 1].hit = .Some(Act.StopTask(agents[i - 1].task_id.clone()))
+            let also = app.stops_with(app.current, agents[i - 1].agent_id)
+            let used = l.cols(app.wm)
+            if !also.is_empty() && inner > used + 8 { l.add(app.cut("  $also", inner - used), St { ink: .Dim, ground: st.ground }) }
+        }
+        body.push(move l)
+    }
+    app.window_box("Stop work", move body, "↑↓ choose · Enter stop · Esc close", width)
+}
+
+priv fn App.member_rows(app: App, width: u64, room: u64) -> Vec<Line> {
+    let chat = app.current.clone()
+    let members = app.members(chat)
+    let inner = if width > 4 { width - 4 } else { 1 }
+    let lead = if app.channel_of(chat) is .Some(ch) { app.channels[ch].lead_agent_id.clone() } else { "" }
+    let name_w: u64 = 1
+    let role_w: u64 = 0
+    for m in members {
+        name_w = std.num.max<u64>(name_w, ui.tokens.str_width_with(m.name, app.wm))
+        role_w = std.num.max<u64>(role_w, ui.tokens.str_width_with(m.role, app.wm))
+    }
+    name_w = std.num.min<u64>(name_w, if inner > 24 { inner / 2 } else { inner })
+    role_w = std.num.min<u64>(role_w, 16)
+    let pick = if members.len() == 0 { 0 } else { std.num.min<u64>(app.work.pick, members.len() - 1) }
+    let shown = if room > 4 { room - 4 } else { 1 }
+    let from = window_start(members.len(), shown, pick)
+    let body: Vec<Line> = []
+    for i in from..members.len() {
+        if i >= from + shown { break }
+        let on = i == pick
+        let ground: Ground = if on { .Select } else { .Base }
+        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true, ground })
+        l.add(padded(app, members[i].name, name_w), St { ground, bold: on })
+        let (state, _) = app.member_state(chat, members[i].id)
+        if members[i].id == lead { state = if state.is_empty() { "lead" } else { "lead · $state" } }
+        let used = l.cols(app.wm)
+        let tail = ui.tokens.str_width_with(state, app.wm)
+        if role_w > 0 && inner >= used + 2 + role_w + 2 + tail { l.add("  ${padded(app, members[i].role, role_w)}", St { ink: .Dim, ground }) }
+        used = l.cols(app.wm)
+        if !state.is_empty() && inner > used + 4 { l.add(app.cut("  $state", inner - used), St { ink: .Dim, ground }) }
+        l.spans[1].hit = .Some(Act.OpenChat(obt_model.ChatRef.main(members[i].id)))
+        body.push(move l)
+    }
+    if members.len() == 0 { body.push(line("No members to show.", dim())) }
+    let name = if app.channel_of(chat) is .Some(ch) { app.channels[ch].name.clone() } else { "channel" }
+    app.window_box("Members · # $name", move body, "Enter open chat · @ mention · Esc close", width)
+}
+
 pub fn App.work_draw(app: App, mut screen: Vec<Line>) {
     let area = app.layout
-    let n = app.active_tasks(app.current).len()
-    let rows: Vec<Line> = [
-        line("Stop all $n tasks", St { ink: .Accent, bold: true }),
-        app.one("Enter stop · Esc close", dim(), area.body_w),
-    ]
+    let width = std.num.min<u64>(area.body_w, 72)
+    let rows = if app.work.view == .Stop { app.stop_rows(width, area.body_h) } else { app.member_rows(width, area.body_h) }
     put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
 }
 
-pub fn App.work_input(mut app: App, input: Input) -> tui.Action {
-    if input is .Key(k) {
-        if k.plain(terminal.KEY_ENTER) {
-            app.panel = .None
-            app.emit(.Interrupt(app.current.root()))
+/// Stops an agent: all of its unfinished tasks, each subtree once.
+priv fn App.stop_agent(mut app: App, task_id: str) {
+    let tasks = app.active_tasks(app.current)
+    let agent = ""
+    for t in tasks {
+        if t.id == task_id { agent = t.agent_id.clone() }
+    }
+    if agent.is_empty() {
+        app.emit(.StopTask(app.current.clone(), task_id.clone()))
+        return
+    }
+    for t in tasks {
+        if t.agent_id != agent { continue }
+        let covered = false
+        for p in tasks {
+            if p.id == t.parent_id && p.agent_id == agent { covered = true }
         }
-        if k.code == terminal.KEY_ESCAPE { app.panel = .None }
+        if !covered { app.emit(.StopTask(app.current.clone(), t.id.clone())) }
+    }
+}
+
+pub fn App.work_input(mut app: App, input: Input) -> tui.Action {
+    let count = if app.work.view == .Stop { app.stoppable().len() + 1 } else { app.members(app.current).len() }
+    if count > 0 && app.work.pick >= count { app.work.pick = count - 1 }
+    match input {
+        .Wheel(dy) => {
+            if dy < 0 && app.work.pick > 0 { app.work.pick -= 1 }
+            if dy > 0 && app.work.pick + 1 < count { app.work.pick += 1 }
+        },
+        .Paste(_) => return .None,
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE { app.panel = .None }
+            if k.code == terminal.KEY_UP && app.work.pick > 0 { app.work.pick -= 1 }
+            if k.code == terminal.KEY_DOWN && app.work.pick + 1 < count { app.work.pick += 1 }
+            if app.work.view == .Stop {
+                if k.plain(terminal.KEY_ENTER) {
+                    let agents = app.stoppable()
+                    app.panel = .None
+                    if app.work.pick == 0 {
+                        if agents.len() > 0 { app.emit(.Interrupt(app.current.clone())) }
+                    } else if app.work.pick <= agents.len() {
+                        app.stop_agent(agents[app.work.pick - 1].task_id)
+                    }
+                }
+            } else if app.work.pick < count {
+                let members = app.members(app.current)
+                if k.plain(terminal.KEY_ENTER) {
+                    app.switch_to(obt_model.ChatRef.main(members[app.work.pick].id))
+                } else if k.typed() && k.code == '@' {
+                    app.panel = .None
+                    let _ = app.mention_act(.PickMention(members[app.work.pick].id.clone()))
+                }
+            }
+        },
     }
     .Redraw
 }
 
-/// `Members` has no window yet.
 pub fn App.work_act(mut app: App, act: Act) -> tui.Action {
     match act {
-        .StopTask(id) => app.emit(.StopTask(app.current.root(), id.clone())),
-        .StopAll => app.emit(.Interrupt(app.current.root())),
+        .Members => {
+            if app.channel_of(app.current).is_some() {
+                app.panel = .Work
+                app.work.view = .Members
+                app.work.pick = 0
+            }
+        },
+        .StopTask(id) => {
+            if app.panel == .Work { app.panel = .None }
+            app.stop_agent(id)
+        },
+        .StopAll => {
+            if app.panel == .Work { app.panel = .None }
+            app.emit(.Interrupt(app.current.clone()))
+        },
         _ => {},
     }
     .Redraw

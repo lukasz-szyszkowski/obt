@@ -1,48 +1,583 @@
 namespace obt_ui
 
-// "@Name" in the message box of a channel. No list is offered yet: the text goes as typed, and the
-// host reads names at its start.
+// "@Name" in the message box of a channel: the list of names, who gets the message and the token
+// the host reads.
 
-@derive(Copy)
+const EVERYONE: str = "everyone"
+const LIST_ROWS: u64 = 8
+
+/// A name chosen from the list; it decides between members called alike.
+struct Picked {
+    channel: str
+    name: str
+    id: str
+}
+
 pub struct Mention {
     pub pick: u64
+    // The text after "@" that `pick` belongs to.
+    query: str
+    // The list closed with Esc: its channel and the place of its "@".
+    closed: str
+    closed_at: u64
+    picked: Vec<Picked>
 }
 
 pub fn Mention.new() -> Mention {
-    Mention { pick: 0 }
+    Mention { pick: 0, query: "", closed: "", closed_at: 0, picked: [] }
 }
 
-/// True when the list of names took the input, so nothing else must read it.
-pub fn App.mention_input(mut app: App, c: u64, input: Input) -> bool {
-    false
+pub struct Member {
+    pub id: str
+    pub name: str
+    pub role: str
 }
 
-/// Draws the list of names over `body`, above its last `below` rows.
-pub fn App.mention_draw(app: App, c: u64, mut body: Vec<Line>, below: u64, width: u64) {}
+/// The listed channel of a conversation; a channel thread has one of its own.
+pub fn App.channel_of(app: App, chat: obt_model.ChatRef) -> Option<u64> {
+    if chat.is_agent() { return .None }
+    for i in 0..app.channels.len() {
+        if app.channels[i].id == chat.thread_id { return .Some(i) }
+    }
+    for i in 0..app.channels.len() {
+        if app.channels[i].id == chat.owner_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Members of a channel that are listed agents, in the channel's order.
+pub fn App.members(app: App, chat: obt_model.ChatRef) -> Vec<Member> {
+    let out: Vec<Member> = []
+    let .Some(ch) = app.channel_of(chat) else { return out }
+    for id in app.channels[ch].member_ids {
+        if app.agent_index(id) is .Some(a) {
+            out.push(Member { id: id.clone(), name: app.agents[a].name.clone(), role: app.agents[a].title.clone() })
+        }
+    }
+    out
+}
+
+// ---- comparing names ----
+
+priv fn fold_char(c: u32) -> u32 {
+    let lower: u32 = std.text.lower_char(std.text.Char(c))
+    if lower < 128 { return lower }
+    match lower {
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'ć' | 'ç' | 'č' => 'c',
+        'ď' => 'd',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ł' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+        'ř' => 'r',
+        'ś' | 'š' => 's',
+        'ť' => 't',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' => 'u',
+        'ý' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => lower,
+    }
+}
+
+/// An accent written as a character of its own.
+priv fn combining(c: u32) -> bool {
+    c >= 0x300 && c <= 0x36F
+}
+
+/// Text without case and accents.
+pub fn fold(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !combining(c) { out.push(std.text.from_scalar(fold_char(c))) }
+    }
+    out
+}
+
+/// Where `name` ends when the text at byte `from` begins with it, ignoring case and accents.
+priv fn name_end(text: str, from: u64, name: str) -> Option<u64> {
+    let at = from
+    for c in name.chars() {
+        if combining(c) { continue }
+        if at >= text.len() { return .None }
+        let got = std.text.decode_char(text, at)
+        let found: u32 = got.c
+        if fold_char(found) != fold_char(c) { return .None }
+        at += got.len
+        while at < text.len() {
+            let mark = std.text.decode_char(text, at)
+            let code: u32 = mark.c
+            if !combining(code) { break }
+            at += mark.len
+        }
+    }
+    .Some(at)
+}
+
+/// Whether a name may end before byte `at`: not in the middle of a word.
+priv fn word_ends(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    let next: u32 = std.text.decode_char(text, at).c
+    if next < 128 {
+        let letter = (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9')
+        return !letter && next != '_' && next != '-'
+    }
+    next == '…' || next == '’' || next == '”' || next == '»'
+}
+
+priv fn word_starts(text: str, at: u64) -> bool {
+    at == 0 || text.byte(at - 1) == ' ' || text.byte(at - 1) == '\n' || text.byte(at - 1) == '\t'
+}
+
+// ---- the token ----
+
+priv struct Token {
+    priv kind: str
+    priv name: str
+    priv id: str
+    priv end: u64
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    .None
+}
+
+priv fn url_decode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() {
+            if hex_value(text.byte(i + 1)) is .Some(high) && hex_value(text.byte(i + 2)) is .Some(low) {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// What the host's `encodeChatTagComponent` writes.
+priv fn url_encode(text: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain {
+            out.push(text[i..i + 1].clone())
+        } else {
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push("%")
+            out.push(digits[high..high + 1].clone())
+            out.push(digits[low..low + 1].clone())
+        }
+    }
+    out
+}
+
+/// `@[name](kind:id)` at byte `at`.
+priv fn token_at(text: str, at: u64) -> Option<Token> {
+    if at + 2 > text.len() || text.byte(at) != '@' || text.byte(at + 1) != '[' { return .None }
+    let close = text.find_from("](", at + 2) catch { std.NotFound { .. } => return .None }
+    let end = text.find_from(")", close + 2) catch { std.NotFound { .. } => return .None }
+    let name = text[at + 2..close].clone()
+    let target = text[close + 2..end].clone()
+    if name.is_empty() || name.contains("]") || name.contains("\n") || target.contains("\n") { return .None }
+    let colon = target.find(":") catch { std.NotFound { .. } => return .None }
+    let kind = target[0..colon].clone()
+    let id = target[colon + 1..target.len()].clone()
+    if kind.ends_with("+uri") {
+        kind = kind[0..kind.len() - 4].clone()
+        name = url_decode(name)
+        id = url_decode(id)
+    }
+    let known = kind == "agent" || kind == "skill" || kind == "mcp" || kind == "quote" || kind == "tab" || kind == "thread"
+    if !known || id.is_empty() { return .None }
+    .Some(Token { kind, name, id, end: end + 1 })
+}
+
+priv fn token_of(name: str, id: str) -> str {
+    if name.contains("]") || name.contains("\n") || name.contains("\r") || id.contains(")") {
+        "@[${url_encode(name)}](agent+uri:${url_encode(id)})"
+    } else {
+        "@[$name](agent:$id)"
+    }
+}
+
+/// The text with tokens written as the user types them.
+pub fn plain_mentions(text: str) -> str {
+    if !text.contains("@[") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '@' {
+            if token_at(text, at) is .Some(t) {
+                out.push(text[from..at])
+                if t.kind == "agent" { out.push("@") }
+                out.push(t.name)
+                from = t.end
+                at = t.end
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+// ---- who is meant ----
+
+priv struct Named {
+    priv id: str
+    priv name: str
+    priv end: u64
+    // Several members have this name and none was picked from the list.
+    priv doubt: bool
+}
+
+/// The member whose name follows the "@" at `at`; the longest name wins.
+priv fn App.named_at(app: App, channel: str, members: Vec<Member>, text: str, at: u64) -> Option<Named> {
+    let best: Vec<u64> = []
+    let end: u64 = 0
+    let exact = false
+    for i in 0..members.len() {
+        let .Some(to) = name_end(text, at + 1, members[i].name) else { continue }
+        if !word_ends(text, to) { continue }
+        let same = text[at + 1..to] == members[i].name
+        if to > end || (to == end && same && !exact) {
+            best = []
+            end = to
+            exact = same
+        }
+        if to == end && same == exact { best.push(i) }
+    }
+    if best.len() == 0 { return .None }
+    let chosen = best[0]
+    let doubt = best.len() > 1
+    for p in app.mention.picked {
+        if p.channel != channel { continue }
+        for i in best {
+            if members[i].id == p.id && members[i].name == p.name {
+                chosen = i
+                doubt = false
+            }
+        }
+    }
+    .Some(Named { id: members[chosen].id.clone(), name: members[chosen].name.clone(), end, doubt })
+}
+
+priv struct Address {
+    priv names: Vec<str>
+    priv everyone: bool
+    // A leading name that several members have.
+    priv doubt: str
+}
+
+/// The mentions at the start of a message, read the way the host reads them.
+priv fn App.address(app: App, chat: obt_model.ChatRef, members: Vec<Member>, text: str) -> Address {
+    let out = Address { names: [], everyone: false, doubt: "" }
+    let channel = chat.owner_key()
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == ',' || b == '&' {
+            at += 1
+            continue
+        }
+        if name_end(text, at, "and") is .Some(to) && word_ends(text, to) {
+            at = to
+            continue
+        }
+        if b != '@' { break }
+        if token_at(text, at) is .Some(t) {
+            if t.kind != "agent" { break }
+            out.names.push(t.name.clone())
+            at = t.end
+        } else if name_end(text, at + 1, EVERYONE) is .Some(to) && word_ends(text, to) {
+            out.everyone = true
+            at = to
+        } else if app.named_at(channel, members, text, at) is .Some(n) {
+            if n.doubt { out.doubt = n.name.clone() }
+            out.names.push(n.name.clone())
+            at = n.end
+        } else {
+            break
+        }
+    }
+    out
+}
 
 /// Who gets the message, for the right end of the box; "" when there is nothing to say.
 pub fn App.mention_to(app: App, chat: obt_model.ChatRef) -> str {
-    ""
+    let .Some(ch) = app.channel_of(chat) else { return "" }
+    let members = app.members(chat)
+    let text = if app.chat_index(chat) is .Some(c) { app.chats[c].draft.text() } else { "" }
+    let address = app.address(chat, members, text)
+    if address.everyone { return "To: everyone" }
+    if address.names.len() > 0 {
+        let room = app.layout.body_w * 2 / 3
+        let all = "To: ${std.text.join(address.names, ", ")}"
+        if ui.tokens.str_width_with(all, app.wm) <= room || address.names.len() == 1 { return all }
+        return "To: ${address.names[0]} +${address.names.len() - 1}"
+    }
+    if !app.channels[ch].lead_agent_id.is_empty() { return "To: lead decides" }
+    if members.len() == 1 { return "To: ${members[0].name}" }
+    if members.len() == 0 { "" } else { "To: start with @" }
 }
 
-/// The text as it is sent.
+/// The text as it is sent: in a channel every "@Name" of a member becomes its token.
 pub fn App.mention_text(app: App, chat: obt_model.ChatRef, text: str) -> str {
-    text.clone()
+    if chat.is_agent() || !text.contains("@") { return text.clone() }
+    let members = app.members(chat)
+    let channel = chat.owner_key()
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '@' && word_starts(text, at) {
+            if token_at(text, at) is .Some(t) {
+                at = t.end
+                continue
+            }
+            if app.named_at(channel, members, text, at) is .Some(n) && !n.doubt {
+                out.push(text[from..at])
+                out.push(token_of(n.name, n.id))
+                from = n.end
+                at = n.end
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(text[from..text.len()])
+    out
 }
 
 /// Why the message cannot be sent; "" when it can.
 pub fn App.mention_refusal(app: App, chat: obt_model.ChatRef, text: str) -> str {
+    let .Some(ch) = app.channel_of(chat) else { return "" }
+    let members = app.members(chat)
+    let address = app.address(chat, members, text)
+    if !address.doubt.is_empty() { return "Two members are called ${address.doubt}. Pick one from the list after @." }
+    let nobody = !address.everyone && address.names.len() == 0
+    if nobody && app.channels[ch].lead_agent_id.is_empty() && members.len() > 1 {
+        return "This channel has no lead. Start with @ to pick an agent."
+    }
     ""
+}
+
+// ---- the list ----
+
+priv struct Offer {
+    priv id: str
+    priv name: str
+    priv role: str
+}
+
+priv struct Open {
+    // Byte position of the "@".
+    priv at: u64
+    priv query: str
+    priv offers: Vec<Offer>
+}
+
+/// The list that belongs to the caret of chat `c`: the text after the last "@" that starts a word,
+/// spaces included, while some name still matches it.
+priv fn App.open_list(app: App, c: u64) -> Option<Open> {
+    let chat = app.chats[c].chat.clone()
+    if chat.is_agent() { return .None }
+    let text = app.chats[c].draft.text()
+    let at = app.chats[c].draft.caret()
+    let caret = at
+    loop {
+        if at == 0 { return .None }
+        at -= 1
+        if text.byte(at) == '\n' { return .None }
+        if text.byte(at) == '@' && word_starts(text, at) { break }
+    }
+    let query = text[at + 1..caret].clone()
+    if query.starts_with(" ") { return .None }
+    let needle = fold(query)
+    let inside = " $needle"
+    let offers: Vec<Offer> = []
+    let whole = query == EVERYONE
+    for m in app.members(chat) {
+        let name = fold(m.name)
+        if needle.is_empty() || name.starts_with(needle) || name.contains(inside) {
+            if query == m.name { whole = true }
+            offers.push(Offer { id: m.id.clone(), name: m.name.clone(), role: m.role.clone() })
+        }
+    }
+    let any = offers.len() > 0
+    // A name typed in full needs no list, so that Enter sends.
+    if whole && offers.len() <= 1 { return .None }
+    if !any && !EVERYONE.starts_with(needle) { return .None }
+    offers.push(Offer { id: EVERYONE, name: EVERYONE, role: "" })
+    if app.mention.closed == chat.owner_key() && app.mention.closed_at == at { return .None }
+    .Some(Open { at, query, offers })
+}
+
+/// The selected row; a new query starts at the first one.
+priv fn App.picked_row(app: App, open: Open) -> u64 {
+    if app.mention.query != open.query || app.mention.pick >= open.offers.len() { 0 } else { app.mention.pick }
+}
+
+/// Writes the name over the query, or at the caret when no list is open.
+priv fn App.insert_mention(mut app: App, c: u64, id: str) {
+    let chat = app.chats[c].chat.clone()
+    let name = if id == EVERYONE { EVERYONE.clone() } else if app.agent_index(id) is .Some(a) { app.agents[a].name.clone() } else { "" }
+    if name.is_empty() { return }
+    if id != EVERYONE {
+        let channel = chat.owner_key()
+        let kept: Vec<Picked> = []
+        for p in move std.mem.replace(mut app.mention.picked, []) {
+            if p.channel != channel || p.name != name { kept.push(move p) }
+        }
+        kept.push(Picked { channel, name: name.clone(), id: id.clone() })
+        app.mention.picked = move kept
+    }
+    if app.open_list(c) is .Some(open) {
+        let caret = app.chats[c].draft.caret()
+        let text = app.chats[c].draft.text()
+        let space = if caret < text.len() && text.byte(caret) == ' ' { "" } else { " " }
+        let _ = app.chats[c].draft.replace_range(open.at, caret, "@$name$space")
+    } else {
+        let _ = app.chats[c].draft.paste("@$name ")
+    }
+    app.chats[c].history_at = .None
+    app.mention.pick = 0
+}
+
+/// True when the list of names took the input, so nothing else must read it.
+pub fn App.mention_input(mut app: App, c: u64, input: Input) -> bool {
+    let .Key(k) = input else { return false }
+    // Esc closed one list; another "@" opens a new one.
+    let text = app.chats[c].draft.text()
+    if app.mention.closed == app.chats[c].chat.owner_key() && (app.mention.closed_at >= text.len() || text.byte(app.mention.closed_at) != '@') {
+        app.mention.closed = ""
+    }
+    let .Some(open) = app.open_list(c) else { return false }
+    let n = open.offers.len()
+    let pick = app.picked_row(open)
+    if k.code == terminal.KEY_ESCAPE {
+        app.mention.closed = app.chats[c].chat.owner_key()
+        app.mention.closed_at = open.at
+        return true
+    }
+    if k.plain(terminal.KEY_UP) || k.plain(terminal.KEY_DOWN) {
+        app.mention.query = open.query.clone()
+        app.mention.pick = if k.code == terminal.KEY_UP { (pick + n - 1) % n } else { (pick + 1) % n }
+        return true
+    }
+    if k.plain(terminal.KEY_ENTER) || k.plain(terminal.KEY_TAB) {
+        app.insert_mention(c, open.offers[pick].id.clone())
+        return true
+    }
+    false
+}
+
+priv fn padded(app: App, text: str, width: u64) -> str {
+    let out = app.cut(text, width)
+    let used = ui.tokens.str_width_with(out, app.wm)
+    if width > used { out.push(spaces(width - used)) }
+    out
+}
+
+/// Draws the list of names over `body`, above its last `below` rows.
+pub fn App.mention_draw(app: App, c: u64, mut body: Vec<Line>, below: u64, width: u64) {
+    if app.panel != .None || width < 16 { return }
+    let .Some(open) = app.open_list(c) else { return }
+    let chat = app.chats[c].chat.clone()
+    // The work bar, the queue and the notice stay readable under the list.
+    let under = below + app.work.drawn + (if app.chats[c].queue.len() > 0 { 1 } else { 0 }) + (if app.notice.is_empty() { 0 } else { 1 })
+    let end = if body.len() > under { body.len() - under } else { 0 }
+    if end < 3 {
+        end = if body.len() > below { body.len() - below } else { 0 }
+    }
+    if end < 3 { return }
+    let n = open.offers.len()
+    let room = std.num.min<u64>(std.num.min<u64>(n, LIST_ROWS), end - 2)
+    let pick = app.picked_row(open)
+    let from = window_start(n, room, pick)
+
+    let members = app.members(chat).len()
+    let everyone = "all $members members"
+    let name_w: u64 = ui.tokens.str_width_with(EVERYONE, app.wm)
+    let role_w: u64 = 0
+    let state_w: u64 = 0
+    let states: Vec<str> = []
+    for o in open.offers {
+        let state = if o.id == EVERYONE { "" } else { app.member_state(chat, o.id).0 }
+        name_w = std.num.max<u64>(name_w, ui.tokens.str_width_with(o.name, app.wm))
+        role_w = std.num.max<u64>(role_w, ui.tokens.str_width_with(o.role, app.wm))
+        state_w = std.num.max<u64>(state_w, ui.tokens.str_width_with(state, app.wm))
+        states.push(move state)
+    }
+    // Marker, both borders and a space inside each.
+    let inner_max = width - 6
+    name_w = std.num.min<u64>(name_w, inner_max)
+    role_w = std.num.min<u64>(role_w, 16)
+    if name_w + role_w + 2 > inner_max { role_w = if inner_max > name_w + 6 { inner_max - name_w - 2 } else { 0 } }
+    if state_w > 0 && name_w + (if role_w > 0 { role_w + 2 } else { 0 }) + state_w + 2 > inner_max { state_w = 0 }
+    let inner = name_w + (if role_w > 0 { role_w + 2 } else { 0 }) + (if state_w > 0 { state_w + 2 } else { 0 })
+    inner = std.num.min<u64>(std.num.max<u64>(inner, std.num.max<u64>(ui.tokens.str_width_with(everyone, app.wm) + name_w + 2, 24)), inner_max)
+
+    let title = "╭─ Send to "
+    let title_cols = ui.tokens.str_width_with(title, app.wm)
+    let head = line(" ", St {})
+    head.add("$title${rule(if inner + 3 > title_cols { inner + 3 - title_cols } else { 0 })}╮", dim())
+    let rows: Vec<Line> = [move head]
+    for i in from..n {
+        if i >= from + room { break }
+        let on = i == pick
+        let st = St { ground: if on { .Select } else { .Card }, bold: on }
+        let quiet = St { ink: .Dim, ground: st.ground }
+        let l = line(if on { "▌" } else { " " }, St { ink: .Accent, bold: true })
+        l.add("│ ", dim())
+        let used = name_w
+        l.add(padded(app, open.offers[i].name, name_w), st)
+        if open.offers[i].id == EVERYONE {
+            let rest = if inner > used + 2 { inner - used - 2 } else { 0 }
+            l.add("  ${padded(app, everyone, rest)}", quiet)
+            used += 2 + rest
+        } else {
+            if role_w > 0 {
+                l.add("  ${padded(app, open.offers[i].role, role_w)}", quiet)
+                used += role_w + 2
+            }
+            if state_w > 0 {
+                l.add("  ${padded(app, states[i], state_w)}", quiet)
+                used += state_w + 2
+            }
+        }
+        if inner > used { l.add(spaces(inner - used), st) }
+        l.add(" │", dim())
+        for k in 1..l.spans.len() { l.spans[k].hit = .Some(Act.PickMention(open.offers[i].id.clone())) }
+        rows.push(move l)
+    }
+    let foot = line(" ", St {})
+    foot.add("╰${rule(inner + 2)}╯", dim())
+    rows.push(move foot)
+    let top = if end > rows.len() { end - rows.len() } else { 0 }
+    put(mut body, 0, top, width, rows, app.wm)
 }
 
 /// `PickMention` puts the name into the box.
 pub fn App.mention_act(mut app: App, act: Act) -> tui.Action {
     if act is .PickMention(id) && !app.current.owner_id.is_empty() {
-        let name = if id == "everyone" { "everyone" } else if app.agent_index(id) is .Some(a) { app.agents[a].name.clone() } else { "" }
-        if !name.is_empty() {
-            let c = app.chat_at(app.current)
-            let _ = app.chats[c].draft.paste("@$name ")
-        }
+        let c = app.chat_at(app.current)
+        app.insert_mention(c, id)
     }
     .Redraw
 }
