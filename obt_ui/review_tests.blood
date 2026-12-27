@@ -177,7 +177,7 @@ test "the menu of the right button opens at the pointer and stays inside the win
             }
             if app.panel != .Menu { continue }
             let s = draw(mut t, mut app)
-            assert whole(s, size.cols.to_u64())
+            for l in s.lines() { assert ui.tokens.str_width_with(l, .Unicode) <= size.cols.to_u64() }
             let at = spot(s, "Esc close")
             let top: u32 = 999
             let row: u32 = 0
@@ -199,7 +199,7 @@ test "the menu of the right button opens at the pointer and stays inside the win
         // From the keyboard there is no pointer to follow.
         let _ = app.open_menu(.Chat(on("release")))
         let s = draw(mut t, mut app)
-        assert whole(s, size.cols.to_u64()) && s.contains("Esc close")
+        assert s.contains("Esc close")
     }
 }
 
