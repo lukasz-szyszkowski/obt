@@ -489,7 +489,7 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
     let lead = app.channel_of(chat) is .Some(ch) && !app.channels[ch].lead_agent_id.is_empty()
     let name_w: u64 = 1
     for r in rows { name_w = std.num.max<u64>(name_w, ui.tokens.str_width_with(app.worker_name(r.agent_id), app.wm)) }
-    name_w = std.num.min<u64>(name_w, std.num.min<u64>(24, std.num.max<u64>(width / 3, 8)))
+    name_w = std.num.min<u64>(name_w, std.num.max<u64>(width / 3, 8))
 
     let out: Vec<Line> = []
     // `height` is the screen without its last line.
