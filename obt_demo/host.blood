@@ -578,11 +578,7 @@ fn Demo.said(mut d: Demo, server: str, live: bool, chat: obt_model.ChatRef, move
         d.sites[s].channels[c].updated_at = m.created_at.clone()
     }
     d.write(chat, move m)
-    if live && d.open == chat {
-        d.revision += 1
-        let page = d.page(chat, "")
-        d.send_out(server, .PageLoaded(move page))
-    }
+    d.show_page(server, live, chat)
 }
 
 /// A message nobody asked for: the list shows it as unread.
@@ -697,10 +693,22 @@ fn Demo.next_queued(mut d: Demo, chat: obt_model.ChatRef) {
     d.later(30, "", .Run(chat.clone(), move text))
 }
 
+/// Hosts list only the beginning of a long message.
+fn cut_waiting(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == 500 { break }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out
+}
+
 fn Demo.publish_queue(mut d: Demo, chat: obt_model.ChatRef) {
     let items: Vec<obt_model.QueueItem> = []
     for q in d.queue {
-        if q.chat == chat { items.push(obt_model.QueueItem { id: q.id.clone(), text: q.text.clone(), status: "queued", error: "" }) }
+        if q.chat == chat { items.push(obt_model.QueueItem { id: q.id.clone(), text: cut_waiting(q.text), status: "queued", error: "" }) }
     }
     d.tell(150, .Queue(chat.clone(), move items))
 }
@@ -736,8 +744,28 @@ fn Demo.send_ask(mut d: Demo, s: u64, i: u64) {
 fn Demo.asked(mut d: Demo, server: str, live: bool, move asked: Asked) {
     let .Some(s) = d.site(server) else { return }
     d.drop_ask(s, asked.id)
+    // A host keeps the question in the conversation too, marked until it is answered.
+    if asked.prompt is .Some(p) && !p.chat.is_unknown() && p.questions.len() > 0 {
+        let m = message("ask-${asked.id}", .Assistant, p.questions[0].text, d.stamp())
+        if !p.chat.is_agent() {
+            let name = if d.agent_at(s, p.agent_id) is .Some(a) { d.sites[s].agents[a].name.clone() } else { "" }
+            m = signed(move m, p.agent_id, name)
+        }
+        m.extra = "question"
+        let chat = p.chat.clone()
+        d.write(chat, move m)
+        d.show_page(server, live, chat)
+    }
     d.sites[s].asks.push(move asked)
     if live { d.send_ask(s, d.sites[s].asks.len() - 1) }
+}
+
+/// The conversation on screen changed other than by a turn.
+fn Demo.show_page(mut d: Demo, server: str, live: bool, chat: obt_model.ChatRef) {
+    if !live || d.open != chat { return }
+    d.revision += 1
+    let page = d.page(chat, "")
+    d.send_out(server, .PageLoaded(move page))
 }
 
 /// The conversation the request was in, when it was still waiting.
@@ -748,13 +776,23 @@ fn Demo.drop_ask(mut d: Demo, s: u64, id: str) -> Option<obt_model.ChatRef> {
         if a.id == id { chat = .Some(a.chat.clone()) } else { kept.push(move a) }
     }
     d.sites[s].asks = move kept
+    if chat is .Some(where_asked) { d.settle_question(where_asked, id) }
     chat
+}
+
+/// The question stays in the conversation as an ordinary message.
+fn Demo.settle_question(mut d: Demo, chat: obt_model.ChatRef, id: str) {
+    let t = d.talk(chat)
+    for i in 0..d.talks[t].messages.len() {
+        if d.talks[t].messages[i].id == "ask-$id" { d.talks[t].messages[i].extra = "" }
+    }
 }
 
 fn Demo.resolve(mut d: Demo, server: str, live: bool, id: str) {
     let .Some(s) = d.site(server) else { return }
     if d.drop_ask(s, id) is .Some(chat) {
         if live { d.send_out(server, .InputResolved(chat.clone(), id.clone())) }
+        d.show_page(server, live, chat)
     }
 }
 
@@ -769,6 +807,7 @@ fn Demo.answered(mut d: Demo, id: str, text: str) {
     }
     let .Some(chat) = d.drop_ask(s, id) else { return }
     d.tell(50, .InputResolved(chat.clone(), id.clone()))
+    d.later(60, "", .Page(chat.clone(), ""))
     if !chat.is_agent() {
         d.answered_in_channel(s, chat, asker, text)
     } else if !chat.is_unknown() {

@@ -82,9 +82,9 @@ priv fn team(base: std.time.Timestamp) -> Vec<obt_model.Agent> {
     [
         agent(base, "release", "Release Pipeline Helper Sonnet", "builds and ships", 0, 2, "The release is ready to go."),
         agent(base, "daily", "Daily Planning Assistant Sonnet", "plans the week", 0, 40, "Your plan for Monday is ready."),
-        agent(base, "spec-sonnet", "Product Spec Writer Sonnet", "writes specs", 4, 3 * HOUR, "Draft is ready. Two open questions."),
+        agent(base, "spec-sonnet", "Product Spec Writer Sonnet", "writes specs", 4, 3 * HOUR, "**Draft is ready.** Two open questions."),
         agent(base, "spec-flash", "Product Spec Writer Flash", "writes specs", 1, 3 * DAY, "Done."),
-        agent(base, "spec-review", "Product Spec Reviewer Sonnet", "reviews specs", 14, 5 * HOUR, "I found 6 gaps in section 3."),
+        agent(base, "spec-review", "Product Spec Reviewer Sonnet", "reviews specs", 14, 5 * HOUR, "## Review\n\nI found `6 gaps` in section 3."),
         agent(base, "interview", "Customer Interview Notes Flash", "keeps call notes", 2, 5 * DAY, "Notes from 4 calls are in the file."),
         agent(base, "release-flash", "Release Pipeline Helper Flash", "quick build checks", 3, 2 * DAY, "The nightly build passed."),
         agent(base, "invoice", "Invoice Reconciliation Checker Flash", "matches payments", 0, 9, "Which month do you mean?"),
@@ -207,6 +207,7 @@ priv fn sides(base: std.time.Timestamp) -> Vec<Side> {
         side(base, release, "hotfix", "Old hotfix notes", .Idle, .Interrupted, 0, 3 * DAY),
         side(base, release, "smoke", "Nightly smoke tests", .Idle, .Completed, 2, 5 * DAY),
         side(base, spec, "import", "Import from spreadsheet", .Idle, .Completed, 0, 2 * DAY),
+        side(base, spec, "import-again", "Import from spreadsheet", .Idle, .Completed, 0, 5 * HOUR),
         side(base, spec, "roles", "Roles and permissions", .Idle, .Completed, 1, 8 * DAY),
         move waiting,
         side(base, obt_model.ChatRef.channel("launch"), "launch-banner", "Banner sizes", .Idle, .Completed, 2, 2 * HOUR),
@@ -314,6 +315,13 @@ priv fn old_message(base: std.time.Timestamp, i: u64) -> obt_model.Message {
     let id = "release-$i"
     if i % 90 == 44 { return message(id, .System, "The host restarted. Work continues where it stopped.", at) }
     if i % 70 == 33 { return signed(message(id, .Agent, "The build machine is back under 80% disk.", at), "logs", "Server Log Watcher Flash") }
+    if i % 40 == 38 {
+        // A colleague with access to the same server.
+        let other = message(id, .User, "Robin here: I need the result before noon.", at)
+        other.sender_id = "member-robin"
+        other.sender = "Robin Vale"
+        return other
+    }
     if i % 2 == 0 {
         return message(id, .User, if i % 8 == 0 {
             "Before you do anything: read the notes from last week, check which services changed since then and tell me what could break."
@@ -407,7 +415,7 @@ fn history(base: std.time.Timestamp, chat: obt_model.ChatRef, agents: Vec<obt_mo
         out.push(message("release-guide", .Assistant, GUIDE, ago(base, 1)))
         return out
     }
-    if chat.owner_id == "invoice" { return talk_of(base, "invoice", 9, [(true, "Check the invoices against the bank file."), (false, "Which month do you mean?")]) }
+    if chat.owner_id == "invoice" { return talk_of(base, "invoice", 9, [(true, "Check the invoices against the bank file.")]) }
     for a in agents {
         if a.id == chat.owner_id && !a.preview.is_empty() {
             return talk_of(base, a.id, DAY, [(true, "Where are we with this?"), (false, a.preview.clone())])
