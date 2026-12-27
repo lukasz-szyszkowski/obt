@@ -5,20 +5,39 @@ namespace obt_ui
 /// Below this width the list is not a column next to the conversation.
 pub const NARROW: u64 = 90
 const INPUT_ROWS: u64 = 6
+/// The smallest window anything can be done in.
+const LEAST_COLS: u64 = 40
+const LEAST_ROWS: u64 = 10
+/// How long the first Esc of a stop waits for the second.
+const ESC_MS: u64 = 2000
 
 /// Where things were drawn in the last frame of the main screen.
 @derive(Copy)
 pub struct Layout {
     pub cols: u64
     pub rows: u64
-    // The conversation area: left edge, width and height above the status row.
+    // The conversation area between the header and the footer.
     pub body_x: u64
     pub body_w: u64
     pub body_h: u64
 }
 
+/// The message box of the last frame, for the pointer.
+pub struct Composer {
+    // The cell of the first character of the first row on screen.
+    pub x: u64
+    pub y: u64
+    // The part of the draft on each row, and how many rows there are with those out of sight.
+    pub rows: Vec<(u64, u64)>
+    pub total: u64
+}
+
+pub fn Composer.new() -> Composer {
+    Composer { x: 0, y: 0, rows: [], total: 0 }
+}
+
 pub fn Layout.new() -> Layout {
-    Layout { cols: 80, rows: 24, body_x: 1, body_w: 78, body_h: 23 }
+    Layout { cols: 80, rows: 24, body_x: 1, body_w: 78, body_h: 22 }
 }
 
 pub fn App.draw<Msg>(mut app: App, mut v: tui.View<Msg>) {
@@ -28,6 +47,13 @@ pub fn App.draw<Msg>(mut app: App, mut v: tui.View<Msg>) {
     app.cards.step = 0
     app.clear_wake()
     app.mouse.begin()
+    if app.armed_esc {
+        if app.now_ms >= app.armed_ms + ESC_MS { app.armed_esc = false } else { app.redraw_at(app.armed_ms + ESC_MS) }
+    }
+    if app.screen != .Chats {
+        app.layout = Layout { cols, rows, body_x: 0, body_w: cols, body_h: rows }
+        app.mouse.region(.Window, Rect { x: 0, y: 0, w: cols, h: rows }, .None)
+    }
     let screen: Vec<Line> = match app.screen {
         .Start => app.start_screen(cols),
         .Email | .Code => app.login_screen(cols),
@@ -35,10 +61,41 @@ pub fn App.draw<Msg>(mut app: App, mut v: tui.View<Msg>) {
         .Chats => app.chat_screen(cols, rows),
         .Dead => app.dead_screen(cols),
     }
+    if app.screen != .Chats && app.window_open() {
+        while screen.len() < rows { screen.push(blank()) }
+        app.window_over(mut screen)
+    }
     screen.truncate(rows)
     app.select_paint(mut screen)
     app.mouse.map(mut screen, app.wm)
     app.theme.paint(mut v, screen)
+}
+
+/// Whether a window is open. The list is not one, even where it lies over the conversation.
+pub fn App.window_open(app: App) -> bool {
+    app.panel != .None && app.panel != .Agents
+}
+
+/// Whether something lies over the conversation: it is then neither read nor answered.
+pub fn App.covered(app: App) -> bool {
+    app.screen != .Chats || app.window_open() || (app.panel == .Agents && app.sidebar_width(app.layout.cols) == 0)
+}
+
+/// Lays the open window over the finished screen. Nothing below it answers to the mouse: a click
+/// beside the window closes it.
+priv fn App.window_over(mut app: App, mut screen: Vec<Line>) {
+    for y in 0..screen.len() {
+        for i in 0..screen[y].spans.len() { screen[y].spans[i].hit = .None }
+    }
+    app.mouse.region(.Window, Rect { x: 0, y: 0, w: app.layout.cols, h: screen.len() }, .Some(.Close))
+    match app.panel {
+        .Help => app.help_draw(mut screen),
+        .Palette => app.palette_draw(mut screen),
+        .Queue => app.queue_draw(mut screen),
+        .Menu => app.menu_draw(mut screen),
+        .Work => app.work_draw(mut screen),
+        .Agents | .None => {},
+    }
 }
 
 pub fn dim() -> St { St { ink: .Dim } }
@@ -163,6 +220,9 @@ priv fn App.login_screen(app: App, cols: u64) -> Vec<Line> {
     if code {
         app.wrapped(mut out, "Code from the email sent to ${app.email}", St {}, cols, "  ")
     } else {
+        out.push(app.one("  Sign in to OpenBot", St { bold: true }, cols))
+        out.push(app.one("  We will email you a code.", dim(), cols))
+        out.push(blank())
         out.push(line("  Email address", St {}))
     }
     // The emailed code must never show on screen.
@@ -194,23 +254,39 @@ priv fn state_mark(state: obt_model.ServerState) -> (str, St) {
 priv fn App.server_screen(app: App, cols: u64, rows: u64) -> Vec<Line> {
     let out: Vec<Line> = [blank(), title_line(), blank()]
     if app.servers.len() == 0 {
-        app.wrapped(mut out, "No servers on this account.", St {}, cols, "  ")
+        app.wrapped(mut out, "No servers on this account. Add one in the OpenBot app, then press Ctrl+R.", St {}, cols, "  ")
+        out.push(blank())
+        out.push(Line { spans: [span("  ", St {}), Span { text: "[ Try again  Ctrl+R ]", st: St { bold: true }, hit: .Some(.Reconnect) }] })
     } else {
         out.push(line("  Choose a server", St { bold: true }))
         let room = if rows > 7 { rows - 7 } else { 1 }
         let from = window_start(app.servers.len(), room, app.pick)
+        // The states stand below each other.
+        let widest: u64 = 0
+        for s in app.servers { widest = std.num.max<u64>(widest, ui.tokens.str_width_with(s.name, app.wm)) }
+        widest = std.num.min<u64>(widest, if cols > 24 { cols - 20 } else { 4 })
         for i in from..app.servers.len() {
             if i >= from + room { break }
             let on = i == app.pick
             let l = line(if on { "  ❯ " } else { "    " }, St { ink: .Accent, bold: true })
-            l.add(app.cut(app.servers[i].name, if cols > 20 { cols - 16 } else { 4 }), St { bold: on })
+            l.add(app.cut(app.servers[i].name, widest), St { bold: on })
+            let named = l.cols(app.wm)
+            l.add(spaces((widest + 4).saturating_sub(named)), St {})
             let (mark, st) = state_mark(app.servers[i].state)
             l.add(mark, st)
+            for k in 0..l.spans.len() { l.spans[k].hit = .Some(.Row(i)) }
             out.push(move l)
         }
     }
+    if !app.notice.is_empty() { app.wrapped(mut out, app.notice, St { ink: .Danger }, cols, "  ") }
     out.push(blank())
-    let hint = if app.armed_quit { "  Ctrl+C again to quit" } else { "  ↑↓ select · Enter connect · Ctrl+C ×2 quit" }
+    let hint = if app.armed_quit {
+        "  Ctrl+C again to quit"
+    } else if app.servers.len() == 0 {
+        "  Ctrl+R refresh · Ctrl+C ×2 quit"
+    } else {
+        "  ↑↓ select · Enter connect · Ctrl+P commands · Ctrl+C ×2 quit"
+    }
     out.push(app.one(hint, dim(), cols))
     out
 }
@@ -219,7 +295,7 @@ priv fn App.dead_screen(app: App, cols: u64) -> Vec<Line> {
     let out: Vec<Line> = [blank(), title_line(), blank()]
     app.wrapped(mut out, app.error, St { ink: .Danger }, cols, "  ")
     out.push(blank())
-    out.push(app.one("  Enter quits", dim(), cols))
+    out.push(Line { spans: [span("  ", St {}), Span { text: "[ Quit  Enter ]", st: St { bold: true }, hit: .Some(.Quit) }] })
     out
 }
 
@@ -243,15 +319,32 @@ priv fn word_ranges(text: str, room: u64, wm: ui.tokens.WidthMethod) -> Vec<(u64
     out
 }
 
+/// Name of the agent or channel on screen, as in a sentence; "" while it is not known.
+priv fn App.partner(app: App) -> str {
+    if app.current_agent() is .Some(a) { return app.agents[a].name.clone() }
+    if app.channel_of(app.current) is .Some(ch) { return app.channels[ch].name.clone() }
+    ""
+}
+
 /// The message box of chat `c`; the caret is shown when it has the keys.
-priv fn App.composer_rows(app: App, c: u64, width: u64, limit: u64, focused: bool) -> Vec<Line> {
+priv fn App.composer_rows(mut app: App, c: u64, width: u64, limit: u64, focused: bool) -> Vec<Line> {
     let prompt = St { ink: if focused { .Accent } else { .Dim }, bold: true }
-    let text = app.chats[c].draft.text()
+    let text = app.chats[c].draft.text().clone()
     if text.is_empty() {
+        app.composer.rows = [(0, 0)]
+        app.composer.total = 1
         let l = line("› ", prompt)
-        if focused { l.add(" ", St { reverse: true }) }
-        let name = if app.current_agent() is .Some(a) { app.agents[a].name.clone() } else { "agent" }
-        l.add(app.cut(" Message $name", if width > 3 { width - 3 } else { 1 }), dim())
+        let name = app.partner()
+        let words = if name.is_empty() { "Message" } else { "Message $name" }
+        let shown = app.cut(words, if width > 3 { width - 3 } else { 1 })
+        if focused {
+            // The caret stands on the first letter.
+            let first = std.text.next_grapheme(shown, 0)
+            l.add(shown[0..first].clone(), St { ink: .Dim, reverse: true })
+            l.add(shown[first..].clone(), dim())
+        } else {
+            l.add(shown, dim())
+        }
         return [l]
     }
     let caret = app.chats[c].draft.caret()
@@ -263,9 +356,12 @@ priv fn App.composer_rows(app: App, c: u64, width: u64, limit: u64, focused: boo
     }
     let from = window_start(ranges.len(), limit, row)
     let out: Vec<Line> = []
+    app.composer.rows = []
+    app.composer.total = ranges.len()
     for i in from..ranges.len() {
         if i >= from + limit { break }
         let (a, b) = ranges[i]
+        app.composer.rows.push((a, b))
         let l = line(if i == 0 { "› " } else { "  " }, prompt)
         if i == row && focused {
             // A caret on a space swallowed by wrapping is shown at the end of the line.
@@ -282,34 +378,97 @@ priv fn App.composer_rows(app: App, c: u64, width: u64, limit: u64, focused: boo
     out
 }
 
-/// The conversation, what is going on in it and the message box.
-/// Says at the right end of the box who gets the message, where there is room.
+/// Says at the right end of the box who gets the message, or which model answers, where there is
+/// room.
 priv fn App.addressed(app: App, mut composer: Vec<Line>, width: u64) {
     let to = app.mention_to(app.current)
+    if to.is_empty() && width >= 70 && app.current_agent() is .Some(a) { to = app.agents[a].model.clone() }
     if to.is_empty() || composer.len() == 0 { return }
     let used = composer[0].cols(app.wm)
     let need = ui.tokens.str_width_with(to, app.wm)
-    if width > used + need {
+    if width > used + need + 1 {
         composer[0].add(spaces(width - used - need), St {})
         composer[0].add(to, dim())
     }
 }
 
-priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
-    if app.current.owner_id.is_empty() {
-        return [line("No agents.", dim())]
+/// Puts the caret of the message box where the pointer is.
+pub fn App.place_caret(mut app: App, col: u64, row: u64) {
+    if row < app.composer.y || row - app.composer.y >= app.composer.rows.len() { return }
+    let c = app.chat_at(app.current)
+    let text = app.chats[c].draft.text().clone()
+    let (from, to) = app.composer.rows[row - app.composer.y]
+    if to > text.len() { return }
+    let want = col.saturating_sub(app.composer.x)
+    let target = from
+    let at: u64 = 0
+    while target < to {
+        let next = std.text.next_grapheme(text, target)
+        let w = ui.tokens.cluster_width_with(text, target, next, app.wm)
+        if at + w > want { break }
+        at += w
+        target = next
     }
+    app.move_caret(c, target)
+}
+
+priv fn App.move_caret(mut app: App, c: u64, target: u64) {
+    loop {
+        let caret = app.chats[c].draft.caret()
+        if caret == target { break }
+        let code = if caret > target { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
+        let _ = app.chats[c].draft.handle_key(tui.KeyEvent { code, mods: 0 })
+        let now = app.chats[c].draft.caret()
+        // The next step would only go back over the target.
+        if now == caret || (caret > target) != (now > target) { break }
+    }
+}
+
+/// What stands in the place of the conversation while there is none.
+priv fn App.nothing_rows(mut app: App, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if app.link != .Online {
+        app.link_rows(mut out, width, app.connect_ms)
+    } else if app.listed {
+        app.wrapped(mut out, "No agents on this server yet. Create one in the OpenBot app.", dim(), width, "  ")
+    } else {
+        app.wrapped(mut out, "Loading chats…", dim(), width, "  ")
+    }
+    out
+}
+
+/// The connection is gone: why, and a way to try at once.
+priv fn App.offline_row(app: App, width: u64) -> Line {
+    let button = "[ Try again ]"
+    let room = width.saturating_sub(ui.tokens.str_width_with(button, app.wm) + 1)
+    let l = app.one(if app.offline_reason.is_empty() { "○ Offline" } else { "○ Offline: ${app.offline_reason}" }, St { ink: .Danger }, room)
+    right_button(mut l, button, .Reconnect, width, app.wm)
+    l
+}
+
+/// The conversation, what is going on in it and the message box.
+priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
+    app.composer = Composer.new()
+    if app.current.owner_id.is_empty() { return app.nothing_rows(width) }
     let c = app.chat_at(app.current)
     let card = app.card_chat()
     let limit_input = if height / 4 > INPUT_ROWS { INPUT_ROWS } else if height / 4 == 0 { 1 } else { height / 4 }
-    let typing_here = !(card is .Some(k) && app.card_focused(k))
+    let typing_here = app.panel == .None && !app.transcript_focused() && !(card is .Some(k) && app.card_focused(k))
     let composer = app.composer_rows(c, width, limit_input, typing_here)
     app.addressed(mut composer, width)
 
     // Who works in a channel stands between the card and the box.
-    let below = app.work_rows(width, height, card is .Some(_))
+    let below = app.work_rows(width, height + 1, card is .Some(_))
     below.append_move(app.status_rows(c, width))
-    if !app.notice.is_empty() { below.push(app.one(app.notice, St { ink: .Danger }, width)) }
+    if app.link == .Offline && (app.chats[c].loaded || app.chats[c].entries.len() > 0) { below.push(app.offline_row(width)) }
+    if !app.notice.is_empty() {
+        let news = app.notice == app.info
+        let l = app.one(app.notice, if news { St { ink: .Accent } } else { St { ink: .Danger } }, width)
+        for i in 0..l.spans.len() { l.spans[i].hit = .Some(.Close) }
+        below.push(move l)
+    } else if card.is_none() && app.tip_row(width) is .Some(tip) {
+        below.push(tip.clone())
+    }
 
     let used = below.len() + composer.len() + 1
     if card is .Some(k) {
@@ -331,73 +490,40 @@ priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line
     out.append_move(move below)
     let box_rows = composer.len() + 1
     out.push(move divider)
+    app.composer.x = app.layout.body_x + 2
+    app.composer.y = out.len() + 1
+    app.mouse.region(.Composer, Rect { x: app.layout.body_x, y: app.composer.y, w: width, h: composer.len() }, .None)
     out.append_move(move composer)
     // The names offered after "@" lie over what is above the box.
-    app.mention_draw(c, mut out, box_rows, width)
+    if app.panel == .None { app.mention_draw(c, mut out, box_rows, width) }
     out
 }
 
-priv fn App.status_row(app: App, cols: u64) -> Line {
-    let narrow = cols < NARROW
-    let left = line(" ", St {})
-    let server = if app.server_name.is_empty() { "server" } else { app.server_name.clone() }
-    match app.link {
-        .Online => {
-            left.add("● ", St { ink: .Ok })
-            left.add(app.cut(server, 18), dim())
-        },
-        .Connecting => {
-            left.add("◌ ", St { ink: .Warn })
-            left.add("connecting to ${app.cut(server, 18)}…", St { ink: .Warn })
-        },
-        .Offline => {
-            left.add("○ offline", St { ink: .Danger, bold: true })
-            if app.retry_s > 0 { left.add(" · retry in ${app.retry_s} s", St { ink: .Danger }) }
-        },
-    }
-    let name = ""
-    let model = ""
-    if app.current_agent() is .Some(a) {
-        name = app.agents[a].name.clone()
-        model = app.agents[a].model.clone()
-    }
-
-    let hint = app.hint(cols)
-    let right = ui.tokens.str_width_with(hint, app.wm) + 1
-    let room = if cols > right + 1 { cols - right - 1 } else { 0 }
-
-    // On the left whatever fits, in order: agent name, model, and the reason when offline.
-    if narrow && !name.is_empty() && left.cols(app.wm) + 6 < room { left.add(app.cut(" · $name", room - left.cols(app.wm)), St { bold: true }) }
-    if !model.is_empty() && app.link == .Online && left.cols(app.wm) + ui.tokens.str_width_with(model, app.wm) + 3 <= room { left.add(" · $model", dim()) }
-    if app.link == .Offline && !app.offline_reason.is_empty() && left.cols(app.wm) + 8 < room { left.add(app.cut(" · ${app.offline_reason}", room - left.cols(app.wm)), dim()) }
-
-    let used = left.cols(app.wm)
-    if cols > used + right { left.add(spaces(cols - used - right), St {}) } else { left.add(" ", St {}) }
-    left.add(hint, if app.armed_quit { St { ink: .Warn, bold: true } } else { dim() })
-    left
-}
-
 priv fn App.chat_screen(mut app: App, cols: u64, rows: u64) -> Vec<Line> {
-    let height = if rows > 1 { rows - 1 } else { 0 }
+    if cols < LEAST_COLS || rows < LEAST_ROWS {
+        app.layout = Layout { cols, rows, body_x: 0, body_w: cols, body_h: rows }
+        return [app.one("Window too small (40x10 needed)", St {}, cols)]
+    }
+    app.menu_wake()
+    let height = rows - 2
     let side = app.sidebar_width(cols)
     let narrow = side == 0
-    let width = if cols > side + 3 { cols - side - if narrow { 2 } else { 3 } } else { 1 }
+    let width = cols - side - if narrow { 2 } else { 3 }
     let body_x: u64 = if narrow { 1 } else { side + 2 }
     app.layout = Layout { cols, rows, body_x, body_w: width, body_h: height }
-    app.mouse.region(.Chat, Rect { x: body_x, y: 0, w: width, h: height }, .None)
-    if !narrow { app.mouse.region(.List, Rect { x: 0, y: 0, w: side, h: height }, .None) }
-    app.mouse.region(.Footer, Rect { x: 0, y: height, w: cols, h: 1 }, .None)
-
-    // A window takes the place of the conversation: what is not on screen is not read or answered.
-    let covered = match app.panel {
-        .Help | .Palette | .Queue | .Menu | .Work => true,
-        .Agents => narrow,
-        .None => false,
+    app.mouse.region(.Header, Rect { x: 0, y: 0, w: cols, h: 1 }, .None)
+    app.mouse.region(.Chat, Rect { x: body_x, y: 1, w: width, h: height }, .None)
+    app.mouse.region(.Footer, Rect { x: 0, y: rows - 1, w: cols, h: 1 }, .None)
+    let over_chat = narrow && app.panel == .Agents
+    if !narrow {
+        app.mouse.region(.List, Rect { x: 0, y: 1, w: side, h: height }, .None)
     }
-    let body: Vec<Line> = if covered { [] } else { app.conversation_rows(width, height) }
-    let agents: Vec<Line> = if narrow { [] } else { app.sidebar_rows(side, height) }
 
-    let out: Vec<Line> = []
+    let body = app.conversation_rows(width, height)
+    // Threads of open chats are part of the header and the palette too, not only of the list.
+    if narrow && !over_chat { app.list_ask_threads(app.tree_rows()) }
+    let agents: Vec<Line> = if narrow { [] } else { app.sidebar_rows(side, height) }
+    let out: Vec<Line> = [app.header_row(cols)]
     for i in 0..height {
         let l = blank()
         if !narrow {
@@ -406,7 +532,7 @@ priv fn App.chat_screen(mut app: App, cols: u64, rows: u64) -> Vec<Line> {
             }
             let used = l.cols(app.wm)
             if side > used { l.add(spaces(side - used), St {}) }
-            l.add("│", dim())
+            l.add("│", St { ink: .Rule })
         }
         l.add(" ", St {})
         if i < body.len() {
@@ -414,18 +540,12 @@ priv fn App.chat_screen(mut app: App, cols: u64, rows: u64) -> Vec<Line> {
         }
         out.push(move l)
     }
-    match app.panel {
-        .Help => app.help_draw(mut out),
-        .Palette => app.palette_draw(mut out),
-        .Queue => app.queue_draw(mut out),
-        .Menu => app.menu_draw(mut out),
-        .Work => app.work_draw(mut out),
-        .Agents => if narrow {
-            let list = app.sidebar_rows(width, height)
-            put(mut out, body_x, 0, cols - body_x, list, app.wm)
-        },
-        .None => {},
+    if over_chat {
+        app.mouse.region(.List, Rect { x: 0, y: 1, w: cols, h: height }, .None)
+        let list = app.sidebar_rows(cols, height)
+        for i in 0..height { out[i + 1] = if i < list.len() { list[i].clone() } else { blank() } }
     }
-    out.push(app.status_row(cols))
+    if app.window_open() { app.window_over(mut out) }
+    out.push(app.footer_row(cols))
     out
 }

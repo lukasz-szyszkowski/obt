@@ -64,7 +64,17 @@ pub enum Act {
     // index of the answer
     Choose(u64)
     SendAnswer
+    // Back to the previous question of a request.
+    QuestionBack
     Redo
+    // A row of the open window: Enter on it.
+    Row(u64)
+    // Esc: closes what is open, or takes the message above the box away.
+    Close
+    // The list a page further down, or up.
+    ListPage(bool)
+    // The surface of a window: a click on it does nothing.
+    Surface
     ToggleMouse
     SetTheme(ThemeMode)
     Help
@@ -100,7 +110,7 @@ pub struct Hint {
 /// Where a key works. Two rows of the key table collide only in the same place, or when one of
 /// them works anywhere. `Offline` and `Undo` come and go and take the key while they last.
 @derive(Copy, Eq)
-enum KeyPlace { Anywhere, Offline, Undo, Message, Card, Question, List, Queue }
+enum KeyPlace { Anywhere, Offline, Undo, Message, Card, Question, Talk, List, Queue }
 
 @derive(Copy, Eq)
 struct Chord {
@@ -166,10 +176,7 @@ fn key_table() -> Vec<KeyRow> {
         bound(.Anywhere, "Ctrl+P", [with_ctrl('p'), Chord { code: 'p', mods: terminal.MOD_SUPER }], .Palette(.All)),
         bound(.Anywhere, "Ctrl+G", [with_ctrl('g')], .Palette(.Servers)),
         bound(.Anywhere, "Ctrl+L", [with_ctrl('l')], .List),
-        // Ctrl+K and Ctrl+O still mean what they used to: later they edit the line and jump to
-        // the next waiting chat.
-        bound(.Anywhere, "Ctrl+K", [with_ctrl('k')], .Palette(.Agents)),
-        bound(.Anywhere, "Ctrl+O", [with_ctrl('o')], .Queue),
+        bound(.Anywhere, "Ctrl+O", [with_ctrl('o')], .NextWaiting),
         bound(.Anywhere, "Ctrl+T", [with_ctrl('t')], .NewThread),
         bound(.Anywhere, "F2", [bare(terminal.KEY_F1 + 1)], .RenameThread),
         bound(.Anywhere, "Alt+↑", [with_alt(terminal.KEY_UP)], .PrevChat),
@@ -177,7 +184,9 @@ fn key_table() -> Vec<KeyRow> {
         bound(.Anywhere, "F1", [bare(terminal.KEY_F1)], .Help),
         bound(.Offline, "Ctrl+R", [with_ctrl('r')], .Reconnect),
         bound(.Undo, "Ctrl+Z", [with_ctrl('z')], .Undo),
-        shown(.Anywhere, "Esc", [bare(terminal.KEY_ESCAPE)], .Stop),
+        other(.Anywhere, "Tab Shift+Tab", [bare(terminal.KEY_TAB), with_shift(terminal.KEY_TAB)], "Next, previous area"),
+        shown(.Anywhere, "Esc", [bare(terminal.KEY_ESCAPE)], .Close),
+        shown(.Anywhere, "Esc ×2", [], .Stop),
         shown(.Anywhere, "Ctrl+C ×2", [with_ctrl('c')], .Quit),
         other(.Anywhere, "PgUp PgDn", [bare(terminal.KEY_PAGE_UP), bare(terminal.KEY_PAGE_DOWN)], "Scroll the chat or the card"),
         other(.Anywhere, "Shift+↑ Shift+↓", [with_shift(terminal.KEY_UP), with_shift(terminal.KEY_DOWN)], "Scroll by a line"),
@@ -186,17 +195,28 @@ fn key_table() -> Vec<KeyRow> {
         other(.Message, "↑ ↓", [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)], "Earlier messages (empty box)"),
         shown(.Message, "Home", [bare(terminal.KEY_HOME)], .ScrollStart),
         shown(.Message, "End", [bare(terminal.KEY_END)], .ScrollEnd),
-        other(.Message, "Ctrl+A E U W", [with_ctrl('a'), with_ctrl('e'), with_ctrl('u'), with_ctrl('w')], "Edit the line"),
+        other(.Message, "Ctrl+A Ctrl+E", [with_ctrl('a'), with_ctrl('e')], "Start, end of the line"),
+        other(.Message, "Ctrl+K Ctrl+U", [with_ctrl('k'), with_ctrl('u')], "Delete to the end, start of the line"),
+        other(.Message, "Ctrl+W", [with_ctrl('w')], "Delete a word"),
         other(.Message, "Ctrl+Z", [with_ctrl('z')], "Undo typing"),
+        shown(.Message, "Ctrl+Shift+Z", [Chord { code: 'z', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT }], .Redo),
+        other(.Message, "@", [bare('@')], "Pick who gets it (in a channel)"),
         shown(.Message, "?", [bare('?')], .Help),
         shown(.Card, "Ctrl+Y", [with_ctrl('y')], .Allow),
         shown(.Card, "Ctrl+N", [with_ctrl('n')], .Deny),
         other(.Question, "↑ ↓, 1–9", digits, "Choose an answer"),
         other(.Question, "Space", [bare(' ')], "Mark one of several"),
         other(.Question, "Enter", [bare(terminal.KEY_ENTER)], "Confirm the answer"),
-        other(.Question, "Tab", [bare(terminal.KEY_TAB)], "Question ⇄ message"),
+        other(.Talk, "↑ ↓", [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)], "Choose a message"),
+        other(.Talk, "Enter", [bare(terminal.KEY_ENTER)], "Open its steps, or copy its link"),
+        other(.Talk, "→ ←", [bare(terminal.KEY_RIGHT), bare(terminal.KEY_LEFT)], "Open, close its steps"),
+        other(.Talk, "Ctrl+C", [], "Copy the message"),
         other(.List, "↑ ↓", [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)], "Move"),
         other(.List, "Enter", [bare(terminal.KEY_ENTER)], "Open"),
+        other(.List, "→ ←", [bare(terminal.KEY_RIGHT), bare(terminal.KEY_LEFT)], "Open, close a folder or threads"),
+        other(.List, "Letters", [], "Narrow the list"),
+        other(.List, "Delete", [bare(terminal.KEY_DELETE)], "Archive the thread"),
+        other(.List, "Shift+← Shift+→", [with_shift(terminal.KEY_LEFT), with_shift(terminal.KEY_RIGHT)], "Width of the list"),
         // The row is filled in by `key_act`.
         bound(.List, "Alt+Enter", [with_alt(terminal.KEY_ENTER)], .Menu(.Folder(""))),
         other(.Queue, "x, Delete", [bare('x'), bare(terminal.KEY_DELETE)], "Cancel the message"),
@@ -332,9 +352,19 @@ fn App.permitted(app: App, act: Act) -> bool {
     }
 }
 
+/// Whether the action means something before a server is on screen.
+fn without_chat(act: Act) -> bool {
+    match act {
+        .Palette(scope) => scope == .All || scope == .Servers || scope == .Actions,
+        .SelectServer(_) | .ToggleMouse | .SetTheme(_) | .Help | .SignOut | .Quit | .Row(_) | .Close | .Surface => true,
+        _ => false,
+    }
+}
+
 /// Whether the action would do something right now.
 fn App.available(app: App, act: Act) -> bool {
     if !app.permitted(act) { return false }
+    if app.screen != .Chats && !without_chat(act) { return false }
     let here = !app.current.owner_id.is_empty()
     match act {
         .Palette(scope) => match scope {
@@ -365,9 +395,8 @@ fn App.available(app: App, act: Act) -> bool {
         .Redo => app.chat_index(app.current) is .Some(c) && app.chats[c].draft.redo_len() > 0,
         .ScrollStart => here,
         .ScrollEnd => here,
-        .List => app.agents.len() > 0,
-        .PrevChat => app.agents.len() > 1,
-        .NextChat => app.agents.len() > 1,
+        .PrevChat => app.agents.len() + app.channels.len() > 1,
+        .NextChat => app.agents.len() + app.channels.len() > 1,
         .ToggleSidebar => app.layout.cols >= NARROW,
         .WiderSidebar => app.sidebar_width(app.layout.cols) > 0,
         .NarrowerSidebar => app.sidebar_width(app.layout.cols) > 0,
@@ -456,8 +485,8 @@ fn App.spec_of(app: App, move act: Act) -> Spec {
         .RestoreThread(_) => ("restore", "Restore thread", "Restore", "restore", "reopen"),
         .ShowArchived => ("archived", "Show archived threads", "Show archived", "archived", "closed old"),
         .NextWaiting => ("next-waiting", "Go to next waiting chat", "Next waiting chat", "next waiting", "approval question attention"),
-        .PrevChat => ("previous", "Previous agent", "Previous agent", "previous", "up"),
-        .NextChat => ("next", "Next agent", "Next agent", "next", "down"),
+        .PrevChat => ("previous", "Previous chat", "Previous chat", "previous", "up agent"),
+        .NextChat => ("next", "Next chat", "Next chat", "next", "down agent"),
         .List => ("list", "Chat list", "Chat list", "list", "sidebar agents folders"),
         .ToggleSidebar => {
             let word = if app.side.hidden { "Show sidebar" } else { "Hide sidebar" }
@@ -480,6 +509,11 @@ fn App.spec_of(app: App, move act: Act) -> Spec {
         .Deny => ("deny", "Deny", "Deny the command", "deny", ""),
         .Choose(_) => ("choose", "Choose an answer", "Choose an answer", "choose", ""),
         .SendAnswer => ("answer", "Send the answer", "Send the answer", "send", ""),
+        .QuestionBack => ("question-back", "Previous question", "Previous question", "previous question", ""),
+        .Row(_) => ("row", "Choose the row", "Choose the row", "choose", ""),
+        .Close => ("close", "Close", "Close; back to the message", "close", ""),
+        .ListPage(down) => ("list-page", if down { "Scroll the list down" } else { "Scroll the list up" }, "Scroll the list", "scroll", ""),
+        .Surface => ("surface", "", "", "", ""),
         .Redo => ("redo", "Redo edit", "Redo edit", "redo", "typing"),
         .ToggleMouse => {
             let word = if app.mouse.on { "Turn mouse off" } else { "Turn mouse on" }
@@ -602,62 +636,38 @@ priv fn plain_hint(keys: str, short: str) -> Hint {
 /// Up to three things worth doing where the focus is, the most urgent first.
 pub fn App.footer_items(app: App) -> Vec<Hint> {
     let out: Vec<Hint> = []
+    if app.covered() && app.panel != .Agents { return out }
+    let card = app.card_chat()
+    if card is .Some(c) && app.chats[c].cards.asks[0].is_permit && !app.covered() {
+        app.hint_for(.Allow, mut out)
+        app.hint_for(.Deny, mut out)
+    }
     if app.panel == .Agents {
-        out.push(plain_hint("↑↓", "move"))
+        if out.len() == 0 { out.push(plain_hint("↑↓", "move")) }
         out.push(plain_hint("Enter", "open"))
-        if app.list_row() is .Some(row) && row.target is .Some(target) { out.push(Hint { keys: "Alt+Enter", short: "actions", act: .Some(.Menu(target.clone())) }) }
+        if app.list_row() is .Some(row) && row.target is .Some(target) && out.len() < 3 { out.push(Hint { keys: "Alt+Enter", short: "actions", act: .Some(.Menu(target.clone())) }) }
         return out
     }
-    if app.panel != .None { return out }
-    if app.card_chat() is .Some(c) {
-        if app.chats[c].cards.asks[0].is_permit {
-            app.hint_for(.Allow, mut out)
-            app.hint_for(.Deny, mut out)
-        } else if app.card_focused(c) {
-            out.push(plain_hint("Enter", "confirm"))
-            out.push(plain_hint("Tab", "message"))
-        }
+    if app.transcript_focused() {
+        if out.len() == 0 { out.push(plain_hint("↑↓", "choose message")) }
+        out.push(plain_hint("Enter", "open"))
+        if out.len() < 3 { out.push(plain_hint("Ctrl+C", "copy")) }
+        return out
     }
-    if app.working(app.current) { app.hint_for(.Stop, mut out) }
-    if app.available(.List) { app.hint_for(.List, mut out) }
-    if app.available(.Queue) { app.hint_for(.Queue, mut out) }
+    if card is .Some(c) && app.card_focused(c) {
+        out.push(plain_hint("Enter", "confirm"))
+        out.push(plain_hint("Tab", "next area"))
+    }
+    if app.working(app.current) { out.push(Hint { keys: "Esc ×2", short: "stop", act: .Some(.Stop) }) }
+    let elsewhere = false
+    for w in app.waiting() {
+        if !w.chat.same_owner(app.current) || (!w.chat.is_unknown() && w.chat != app.current) { elsewhere = true }
+    }
+    if elsewhere { app.hint_for(.NextWaiting, mut out) }
+    if app.sidebar_width(app.layout.cols) == 0 { app.hint_for(.List, mut out) }
     if app.available(.NewThread) { app.hint_for(.NewThread, mut out) }
+    if app.sidebar_width(app.layout.cols) > 0 { app.hint_for(.List, mut out) }
+    if app.available(.NextChat) { out.push(Hint { keys: "Alt+↑↓", short: "switch chat", act: .None }) }
+    out.truncate(3)
     out
-}
-
-/// Columns the status row needs to the left of the hint, so that the hint does not push out the
-/// name of the server, the agent and the model.
-priv fn App.left_of_hint(app: App, cols: u64) -> u64 {
-    let server = ui.tokens.str_width_with(app.server_name, app.wm)
-    let used = 5 + if server > 18 { 18 } else if server < 6 { 6 } else { server }
-    if app.current_agent() is .Some(a) {
-        if cols < NARROW { used += 3 + ui.tokens.str_width_with(app.agents[a].name, app.wm) }
-        if app.link == .Online && !app.agents[a].model.is_empty() { used += 3 + ui.tokens.str_width_with(app.agents[a].model, app.wm) }
-    }
-    used
-}
-
-/// The key hint at the right end of the status row.
-pub fn App.hint(app: App, cols: u64) -> str {
-    if app.armed_quit { return "Ctrl+C again to quit" }
-    if app.undo_live() { return "${app.undo_word()}. Ctrl+Z undo" }
-    if app.link == .Offline { return "Ctrl+R reconnect now" }
-    let commands = app.spec_of(.Palette(.All))
-    let help = app.spec_of(.Help)
-    let out = "${commands.keys} ${commands.short} · ${help.keys} ${help.short}"
-    let left = app.left_of_hint(cols)
-    let room = if cols > left { cols - left } else { 0 }
-    let items = app.footer_items()
-    let take: u64 = 0
-    let need = ui.tokens.str_width_with(out, app.wm)
-    while take < items.len() {
-        let more = ui.tokens.str_width_with("${items[take].keys} ${items[take].short} · ", app.wm)
-        if need + more > room { break }
-        need += more
-        take += 1
-    }
-    let head = ""
-    for i in 0..take { head.push("${items[i].keys} ${items[i].short} · ") }
-    head.push(out)
-    head
 }

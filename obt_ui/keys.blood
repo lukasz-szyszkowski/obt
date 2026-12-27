@@ -24,8 +24,9 @@ pub fn Key.alt(k: Key, code: u32) -> bool {
     k.code == code && (k.mods & terminal.MOD_ALT) != 0
 }
 
+/// A character, not a key: the terminal reports arrows and F1 in the private range.
 pub fn Key.typed(k: Key) -> bool {
-    k.code >= 32 && k.code != 127 && k.code <= 0x10FFFF && (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+    k.code >= 32 && k.code != 127 && !(k.code >= 0xE000 && k.code <= 0xF8FF) && k.code <= 0x10FFFF && (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
 }
 
 pub fn Key.event(k: Key) -> tui.KeyEvent {
@@ -47,8 +48,8 @@ pub fn App.on_event(mut app: App, ev: terminal.Event, rx: [u8]) -> tui.Action {
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
             let k = Key { code, mods }
-            // A held key answers no approval.
-            if kind == terminal.KEY_REPEAT && (k.ctrl('y') || k.ctrl('n')) { return .None }
+            // A held key answers no approval and stops nothing.
+            if kind == terminal.KEY_REPEAT && (k.ctrl('y') || k.ctrl('n') || k.code == terminal.KEY_ESCAPE) { return .None }
             app.key(k)
         },
         .Resize { .. } => {
@@ -62,7 +63,6 @@ pub fn App.on_event(mut app: App, ev: terminal.Event, rx: [u8]) -> tui.Action {
             .Redraw
         },
         .Mouse { kind, button, col, row, mods, .. } => {
-            if app.screen != .Chats { return .None }
             app.gesture(app.mouse.event(MouseIn { kind, button, col: col.to_u64(), row: row.to_u64(), mods }, app.now_ms))
         },
         .Focus { gained } => {
@@ -81,7 +81,18 @@ priv fn App.gesture(mut app: App, gesture: Gesture) -> tui.Action {
         .Click(act) => app.perform(act.clone()),
         .Context(act) => app.context_menu(act),
         .Wheel(area, dy) => app.wheel(area, dy),
-        .Drag { phase, col, row, clicks } => app.select_drag(phase, col, row, clicks),
+        .Drag { phase, col, row, clicks } => {
+            // A press in the conversation takes the focus away from the list.
+            let left = phase == .Start && app.leave_list()
+            let action = app.select_drag(phase, col, row, clicks)
+            if left { .Redraw } else { action }
+        },
+        .Place { col, row } => {
+            let _ = app.leave_list()
+            app.focus_message()
+            app.place_caret(col, row)
+            .Redraw
+        },
         .SideWidth { cols, done: _ } => {
             app.side.width = cols
             .Redraw
@@ -89,11 +100,29 @@ priv fn App.gesture(mut app: App, gesture: Gesture) -> tui.Action {
     }
 }
 
+/// Takes the focus from the list next to the conversation. False when it did not have it.
+priv fn App.leave_list(mut app: App) -> bool {
+    if app.panel != .Agents || app.covered() { return false }
+    app.list_leave()
+    true
+}
+
 /// The wheel moves what is under it; an open window takes it wherever the pointer is.
 priv fn App.wheel(mut app: App, area: Area, dy: i64) -> tui.Action {
-    if app.panel != .None { return app.panel_input(.Wheel(dy)) }
-    if area == .List { return app.sidebar_input(.Wheel(dy)) }
+    if app.window_open() { return app.panel_input(.Wheel(dy)) }
+    if app.screen == .Servers {
+        app.step_server(dy > 0)
+        return .Redraw
+    }
+    if app.screen != .Chats { return .None }
+    if area == .List || app.covered() { return app.sidebar_input(.Wheel(dy)) }
     if area == .Card && app.card_chat() is .Some(card) && app.card_input(card, .Wheel(dy)) { return .Redraw }
+    // A draft longer than its box scrolls by moving the caret.
+    if area == .Composer && app.composer.total > app.composer.rows.len() && !app.current.owner_id.is_empty() {
+        let c = app.chat_at(app.current)
+        let _ = app.chats[c].draft.handle_key(tui.KeyEvent { code: if dy < 0 { terminal.KEY_UP } else { terminal.KEY_DOWN }, mods: 0 })
+        return .Redraw
+    }
     app.scroll(dy)
     .Redraw
 }
@@ -121,13 +150,13 @@ pub fn App.paste(mut app: App, raw: str) {
         let _ = app.field.paste(text.trim())
         return
     }
-    if app.screen != .Chats { return }
-    if app.panel == .Palette {
-        let _ = app.palette_input(.Paste(move text))
+    if app.panel != .None {
+        let _ = app.panel_input(.Paste(move text))
         return
     }
-    if app.panel != .None { return }
+    if app.screen != .Chats || app.current.owner_id.is_empty() { return }
     let c = app.chat_at(app.current)
+    app.chats[c].unselect()
     if app.card_chat() is .Some(k) && app.card_input(k, .Paste(text.clone())) { return }
     let _ = app.chats[c].draft.paste(text)
     app.chats[c].history_at = .None
@@ -149,6 +178,8 @@ priv fn App.key(mut app: App, k: Key) -> tui.Action {
     if k.ctrl('c') || k.code == 3 {
         // With a selection on screen Ctrl+C copies it.
         if app.select_copy() { return .Redraw }
+        // So does a message chosen in the conversation.
+        if app.screen == .Chats && app.panel == .None && app.transcript_input(.Key(Key { code: 'c', mods: terminal.MOD_CTRL })) { return .Redraw }
         return app.quit_key()
     }
     app.armed_quit = false
@@ -201,43 +232,86 @@ priv fn App.login_key(mut app: App, k: Key) -> tui.Action {
     .Redraw
 }
 
+priv fn App.step_server(mut app: App, down: bool) {
+    if !down && app.pick > 0 { app.pick -= 1 }
+    if down && app.pick + 1 < app.servers.len() { app.pick += 1 }
+}
+
 priv fn App.server_key(mut app: App, k: Key) -> tui.Action {
-    if k.code == terminal.KEY_UP && app.pick > 0 { app.pick -= 1 }
-    if k.code == terminal.KEY_DOWN && app.pick + 1 < app.servers.len() { app.pick += 1 }
+    if app.window_open() { return app.window_key(k) }
+    if k.code == terminal.KEY_UP { app.step_server(false) }
+    if k.code == terminal.KEY_DOWN { app.step_server(true) }
     if k.plain(terminal.KEY_ENTER) { app.choose_server(app.pick) }
+    if k.ctrl('r') { app.emit(.Reconnect) }
+    if app.key_act(k) is .Some(act) && without_chat(act) { return app.perform(act) }
     .Redraw
+}
+
+/// A window has the keys, except those that work everywhere.
+priv fn App.window_key(mut app: App, k: Key) -> tui.Action {
+    if app.key_act(k) is .Some(act) {
+        match act {
+            .Palette(scope) => {
+                // The key that opened the window closes it.
+                if app.panel == .Palette && app.palette.finding(scope) { return app.perform(.Close) }
+                return app.perform(act)
+            },
+            .Help => return app.perform(if app.panel == .Help { .Close } else { .Help }),
+            .List | .NextWaiting | .Reconnect => return app.perform(act),
+            _ => {},
+        }
+    }
+    app.panel_input(.Key(k))
 }
 
 priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     let esc = k.code == terminal.KEY_ESCAPE
     if !esc { app.armed_esc = false }
-    app.notice = ""
-    if app.panel != .None { return app.panel_input(.Key(k)) }
+    if !app.info.is_empty() {
+        if app.notice == app.info { app.notice = "" }
+        app.info = ""
+    }
+    if app.window_open() { return app.window_key(k) }
     if esc && app.select_clear() { return .Redraw }
     if !esc { let _ = app.select_clear() }
+    if app.panel == .Agents { return app.list_area_key(k) }
     if app.key_act(k) is .Some(act) { return app.perform(act) }
-    if app.current.owner_id.is_empty() { return .Redraw }
+    if app.current.owner_id.is_empty() {
+        if app.tab_key(k) is .Some(back) { app.next_area(back) }
+        return .Redraw
+    }
 
     let c = app.chat_at(app.current)
+    let talk = app.transcript_focused()
+    let card = app.card_chat()
+    let asked = card is .Some(k0) && app.card_focused(k0)
     // The list of names under "@" takes its keys first.
-    if app.mention_input(c, .Key(k)) { return .Redraw }
-    let page = if app.view_h > 2 { app.view_h.to_i64() - 1 } else { 1 }
-    if k.shifted(terminal.KEY_UP) {
-        app.scroll(-1)
+    if !talk && !asked && app.mention_input(c, .Key(k)) { return .Redraw }
+    if app.tab_key(k) is .Some(back) {
+        app.next_area(back)
         return .Redraw
     }
-    if k.shifted(terminal.KEY_DOWN) {
-        app.scroll(1)
+    if k.shifted(terminal.KEY_UP) || k.shifted(terminal.KEY_DOWN) {
+        app.scroll(if k.code == terminal.KEY_UP { -1 } else { 1 })
         return .Redraw
     }
-    if app.card_chat() is .Some(card) && app.card_input(card, .Key(k)) { return .Redraw }
+    if talk {
+        if k.plain(terminal.KEY_HOME) { return app.transcript_act(.ScrollStart) }
+        if k.plain(terminal.KEY_END) { return app.transcript_act(.ScrollEnd) }
+        if app.transcript_input(.Key(k)) { return .Redraw }
+    }
+    let paging = k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN
+    if card is .Some(at) && !(talk && paging) && app.card_input(at, .Key(k)) { return .Redraw }
     app.card_disarm()
-    if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
+    if paging {
+        let page = if app.view_h > 2 { app.view_h.to_i64() - 1 } else { 1 }
         app.scroll(if k.code == terminal.KEY_PAGE_UP { 0 - page } else { page })
         return .Redraw
     }
-
     if esc { return app.escape(c) }
+    // The keys of an approval never edit the draft: the box would redo with one of them.
+    if k.ctrl('y') || k.ctrl('n') { return .Redraw }
+
     let empty = app.chats[c].draft.is_empty()
     if empty && k.typed() && k.code == '?' { return app.open_help() }
     if empty && k.plain(terminal.KEY_HOME) { return app.transcript_act(.ScrollStart) }
@@ -252,8 +326,102 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     .Redraw
 }
 
+/// Keys while the list has the focus: an approval next to it is still answered by its own keys.
+priv fn App.list_area_key(mut app: App, k: Key) -> tui.Action {
+    if app.tab_key(k) is .Some(back) {
+        app.next_area(back)
+        return .Redraw
+    }
+    if !app.covered() {
+        if k.shifted(terminal.KEY_UP) || k.shifted(terminal.KEY_DOWN) {
+            app.scroll(if k.code == terminal.KEY_UP { -1 } else { 1 })
+            return .Redraw
+        }
+        if (k.ctrl('y') || k.ctrl('n')) && app.card_chat() is .Some(card) {
+            let _ = app.card_input(card, .Key(k))
+            return .Redraw
+        }
+    }
+    app.sidebar_input(.Key(k))
+}
+
+// ---- focus ----
+
+/// Whether the key goes to the next area (false) or to the one before (true).
+priv fn App.tab_key(app: App, k: Key) -> Option<bool> {
+    if k.code != terminal.KEY_TAB || (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    .Some((k.mods & terminal.MOD_SHIFT) != 0)
+}
+
+@derive(Copy, Eq)
+priv enum Focus { Message, Card, List, Talk }
+
+/// Gives the keys to the message box; the list and the windows are left separately.
+priv fn App.focus_message(mut app: App) {
+    if app.current.owner_id.is_empty() { return }
+    let c = app.chat_at(app.current)
+    app.chats[c].unselect()
+    if app.card_chat() is .Some(card) { app.chats[card].cards.focus = false }
+}
+
+/// Tab: message, question, list, conversation and around. What is not on screen is passed over.
+priv fn App.next_area(mut app: App, back: bool) {
+    let here: Focus = if app.panel == .Agents {
+        .List
+    } else if app.transcript_focused() {
+        .Talk
+    } else if app.card_chat() is .Some(card) && app.card_focused(card) {
+        .Card
+    } else {
+        .Message
+    }
+    let places: Vec<Focus> = [.Message]
+    // An approval has keys of its own that work from everywhere.
+    if app.card_chat() is .Some(card) && !app.chats[card].cards.asks[0].is_permit { places.push(.Card) }
+    if app.sidebar_width(app.layout.cols) > 0 { places.push(.List) }
+    if app.chat_index(app.current) is .Some(c) && app.chats[c].entries.len() > 0 { places.push(.Talk) }
+    let at: u64 = 0
+    for i in 0..places.len() {
+        if places[i] == here { at = i }
+    }
+    let n = places.len()
+    // The list over a narrow screen is none of the places: from there Tab goes to the message.
+    let to = if app.covered() { Focus.Message } else { places[if back { (at + n - 1) % n } else { (at + 1) % n }] }
+    if app.panel == .Agents { app.list_leave() }
+    app.focus_message()
+    match to {
+        .Message => {},
+        .Card => { if app.card_chat() is .Some(card) { app.chats[card].cards.focus = true } },
+        .List => { let _ = app.focus_list() },
+        .Talk => { let _ = app.focus_transcript() },
+    }
+}
+
+/// Esc does one thing: takes back the last step into something, and only then starts a stop.
+priv fn App.escape(mut app: App, c: u64) -> tui.Action {
+    if app.armed_esc && app.working(app.current) {
+        app.armed_esc = false
+        // With several agents at work in a channel this asks which to stop.
+        return app.stop()
+    }
+    if app.card_chat() is .Some(card) && app.card_focused(card) {
+        app.chats[card].cards.focus = false
+    } else if !app.notice.is_empty() {
+        app.notice = ""
+    } else if app.drop_empty_thread() {
+        return .Redraw
+    } else if app.working(app.current) {
+        app.armed_esc = true
+        app.armed_ms = app.now_ms
+    }
+    .Redraw
+}
+
 /// Carries out an action, whether it came from a key, a click or the palette.
 pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
+    if app.screen != .Chats && !without_chat(act) && !(act == Act.Reconnect) { return .None }
+    if act == Act.Surface { return .None }
+    if app.screen == .Chats { app.tip_done() }
     match act {
         .Palette(scope) => app.open_palette(scope),
         .SelectServer(id) => {
@@ -289,12 +457,19 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
         .ToggleSidebar => app.sidebar_act(act),
         .WiderSidebar => app.sidebar_act(act),
         .NarrowerSidebar => app.sidebar_act(act),
-        .List => app.focus_list(),
+        .ListPage(_) => app.sidebar_act(act),
+        .List => {
+            if app.panel == .Agents {
+                app.list_leave()
+                return .Redraw
+            }
+            app.focus_list()
+        },
         .NewThread => app.new_thread(),
         .RenameThread => app.palette_act(act),
         .SignOut => app.palette_act(act),
         .ArchiveThread => {
-            if app.features.threads && !app.current.is_main() && !app.current.is_draft() { app.emit(.ArchiveThread(app.current.clone())) }
+            app.archive_thread(app.current.clone())
             .Redraw
         },
         .RestoreThread(chat) => {
@@ -302,8 +477,8 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
             .Redraw
         },
         .NextWaiting => app.next_waiting(),
-        .PrevChat => app.step_agent(false),
-        .NextChat => app.step_agent(true),
+        .PrevChat => app.step_chat(false),
+        .NextChat => app.step_chat(true),
         .Stop => app.stop(),
         .Queue => app.open_queue(),
         .CancelQueued(_) => app.transcript_act(act),
@@ -316,11 +491,21 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
         .CopyBlock(_, _) => app.copy_act(act),
         .Allow => app.card_act(act),
         .Deny => app.card_act(act),
-        .Choose(_) => app.card_act(act),
+        .Choose(_) => {
+            let _ = app.leave_list()
+            app.card_act(act)
+        },
         .SendAnswer => app.card_act(act),
-        .Redo => app.card_act(act),
+        .QuestionBack => app.card_act(act),
+        .Redo => {
+            app.redo_edit()
+            .Redraw
+        },
+        .Row(i) => app.press_row(i),
+        .Close => app.close_top(),
+        .Surface => .None,
         .Reconnect => {
-            if app.link != .Online { app.emit(.Reconnect) }
+            if app.link != .Online || app.screen == .Servers { app.emit(.Reconnect) }
             .Redraw
         },
         .ToggleMouse => {
@@ -336,26 +521,61 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
     }
 }
 
-priv fn App.step_agent(mut app: App, down: bool) -> tui.Action {
-    let n = app.agents.len()
-    if n == 0 { return .Redraw }
-    let i = app.current_agent() ?? 0
-    let to = if down { (i + 1) % n } else { (i + n - 1) % n }
-    app.switch_to(obt_model.ChatRef.main(app.agents[to].id))
+/// Enter on a row of the open window, or of the list of servers.
+priv fn App.press_row(mut app: App, i: u64) -> tui.Action {
+    let enter = Input.Key(Key { code: terminal.KEY_ENTER, mods: 0 })
+    match app.panel {
+        .Palette => {
+            app.palette.pick = i
+            app.palette_input(enter)
+        },
+        .Menu => {
+            app.menu.pick = i
+            app.menu_input(enter)
+        },
+        .Work => {
+            app.work.pick = i
+            app.work_input(enter)
+        },
+        .Queue => {
+            app.talk.queue_pick = i
+            .Redraw
+        },
+        .None => {
+            if app.screen == .Servers { app.choose_server(i) }
+            .Redraw
+        },
+        .Help | .Agents => .Redraw,
+    }
+}
+
+/// Esc without the keyboard: closes the window or the list, then takes the message away.
+priv fn App.close_top(mut app: App) -> tui.Action {
+    if app.window_open() {
+        app.panel = app.back
+    } else if app.panel == .Agents {
+        return app.sidebar_input(.Key(Key { code: terminal.KEY_ESCAPE, mods: 0 }))
+    } else {
+        app.notice = ""
+    }
     .Redraw
 }
 
-priv fn App.escape(mut app: App, c: u64) -> tui.Action {
-    if app.working(app.current) {
-        // With a draft in the box the first Esc only warns: it is easy to hit while typing.
-        if app.chats[c].draft.is_empty() || app.armed_esc {
-            app.armed_esc = false
-            // With several agents at work in a channel this asks which to stop.
-            let _ = app.stop()
-        } else {
-            app.armed_esc = true
+/// Opens the chat or thread above or below the current one, as the list shows them.
+priv fn App.step_chat(mut app: App, down: bool) -> tui.Action {
+    let chats: Vec<obt_model.ChatRef> = []
+    let at: Option<u64> = .None
+    for r in app.tree_rows() {
+        if r.kind != .Chat && r.kind != .Thread { continue }
+        if r.act is .OpenChat(chat) {
+            if chat == app.current { at = .Some(chats.len()) }
+            chats.push(chat.clone())
         }
     }
+    let n = chats.len()
+    if n == 0 { return .Redraw }
+    let to = if at is .Some(i) { if down { (i + 1) % n } else { (i + n - 1) % n } } else { 0 }
+    app.switch_to(chats[to])
     .Redraw
 }
 
@@ -365,8 +585,9 @@ priv fn App.history(mut app: App, c: u64, older: bool) -> bool {
     let i = app.chats[c].entries.len()
     while i > 0 {
         i -= 1
-        if app.chats[c].entries[i].msg.author is .User && !app.chats[c].entries[i].msg.text.is_empty() {
-            sent.push(clean(app.chats[c].entries[i].msg.text))
+        // In a channel other people write too; theirs carry an id.
+        if app.chats[c].entries[i].msg.author is .User && app.chats[c].entries[i].msg.sender_id.is_empty() && !app.chats[c].entries[i].msg.text.is_empty() {
+            sent.push(plain_mentions(clean(app.chats[c].entries[i].msg.text)))
         }
     }
     let at = app.chats[c].history_at

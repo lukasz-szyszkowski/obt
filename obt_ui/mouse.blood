@@ -47,6 +47,8 @@ pub enum Gesture {
     Context(Act)
     // Lines to scroll, negative towards the start, in the area under the pointer.
     Wheel(Area, i64)
+    // The caret of the message box goes to this cell.
+    Place { col: u64, row: u64 }
     // Selecting text. `clicks` is 1, 2 or 3.
     Drag { phase: DragPhase, col: u64, row: u64, clicks: u64 }
     // The edge of the list was dragged; `done` when the button was released.
@@ -151,7 +153,7 @@ pub fn Mouse.map(mut m: Mouse, mut screen: Vec<Line>, wm: ui.tokens.WidthMethod)
         let chat = m.chat_rect()
         m.region(.Card, Rect { x: chat.x, y: top, w: chat.w, h: card_end - top }, .None)
     }
-    m.hover = m.under()
+    m.hover = m.lit()
     let .Some(found) = m.hover.clone() else { return }
     for y in found.rect.y..found.rect.y + found.rect.h {
         if y >= screen.len() { break }
@@ -171,6 +173,21 @@ priv fn Mouse.under(m: Mouse) -> Option<Target> {
         if m.targets[i].rect.has(at.0, at.1) { return .Some(m.targets[i].clone()) }
     }
     .None
+}
+
+/// The element to mark as under the pointer. The surface of a window and what is beside it answer
+/// to a click but are nothing to point at.
+priv fn Mouse.lit(m: Mouse) -> Option<Target> {
+    let .Some(found) = m.under() else { return .None }
+    if found.act == Act.Surface || found.rect.h > 1 { .None } else { .Some(found) }
+}
+
+/// The cell under the pointer.
+fn Mouse.pointer_at(m: Mouse) -> Option<(u64, u64)> { m.pointer }
+
+/// Whether the pointer rests on this part of the last frame.
+pub fn Mouse.over(m: Mouse, area: Area) -> bool {
+    m.on && m.pointer is .Some(at) && m.area_at(at.0, at.1) == area
 }
 
 fn Mouse.area_at(m: Mouse, col: u64, row: u64) -> Area {
@@ -200,7 +217,7 @@ pub fn Mouse.event(mut m: Mouse, ev: MouseIn, now_ms: u64) -> Gesture {
 
 /// The screen changes only when the element under the pointer does.
 priv fn Mouse.hovered(mut m: Mouse) -> Gesture {
-    let found = m.under()
+    let found = m.lit()
     if found == m.hover { return .Nothing }
     m.hover = move found
     .Redraw
@@ -208,6 +225,8 @@ priv fn Mouse.hovered(mut m: Mouse) -> Gesture {
 
 /// How far right of the list's end the pointer is, when it is on one of the two edge columns.
 priv fn Mouse.edge_at(m: Mouse, col: u64, row: u64) -> Option<u64> {
+    let top = m.area_at(col, row)
+    if top == .Window || top == .Card { return .None }
     for r in m.regions {
         if r.area != .List { continue }
         let end = r.rect.x + r.rect.w
@@ -278,7 +297,9 @@ priv fn Mouse.released(mut m: Mouse, ev: MouseIn) -> Gesture {
             // A drag or a repeated click in the conversation selects text instead.
             if chat && (moved || clicks > 1) { return end }
             let found = m.under()
-            if found is .Some(element) && found == target { .Click(element.act.clone()) } else { end }
+            if found is .Some(element) && found == target { return .Click(element.act.clone()) }
+            if target.is_none() && found.is_none() && !chat && m.area_at(ev.col, ev.row) == .Composer { return .Place { col: ev.col, row: ev.row } }
+            end
         },
         .Some(.Right { target }) => {
             if ev.button == 2 && m.under() is .Some(found) && found == target { .Context(found.act.clone()) } else { .Nothing }

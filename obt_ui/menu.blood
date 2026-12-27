@@ -54,13 +54,12 @@ pub struct Menu {
     renaming: bool
     // Opened on a row that waits for the user.
     only_open: bool
-    back: Panel
     changes: Vec<Change>
     undo: Option<Undoable>
 }
 
 pub fn Menu.new() -> Menu {
-    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, back: .None, changes: [], undo: .None }
+    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, changes: [], undo: .None }
 }
 
 struct MenuRow {
@@ -81,14 +80,14 @@ struct MoveRow {
 
 pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
     let waiting = app.list_row() is .Some(row) && row.kind == .Waiting && row.target is .Some(under) && under == target
-    let back = app.return_to(app.menu.back)
+    let back = app.return_to()
     app.card_disarm()
     app.menu.target = .Some(target.clone())
     app.menu.view = .Actions
     app.menu.only_open = waiting
     app.menu.pick = 0
     if app.menu_rows().len() == 0 { return .Redraw }
-    app.menu.back = back
+    app.back = back
     app.panel = .Menu
     .Redraw
 }
@@ -97,25 +96,35 @@ pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
 pub fn App.context_menu(mut app: App, act: Act) -> tui.Action {
     match act {
         .OpenChat(chat) => app.open_menu(.Chat(chat.clone())),
-        .ToggleFolder(id) => app.open_menu(.Folder(id.clone())),
+        // "Pinned" and "No folder" are headings, not folders of the host.
+        .ToggleFolder(id) => if app.folder_known(id) { app.open_menu(.Folder(id.clone())) } else { .None },
+        // The path in the header: the agent or channel, and the conversation.
+        .Palette(scope) => {
+            if app.current.owner_id.is_empty() { return .None }
+            match scope {
+                .Agents | .Channels => app.open_menu(.Chat(app.current.root())),
+                .Threads => app.open_menu(.Chat(app.current.clone())),
+                _ => .None,
+            }
+        },
         .Menu(target) => app.open_menu(target),
         _ => .None,
     }
 }
 
 priv fn App.open_move(mut app: App, chat: obt_model.ChatRef) {
-    let back = app.return_to(app.menu.back)
+    let back = app.return_to()
     app.card_disarm()
     app.menu.target = .Some(.Chat(chat.root()))
     app.menu.view = .Move
     app.menu.field = tui.TextInputState.single_line()
     app.menu.pick = 0
-    app.menu.back = back
+    app.back = back
     app.panel = .Menu
 }
 
 priv fn App.open_name(mut app: App, folder: str, renaming: bool) {
-    let back = app.return_to(app.menu.back)
+    let back = app.return_to()
     let name = if renaming { app.folder_name(folder) } else { "" }
     app.card_disarm()
     app.menu.view = .Name
@@ -123,7 +132,7 @@ priv fn App.open_name(mut app: App, folder: str, renaming: bool) {
     app.menu.renaming = renaming
     app.menu.field = tui.TextInputState.single_line()
     if !name.is_empty() { app.menu.field.set_text(move name) }
-    app.menu.back = back
+    app.back = back
     app.panel = .Menu
 }
 
@@ -612,23 +621,9 @@ pub fn App.change_refused(mut app: App, chat: obt_model.ChatRef, what: str, reas
 
 // ---- running a row ----
 
-/// Whether the row does the same when it is asked for without the menu, so a click may carry it.
-priv fn App.clickable(app: App, act: Act) -> bool {
-    let .Some(.Chat(chat)) = app.menu.target else { return !(act == Act.MarkAllRead) }
-    match act {
-        .NewThread => app.current.same_owner(chat),
-        .RenameThread => app.current == chat,
-        .ArchiveThread => false,
-        .Stop => app.current == chat,
-        .StopAll => app.current.same_owner(chat),
-        .Members => app.current.same_owner(chat),
-        _ => true,
-    }
-}
-
 priv fn App.run_row(mut app: App, move act: Act) -> tui.Action {
     let .Some(target) = app.menu.target.clone() else { return .Redraw }
-    app.panel = app.menu.back
+    app.panel = app.back
     let chat = match target {
         .Chat(c) => c.clone(),
         .Folder(id) => {
@@ -665,8 +660,6 @@ pub fn App.menu_act(mut app: App, act: Act) -> tui.Action {
         return .Redraw
     }
     if !app.permitted(act) { return .Redraw }
-    // A click on a row of the menu closes it, as Enter does.
-    if app.panel == .Menu && app.menu.view == .Actions { app.panel = app.menu.back }
     match act {
         .MarkRead(chat) => app.mark_chat_read(chat),
         .MarkAllRead => app.mark_chats_read(app.unread_mains()),
@@ -684,7 +677,7 @@ priv fn App.choose_folder(mut app: App) {
     let rows = app.move_rows()
     if app.menu.pick >= rows.len() { return }
     let .Some(.Chat(chat)) = app.menu.target.clone() else { return }
-    app.panel = app.menu.back
+    app.panel = app.back
     if !app.permitted(.MoveToFolder(chat.clone())) { return }
     if app.link != .Online {
         app.notice = "Offline. Nothing was moved."
@@ -704,7 +697,7 @@ priv fn App.save_name(mut app: App) {
     let name = app.menu.field.text().trim().clone()
     // An empty or too long name stays in the box.
     if name.is_empty() || char_count(name) > NAME_CHARS { return }
-    app.panel = app.menu.back
+    app.panel = app.back
     if !app.permitted(.NewFolder("")) { return }
     if app.link != .Online {
         app.notice = "Offline. The folder was not changed."
@@ -740,10 +733,9 @@ pub fn App.menu_input(mut app: App, input: Input) -> tui.Action {
     match input {
         .Key(k) => {
             if k.code == terminal.KEY_ESCAPE {
-                app.panel = app.menu.back
+                app.panel = app.back
                 return .Redraw
             }
-            if app.key_act(k) is .Some(act) && act is .Palette(scope) { return app.open_palette(scope) }
             if k.code == terminal.KEY_UP { return app.step_row(-1) }
             if k.code == terminal.KEY_DOWN { return app.step_row(1) }
             if k.plain(terminal.KEY_ENTER) {
@@ -847,12 +839,7 @@ pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
             if inner > used + note_cols { l.add(spaces(inner - used - note_cols + 1), St {}) }
             l.add(notes[i], dim())
         }
-        if app.menu.view == .Actions && !off[i] {
-            let act = actions[i].act.clone()
-            if app.clickable(act) {
-                for s in 0..l.spans.len() { l.spans[s].hit = .Some(act.clone()) }
-            }
-        }
+        for s in 0..l.spans.len() { l.spans[s].hit = .Some(.Row(i)) }
         body.push(move l)
     }
     if app.menu.view == .Move && app.folders.folders.len() == 0 && app.menu.field.is_empty() {

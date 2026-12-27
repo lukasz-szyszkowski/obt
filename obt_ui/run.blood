@@ -82,6 +82,12 @@ priv fn LineFeeds.track(mut f: LineFeeds, b: u32) {
     }
 }
 
+/// Seconds east of UTC here and now; it changes with daylight saving time. 0 when unknown.
+priv fn zone_seconds() -> i64 needs { std.sys.Clock } {
+    let offset = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: std.time.wall_ns() })
+    if offset is .Ok(o) { o } else { 0 }
+}
+
 /// Runs the UI until the user quits. Call from the main thread.
 /// The event producer calls `wake.waker().wake()` after every `events.send`.
 /// `commands` should be unbounded so that sending never blocks the screen.
@@ -116,6 +122,7 @@ pub fn run(
     while !quit && h.is_tty() {
         app.set_now(h.now() / 1_000_000)
         app.set_wall((std.time.wall_ns() / 1_000_000).to_u64())
+        app.set_zone(zone_seconds())
         let taken: u64 = 0
         while taken < EVENT_BATCH {
             let got = events.try_recv()
@@ -134,6 +141,7 @@ pub fn run(
         if app.wake_ms() > 0 && h.now() / 1_000_000 >= app.wake_ms() { rt.mark_dirty() }
         if rt.is_dirty() {
             app.theme.setup(mut rt)
+            rt.set_title(app.title())
             let _ = rt.render(h.now(), |mut v| { app.draw(mut v) })
             if !rt.flush(mut h) {
                 status = 1

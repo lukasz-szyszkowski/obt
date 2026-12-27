@@ -38,7 +38,7 @@ priv fn App.activity_row(mut app: App, c: u64, width: u64) -> Line {
     } else {
         let online = app.link == .Online
         // The spinner and the clock move while they are on screen.
-        if online && app.panel == .None { app.redraw_at(app.now_ms + 250) }
+        if online && !app.covered() { app.redraw_at(app.now_ms + 250) }
         l.add(if online { "${tui.kit.spinner_glyph(app.now_ms / 250)} " } else { "· " }, St { ink: .Accent, bold: true })
         l.add("Working", St { ink: .Accent, bold: true })
     }
@@ -97,30 +97,43 @@ priv fn App.voices(app: App, chat: obt_model.ChatRef) -> Voices {
 /// What an empty conversation says: empty, loading, connecting and offline are different things.
 priv fn App.empty_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
-    let server = if app.server_name.is_empty() { "the server" } else { app.server_name.clone() }
-    let connecting = !app.chats[c].loaded && app.link == .Connecting
-    if !connecting { app.chats[c].waiting_ms = 0 }
     if app.chats[c].loaded {
-        app.wrapped(mut out, "No messages yet. Write the first one below.", dim(), width, "  ")
-    } else if connecting {
+        app.chats[c].waiting_ms = 0
+        if app.chats[c].chat.is_draft() {
+            app.wrapped(mut out, "New thread with ${app.owner_label(app.chats[c].chat)}. Your first message starts it.", dim(), width, "  ")
+        } else {
+            app.wrapped(mut out, "No messages yet. Write the first one below.", dim(), width, "  ")
+        }
+    } else if app.link == .Online {
+        app.chats[c].waiting_ms = 0
+        app.wrapped(mut out, "Loading messages…", dim(), width, "  ")
+    } else {
+        if app.link == .Offline { app.chats[c].waiting_ms = 0 } else if app.chats[c].waiting_ms == 0 { app.chats[c].waiting_ms = std.num.max<u64>(app.now_ms, 1) }
+        app.link_rows(mut out, width, app.chats[c].waiting_ms)
+    }
+    out
+}
+
+/// What is shown while there is no connection and nothing to read; `since_ms` is when the first
+/// attempt began.
+fn App.link_rows(mut app: App, mut out: Vec<Line>, width: u64, since_ms: u64) {
+    let server = if app.server_name.is_empty() { "the server" } else { app.server_name.clone() }
+    if app.link == .Connecting {
         app.wrapped(mut out, "Connecting to $server…", dim(), width, "  ")
-        if app.chats[c].waiting_ms == 0 { app.chats[c].waiting_ms = std.num.max<u64>(app.now_ms, 1) }
-        let late = app.chats[c].waiting_ms + STILL_TRYING_MS
+        let late = since_ms + STILL_TRYING_MS
         if app.now_ms >= late {
             app.wrapped(mut out, "Still trying. Ctrl+G switches server.", dim(), width, "  ")
         } else {
             app.redraw_at(late)
         }
-    } else if app.link == .Offline {
-        app.wrapped(mut out, "$server is offline. Messages load when the connection is back.", dim(), width, "  ")
-        out.push(blank())
-        let button = span("[ Try again  Ctrl+R ]", St { bold: true })
-        button.hit = .Some(Act.Reconnect)
-        out.push(Line { spans: [Span { text: "  ", st: St {}, deco: true }, move button] })
-    } else {
-        app.wrapped(mut out, "Loading messages…", dim(), width, "  ")
+        return
     }
-    out
+    app.wrapped(mut out, "$server is offline. Messages load when the connection is back.", dim(), width, "  ")
+    if !app.offline_reason.is_empty() { app.wrapped(mut out, app.offline_reason, St { ink: .Danger }, width, "  ") }
+    out.push(blank())
+    let button = span("[ Try again  Ctrl+R ]", St { bold: true })
+    button.hit = .Some(Act.Reconnect)
+    out.push(Line { spans: [Span { text: "  ", st: St {}, deco: true }, move button] })
 }
 
 /// Exactly `height` lines of chat `c`. Seeing them asks for older messages and marks the chat read.
@@ -141,12 +154,12 @@ pub fn App.transcript_rows(mut app: App, c: u64, width: u64, height: u64) -> Vec
 
     let at_top = height > 0 && app.chats[c].view_offset(height.to_i64()) == 0
     let cursor = app.chats[c].older_cursor.clone()
-    if app.chats[c].loaded && at_top && app.link == .Online && !cursor.is_empty() && cursor != app.chats[c].asked_cursor {
+    if !app.covered() && app.chats[c].loaded && at_top && app.link == .Online && !cursor.is_empty() && cursor != app.chats[c].asked_cursor {
         app.chats[c].asked_cursor = cursor.clone()
         app.chats[c].older_failed = false
         app.emit(.LoadOlder(app.chats[c].chat.clone(), move cursor))
     }
-    app.mark_read(c)
+    if !app.covered() { app.mark_read(c) }
     out
 }
 
@@ -256,7 +269,7 @@ pub fn App.transcript_input(mut app: App, input: Input) -> bool {
             let found = links(text)
             if found.len() > 0 {
                 app.copy_text(found[0])
-                app.notice = "Link copied"
+                app.tell("Link copied")
             }
         }
     } else if k.ctrl('c') {
@@ -272,52 +285,66 @@ pub fn App.open_queue(mut app: App) -> tui.Action {
     if app.current.owner_id.is_empty() { return .Redraw }
     let c = app.chat_at(app.current)
     if app.chats[c].queue.len() == 0 {
-        app.notice = "The queue is empty."
+        app.tell("The queue is empty.")
     } else {
+        app.card_disarm()
+        app.back = app.return_to()
         app.panel = .Queue
         app.talk.queue_pick = 0
     }
     .Redraw
 }
 
-priv fn App.queue_rows(app: App, c: u64, width: u64, height: u64) -> Vec<Line> {
-    let n = app.chats[c].queue.len()
-    let out: Vec<Line> = [line("Queue ($n)", St { ink: .Accent, bold: true })]
-    let pick = if app.talk.queue_pick >= n && n > 0 { n - 1 } else { app.talk.queue_pick }
-    let room = if height > 5 { (height - 3) / 2 } else { 1 }
-    let from = window_start(n, room, pick)
-    for i in from..n {
-        if i >= from + room { break }
-        let on = i == pick
-        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })
-        l.add(app.cut(clean_line(app.chats[c].queue[i].text), if width > 3 { width - 3 } else { 1 }), St { reverse: on })
-        out.push(move l)
-        let note = app.chats[c].queue[i].status.clone()
-        if !app.chats[c].queue[i].error.is_empty() { note = app.chats[c].queue[i].error.clone() }
-        out.push(app.one("    $note", if app.chats[c].queue[i].error.is_empty() { dim() } else { St { ink: .Danger } }, width))
-    }
-    if n == 0 { out.push(line("  Empty.", dim())) }
-    out.push(blank())
-    out.push(app.one("↑↓ select · x cancel message · Esc close", dim(), width))
-    out
-}
-
 pub fn App.queue_draw(app: App, mut screen: Vec<Line>) {
     let .Some(c) = app.chat_index(app.current) else { return }
     let area = app.layout
-    let rows = app.queue_rows(c, area.body_w, area.body_h)
-    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+    let width = std.num.min<u64>(area.body_w, 72)
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let n = app.chats[c].queue.len()
+    let pick = std.num.min<u64>(app.talk.queue_pick, n.saturating_sub(1))
+    let room = std.num.max<u64>(screen.len().saturating_sub(5) / 2, 1)
+    let from = window_start(n, room, pick)
+    let rows: Vec<Line> = []
+    let marked: u64 = std.u64.MAX
+    let button = "[ Cancel ]"
+    let button_cols = ui.tokens.str_width_with(button, app.wm)
+    for i in from..n {
+        if i >= from + room { break }
+        let on = i == pick
+        if on { marked = rows.len() }
+        let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(app.cut(clean_line(app.chats[c].queue[i].text), inner.saturating_sub(button_cols + 4)), St {})
+        for k in 0..l.spans.len() { l.spans[k].hit = .Some(.Row(i)) }
+        let used = l.cols(app.wm)
+        l.spans.push(Span { text: spaces(inner.saturating_sub(used + button_cols + 1)), st: St {}, hit: .Some(.Row(i)) })
+        l.spans.push(Span { text: button.clone(), st: St { bold: true }, hit: .Some(.CancelQueued(app.chats[c].queue[i].id.clone())) })
+        rows.push(move l)
+        let failed = !app.chats[c].queue[i].error.is_empty()
+        rows.push(app.one("  ${if failed { app.chats[c].queue[i].error.clone() } else { app.chats[c].queue[i].status.clone() }}", if failed { St { ink: .Danger } } else { dim() }, inner))
+    }
+    if n == 0 { rows.push(line("  Nothing is queued any more.", dim())) }
+    let foot = app.one(if n == 0 { " Esc close" } else { " ↑↓ select · x cancel message · Esc close" }, dim(), inner)
+    app.place_window(mut screen, app.window("Queue ($n)", [rows, [foot]], width, 0, marked), area.body_x, area.body_w, width)
 }
 
 pub fn App.queue_input(mut app: App, input: Input) -> tui.Action {
-    let .Key(k) = input else { return .None }
     let c = app.chat_at(app.current)
     let n = app.chats[c].queue.len()
-    if k.code == terminal.KEY_ESCAPE || k.ctrl('o') { app.panel = .None }
-    if k.code == terminal.KEY_UP && app.talk.queue_pick > 0 { app.talk.queue_pick -= 1 }
-    if k.code == terminal.KEY_DOWN && app.talk.queue_pick + 1 < n { app.talk.queue_pick += 1 }
-    if (k.code == terminal.KEY_DELETE || k.code == terminal.KEY_BACKSPACE || k.plain('x')) && app.talk.queue_pick < n {
-        let _ = app.transcript_act(.CancelQueued(app.chats[c].queue[app.talk.queue_pick].id.clone()))
+    if n > 0 && app.talk.queue_pick >= n { app.talk.queue_pick = n - 1 }
+    match input {
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE { app.panel = app.back }
+            if k.code == terminal.KEY_UP && app.talk.queue_pick > 0 { app.talk.queue_pick -= 1 }
+            if k.code == terminal.KEY_DOWN && app.talk.queue_pick + 1 < n { app.talk.queue_pick += 1 }
+            if (k.code == terminal.KEY_DELETE || k.code == terminal.KEY_BACKSPACE || k.plain('x')) && app.talk.queue_pick < n {
+                let _ = app.transcript_act(.CancelQueued(app.chats[c].queue[app.talk.queue_pick].id.clone()))
+            }
+        },
+        .Wheel(dy) => {
+            if dy < 0 && app.talk.queue_pick > 0 { app.talk.queue_pick -= 1 }
+            if dy > 0 && app.talk.queue_pick + 1 < n { app.talk.queue_pick += 1 }
+        },
+        .Paste(_) => return .None,
     }
     .Redraw
 }

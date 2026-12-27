@@ -18,7 +18,7 @@ pub fn App.copy_text(mut app: App, text: str) {
     if text.is_empty() { return }
     let n: u64 = 0
     for _ in text.chars() { n += 1 }
-    app.notice = if n == 1 { "Copied 1 character" } else { "Copied $n characters" }
+    app.tell(if n == 1 { "Copied 1 character" } else { "Copied $n characters" })
     app.clip.pending = .Some(text.clone())
 }
 
@@ -45,14 +45,14 @@ pub fn App.copy_act(mut app: App, act: Act) -> tui.Action {
     match act {
         .CopyText(text) => {
             app.copy_text(text)
-            if text.starts_with("https://") || text.starts_with("http://") || text.starts_with("mailto:") { app.notice = "Link copied" }
+            if text.starts_with("https://") || text.starts_with("http://") || text.starts_with("mailto:") { app.tell("Link copied") }
         },
         .CopyReply => {
             if app.chat_index(app.current) is .Some(c) {
                 let i = app.chats[c].entries.len()
                 while i > 0 {
                     i -= 1
-                    if app.chats[c].entries[i].msg.author is .Assistant {
+                    if app.chats[c].entries[i].msg.author is .Assistant | .Agent {
                         app.copy_text(clean(app.chats[c].entries[i].msg.text))
                         break
                     }
@@ -60,7 +60,7 @@ pub fn App.copy_act(mut app: App, act: Act) -> tui.Action {
             }
         },
         .CopyCode => {
-            if app.last_code() is .Some(code) { app.copy_text(code) } else { app.notice = "No code block to copy." }
+            if app.last_code() is .Some(code) { app.copy_text(code) } else { app.tell("No code block to copy.") }
         },
         .CopyBlock(message_id, n) => {
             if app.code_of(message_id, n) is .Some(code) { app.copy_text(code) }

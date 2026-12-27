@@ -474,7 +474,7 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
         }
     }
     // One clock for the times and the marks; no clock when nobody works.
-    if ticking && app.link == .Online && app.panel == .None { app.redraw_at(app.now_ms + 1000) }
+    if ticking && app.link == .Online && !app.covered() { app.redraw_at(app.now_ms + 1000) }
     for s in app.work.seen {
         if s.owner == chat.owner_key() && s.ended_ms != 0 && app.now_ms < s.ended_ms + DONE_MS { app.redraw_at(s.ended_ms + DONE_MS) }
     }
@@ -541,6 +541,8 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
 
 /// Asks before stopping several agents at once.
 pub fn App.stop_window(mut app: App) -> tui.Action {
+    app.card_disarm()
+    app.back = app.return_to()
     app.panel = .Work
     app.work.view = .Stop
     app.work.pick = 0
@@ -558,60 +560,36 @@ priv fn App.stoppable(app: App) -> Vec<WorkRow> {
     out
 }
 
-/// A window `width` columns wide around `body`, with a line of hints at the bottom.
-priv fn App.window_box(app: App, title: str, move body: Vec<Line>, hint: str, width: u64) -> Vec<Line> {
-    let inner = if width > 4 { width - 4 } else { 1 }
-    let head = "╭─ ${app.cut(title, if inner > 3 { inner - 3 } else { 1 })} "
-    let used = ui.tokens.str_width_with(head, app.wm)
-    let out: Vec<Line> = [line("$head${rule(if width > used + 1 { width - used - 1 } else { 0 })}╮", St { ink: .Accent, bold: true })]
-    body.push(line(app.cut(hint, inner), dim()))
-    for i in 0..body.len() {
-        if i + 1 == body.len() { out.push(line("├${rule(inner + 2)}┤", dim())) }
-        let l = line("│ ", dim())
-        for s in body[i].spans { l.spans.push(s.clone()) }
-        let filled = l.cols(app.wm)
-        if inner + 2 > filled { l.add(spaces(inner + 2 - filled), St { ground: if body[i].spans.len() > 0 { body[i].spans[0].st.ground } else { .Base } }) }
-        l.add(" │", dim())
-        out.push(move l)
-    }
-    out.push(line("╰${rule(inner + 2)}╯", dim()))
-    out
-}
-
-priv fn App.stop_rows(app: App, width: u64, room: u64) -> Vec<Line> {
+priv fn App.stop_rows(app: App, inner: u64, room: u64, mut marked: u64) -> Vec<Line> {
     let agents = app.stoppable()
-    let inner = if width > 4 { width - 4 } else { 1 }
     let pick = std.num.min<u64>(app.work.pick, agents.len())
     let body: Vec<Line> = []
     let many = if agents.len() == 1 { "agent" } else { "agents" }
     let items = agents.len() + 1
-    let shown = if room > 4 { room - 4 } else { 1 }
-    let from = window_start(items, shown, pick)
+    let from = window_start(items, room, pick)
     for i in from..items {
-        if i >= from + shown { break }
+        if i >= from + room { break }
         let on = i == pick
-        let st = St { ground: if on { .Select } else { .Base }, bold: on }
-        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true, ground: st.ground })
+        if on { marked = body.len() }
+        let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
         if i == 0 {
-            l.add(app.cut(if agents.len() == 0 { "Nothing is running." } else { "Stop all ${agents.len()} $many" }, if inner > 2 { inner - 2 } else { 1 }), st)
-            l.spans[l.spans.len() - 1].hit = .Some(Act.StopAll)
+            l.add(app.cut(if agents.len() == 0 { "Nothing is running." } else { "Stop all ${agents.len()} $many" }, inner.saturating_sub(3)), St {})
         } else {
             let name = app.worker_name(agents[i - 1].agent_id)
-            l.add(app.cut("Stop $name", if inner > 2 { inner - 2 } else { 1 }), st)
-            l.spans[l.spans.len() - 1].hit = .Some(Act.StopTask(agents[i - 1].task_id.clone()))
+            l.add(app.cut("Stop $name", inner.saturating_sub(3)), St {})
             let also = app.stops_with(app.current, agents[i - 1].agent_id)
             let used = l.cols(app.wm)
-            if !also.is_empty() && inner > used + 8 { l.add(app.cut("  $also", inner - used), St { ink: .Dim, ground: st.ground }) }
+            if !also.is_empty() && inner > used + 9 { l.add(app.cut("  $also", inner - used - 1), dim()) }
         }
+        for k in 0..l.spans.len() { l.spans[k].hit = .Some(.Row(i)) }
         body.push(move l)
     }
-    app.window_box("Stop work", move body, "↑↓ choose · Enter stop · Esc close", width)
+    body
 }
 
-priv fn App.member_rows(app: App, width: u64, room: u64) -> Vec<Line> {
+priv fn App.member_rows(app: App, inner: u64, room: u64, mut marked: u64) -> Vec<Line> {
     let chat = app.current.clone()
     let members = app.members(chat)
-    let inner = if width > 4 { width - 4 } else { 1 }
     let lead = if app.channel_of(chat) is .Some(ch) { app.channels[ch].lead_agent_id.clone() } else { "" }
     let name_w: u64 = 1
     let role_w: u64 = 0
@@ -622,35 +600,40 @@ priv fn App.member_rows(app: App, width: u64, room: u64) -> Vec<Line> {
     name_w = std.num.min<u64>(name_w, if inner > 24 { inner / 2 } else { inner })
     role_w = std.num.min<u64>(role_w, 16)
     let pick = if members.len() == 0 { 0 } else { std.num.min<u64>(app.work.pick, members.len() - 1) }
-    let shown = if room > 4 { room - 4 } else { 1 }
-    let from = window_start(members.len(), shown, pick)
+    let from = window_start(members.len(), room, pick)
     let body: Vec<Line> = []
     for i in from..members.len() {
-        if i >= from + shown { break }
+        if i >= from + room { break }
         let on = i == pick
-        let ground: Ground = if on { .Select } else { .Base }
-        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true, ground })
-        l.add(padded(app, members[i].name, name_w), St { ground, bold: on })
+        if on { marked = body.len() }
+        let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(padded(app, members[i].name, name_w), St {})
         let (state, _) = app.member_state(chat, members[i].id)
         if members[i].id == lead { state = if state.is_empty() { "lead" } else { "lead · $state" } }
         let used = l.cols(app.wm)
         let tail = ui.tokens.str_width_with(state, app.wm)
-        if role_w > 0 && inner >= used + 2 + role_w + 2 + tail { l.add("  ${padded(app, members[i].role, role_w)}", St { ink: .Dim, ground }) }
+        if role_w > 0 && inner >= used + 2 + role_w + 3 + tail { l.add("  ${padded(app, members[i].role, role_w)}", dim()) }
         used = l.cols(app.wm)
-        if !state.is_empty() && inner > used + 4 { l.add(app.cut("  $state", inner - used), St { ink: .Dim, ground }) }
-        l.spans[1].hit = .Some(Act.OpenChat(obt_model.ChatRef.main(members[i].id)))
+        if !state.is_empty() && inner > used + 5 { l.add(app.cut("  $state", inner - used - 1), dim()) }
+        for k in 0..l.spans.len() { l.spans[k].hit = .Some(.Row(i)) }
         body.push(move l)
     }
-    if members.len() == 0 { body.push(line("No members to show.", dim())) }
-    let name = if app.channel_of(chat) is .Some(ch) { app.channels[ch].name.clone() } else { "channel" }
-    app.window_box("Members · # $name", move body, "Enter open chat · @ mention · Esc close", width)
+    if members.len() == 0 { body.push(line("  No members to show.", dim())) }
+    body
 }
 
 pub fn App.work_draw(app: App, mut screen: Vec<Line>) {
     let area = app.layout
     let width = std.num.min<u64>(area.body_w, 72)
-    let rows = if app.work.view == .Stop { app.stop_rows(width, area.body_h) } else { app.member_rows(width, area.body_h) }
-    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let room = std.num.max<u64>(screen.len().saturating_sub(5), 1)
+    let marked: u64 = std.u64.MAX
+    let stopping = app.work.view == .Stop
+    let body = if stopping { app.stop_rows(inner, room, mut marked) } else { app.member_rows(inner, room, mut marked) }
+    let name = if app.channel_of(app.current) is .Some(ch) { app.channels[ch].name.clone() } else { "channel" }
+    let title = if stopping { "Stop work" } else { "Members · # $name" }
+    let foot = if stopping { " ↑↓ choose · Enter stop · Esc close" } else { " Enter open chat · @ mention · Esc close" }
+    app.place_window(mut screen, app.window(title, [body, [app.one(foot, dim(), inner)]], width, 0, marked), area.body_x, area.body_w, width)
 }
 
 /// Stops an agent: all of its unfinished tasks, each subtree once.
@@ -684,13 +667,13 @@ pub fn App.work_input(mut app: App, input: Input) -> tui.Action {
         },
         .Paste(_) => return .None,
         .Key(k) => {
-            if k.code == terminal.KEY_ESCAPE { app.panel = .None }
+            if k.code == terminal.KEY_ESCAPE { app.panel = app.back }
             if k.code == terminal.KEY_UP && app.work.pick > 0 { app.work.pick -= 1 }
             if k.code == terminal.KEY_DOWN && app.work.pick + 1 < count { app.work.pick += 1 }
             if app.work.view == .Stop {
                 if k.plain(terminal.KEY_ENTER) {
                     let agents = app.stoppable()
-                    app.panel = .None
+                    app.panel = app.back
                     if app.work.pick == 0 {
                         if agents.len() > 0 { app.emit(.Interrupt(app.current.clone())) }
                     } else if app.work.pick <= agents.len() {
@@ -715,17 +698,19 @@ pub fn App.work_act(mut app: App, act: Act) -> tui.Action {
     match act {
         .Members => {
             if app.channel_of(app.current).is_some() {
+                app.card_disarm()
+                app.back = app.return_to()
                 app.panel = .Work
                 app.work.view = .Members
                 app.work.pick = 0
             }
         },
         .StopTask(id) => {
-            if app.panel == .Work { app.panel = .None }
+            if app.panel == .Work { app.panel = app.back }
             app.stop_agent(id)
         },
         .StopAll => {
-            if app.panel == .Work { app.panel = .None }
+            if app.panel == .Work { app.panel = app.back }
             app.emit(.Interrupt(app.current.clone()))
         },
         _ => {},

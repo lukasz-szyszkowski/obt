@@ -43,19 +43,13 @@ pub fn Select.new() -> Select {
     Select { chat: obt_model.ChatRef.main(""), width: 0, anchor: .None, head: .None, unit: 1, dragging: false, col: 0, row: 0, start_row: 0, pull: 0, pull_ms: 0 }
 }
 
-/// Whether a window lies over the conversation.
-priv fn App.select_covered(app: App) -> bool {
-    app.screen != .Chats || (app.panel != .None && !(app.panel == .Agents && app.layout.cols >= NARROW))
-}
-
 /// Message and line shown on row `row` of the conversation, counted from its top.
 priv fn App.place_on(app: App, c: u64, row: u64) -> Option<(u64, u64)> {
     let n = app.chats[c].entries.len()
     let vh = app.view_h.to_i64()
     if n == 0 || vh == 0 { return .None }
     let total = app.chats[c].list.total_rows()
-    // A conversation shorter than the view sits at its bottom, as `Chat.window` draws it.
-    let y = if total < vh { row.to_i64() - (vh - total) } else { app.chats[c].list.visible_range(vh, 0).offset_y + row.to_i64() }
+    let y = app.chats[c].view_offset(vh) + row.to_i64()
     if y < 0 || y >= total { return .None }
     let at = app.chats[c].list.seek(y).row
     let entry = if at >= n { n - 1 } else { at }
@@ -77,10 +71,7 @@ priv fn App.spot_at(app: App, col: u64, row: u64) -> Option<Spot> {
         let (entry, line) = found
         return .Some(Spot { id: app.chats[c].entries[entry].msg.id.clone(), line, col: x })
     }
-    // Above the first message, or below the last one.
-    if app.chats[c].list.total_rows() < app.view_h.to_i64() && down.to_i64() < app.view_h.to_i64() - app.chats[c].list.total_rows() {
-        return .Some(Spot { id: app.chats[c].entries[0].msg.id.clone(), line: 0, col: 0 })
-    }
+    // Below the last message.
     .Some(Spot { id: app.chats[c].entries[n - 1].msg.id.clone(), line: app.chats[c].entries[n - 1].lines.len().saturating_sub(1), col: std.u64.MAX })
 }
 
@@ -91,7 +82,7 @@ pub fn App.select_drag(mut app: App, phase: DragPhase, col: u64, row: u64, click
             let had = app.select_clear()
             let area = app.mouse.chat_rect()
             let inside = col >= area.x && col < area.x + area.w && row >= area.y && row < area.y + app.view_h
-            if inside && !app.select_covered() && app.spot_at(col, row) is .Some(spot) {
+            if inside && !app.covered() && app.spot_at(col, row) is .Some(spot) {
                 app.sel.chat = app.current.clone()
                 app.sel.width = app.view_w
                 app.sel.head = .Some(Spot { id: spot.id.clone(), line: spot.line, col: spot.col })
@@ -365,7 +356,7 @@ pub fn App.select_paint(mut app: App, mut screen: Vec<Line>) {
     // This is the one place that sees every frame as it goes out: an approval counts what of it
     // is really on screen.
     app.card_frame(screen)
-    if app.sel.anchor.is_none() || app.select_covered() { return }
+    if app.sel.anchor.is_none() || app.covered() { return }
     let pulling = app.sel.dragging && app.sel.pull != 0
     if pulling { app.sel.head = app.spot_at(app.sel.col, app.sel.row) }
     let .Some(c) = app.chat_index(app.current) else { return }
@@ -383,9 +374,9 @@ pub fn App.select_paint(mut app: App, mut screen: Vec<Line>) {
         }
     }
     if pulling && app.now_ms >= app.sel.pull_ms {
-        let before = app.chats[c].list.visible_range(app.view_h.to_i64(), 0).offset_y
+        let before = app.chats[c].view_offset(app.view_h.to_i64())
         app.scroll(app.sel.pull)
-        if app.chats[c].list.visible_range(app.view_h.to_i64(), 0).offset_y == before {
+        if app.chats[c].view_offset(app.view_h.to_i64()) == before {
             app.sel.pull = 0
         } else {
             app.sel.pull_ms = app.now_ms + PULL_MS

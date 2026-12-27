@@ -53,6 +53,7 @@ pub struct Sidebar {
     // Height of the group of what waits, and the last move in the list.
     priv waiting: Option<u64>
     priv moved_ms: u64
+    priv hover: Option<(u64, u64)>
     // Threads of the conversation on screen that the user closed.
     priv shut: Vec<str>
     priv archive_open: Vec<str>
@@ -65,7 +66,7 @@ pub struct Sidebar {
 pub fn Sidebar.new() -> Sidebar {
     Sidebar {
         width: 0, hidden: false, expanded: [], all_threads: [], collapsed: [], filter: tui.TextInputState.single_line(), pick: 0, folded: [],
-        server_id: "", picked: .None, top: .None, from: 0, page: 0, overflows: false, follow: true, current: "", waiting: .None, moved_ms: 0,
+        server_id: "", picked: .None, top: .None, from: 0, page: 0, overflows: false, follow: true, current: "", waiting: .None, moved_ms: 0, hover: .None,
         shut: [], archive_open: [], asked: [], cut: "",
     }
 }
@@ -96,6 +97,11 @@ pub fn App.list_full_name(app: App) -> str {
 pub fn App.sidebar_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
     app.list_follow_server()
     if app.panel == .None && !app.side.filter.is_empty() { app.side.filter.clear() }
+    // The group of what waits also stays put under a moving pointer.
+    if app.mouse.over(.List) && app.mouse.pointer_at() is .Some(at) && !(app.side.hover is .Some(was) && was.0 == at.0 && was.1 == at.1) {
+        app.side.hover = .Some(at)
+        app.side.moved_ms = app.now_ms
+    }
     app.list_first_visit(height)
     let rows = app.tree_rows()
     app.list_ask_threads(rows)
@@ -171,7 +177,7 @@ priv fn App.list_first_visit(mut app: App, height: u64) {
     for id in close { app.side.collapsed.push(id.clone()) }
 }
 
-priv fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
+fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
     if !app.features.threads || app.link != .Online { return }
     for r in rows {
         if r.kind != .Chat || !r.open { continue }
@@ -189,7 +195,7 @@ priv fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
 /// height, so that the row under the selection stays where it is.
 priv fn App.list_hold(mut app: App, waiting: u64) -> u64 {
     let shown = waiting
-    if app.side.waiting is .Some(before) && before != waiting && app.panel == .Agents && app.side.filter.is_empty()
+    if app.side.waiting is .Some(before) && before != waiting && (app.panel == .Agents || app.mouse.over(.List)) && app.side.filter.is_empty()
         && app.now_ms < app.side.moved_ms + LIST_HOLD_MS {
         shown = before
         app.redraw_at(app.side.moved_ms + LIST_HOLD_MS)
@@ -274,7 +280,8 @@ priv fn App.list_filter(app: App, width: u64) -> Line {
         }
     }
     let out = app.list_split(move l, move right, width)
-    for s in mut out.spans { s.hit = .Some(Act.List) }
+    // With the focus the click would close it again.
+    for s in mut out.spans { s.hit = if focused { .None } else { .Some(Act.List) } }
     out
 }
 
@@ -283,6 +290,8 @@ priv fn App.list_empty(app: App, mut out: Vec<Line>, width: u64) {
     if !needle.is_empty() {
         app.wrapped(mut out, "Nothing matches “$needle”.", St {}, width, " ")
         app.wrapped(mut out, "Enter searches everywhere.", dim(), width, " ")
+    } else if app.link == .Online && !app.listed {
+        app.wrapped(mut out, "Loading…", dim(), width, " ")
     } else if app.link == .Connecting {
         app.wrapped(mut out, "Connecting…", dim(), width, " ")
     } else if app.link == .Offline {
@@ -325,7 +334,7 @@ priv fn App.list_scrolled(mut app: App, mut out: Vec<Line>, rows: Vec<ListRow>, 
     let fit = list_fit(n, room, from)
     app.side.page = fit
     let notes = room >= 3
-    if from > 0 && notes { out.push(app.one("   ↑ $from more", dim(), width)) }
+    if from > 0 && notes { out.push(app.list_note("   ↑ $from more", false, width)) }
     for i in from..n {
         if i >= from + fit { break }
         out.push(app.list_line(rows[first + i], width, first + i == pick))
@@ -338,8 +347,16 @@ priv fn App.list_scrolled(mut app: App, mut out: Vec<Line>, rows: Vec<ListRow>, 
         }
         let note = "   ↓ ${n - end} more"
         if fresh > 0 { note.push(" · $fresh new") }
-        out.push(app.one(note, dim(), width))
+        out.push(app.list_note(note, true, width))
     }
+}
+
+/// What is out of view, over the whole width: a click goes there by a page.
+priv fn App.list_note(app: App, text: str, down: bool, width: u64) -> Line {
+    let l = app.one(text, dim(), width)
+    l.add(spaces(width.saturating_sub(l.cols(app.wm))), St {})
+    for s in mut l.spans { s.hit = .Some(Act.ListPage(down)) }
+    l
 }
 
 /// Rows of the list that fit from row `from` of `n` in `room` lines, leaving room for the notes.
@@ -501,7 +518,7 @@ pub fn App.focus_list(mut app: App) -> tui.Action {
     .Redraw
 }
 
-priv fn App.list_leave(mut app: App) {
+fn App.list_leave(mut app: App) {
     app.side.filter.clear()
     app.side.follow = true
     app.panel = .None
@@ -583,8 +600,6 @@ priv fn App.list_key(mut app: App, k: Key) -> tui.Action {
             let at = list_current(all)
             app.list_select(all, if at < all.len() { at } else { 0 })
         }
-    } else if k.ctrl('l') {
-        app.list_leave()
     } else if k.code == terminal.KEY_UP && !k.alt(terminal.KEY_UP) {
         app.list_step(rows, -1)
     } else if k.code == terminal.KEY_DOWN && !k.alt(terminal.KEY_DOWN) {
@@ -608,7 +623,6 @@ priv fn App.list_key(mut app: App, k: Key) -> tui.Action {
     } else if k.plain(terminal.KEY_DELETE) && empty {
         app.list_archive_row(rows)
     } else if app.key_act(k) is .Some(act) {
-        app.list_leave()
         return app.perform(act)
     } else if app.side.filter.handle_key(k.event()) == .Changed {
         app.list_select_match()
@@ -643,10 +657,13 @@ priv fn App.list_archive_row(mut app: App, rows: Vec<ListRow>) {
     if rows[at].kind != .Thread { return }
     if rows[at].act is .OpenChat(chat) {
         if chat.is_draft() { return }
-        if rows[at].marks.working || rows[at].marks.permit || rows[at].marks.question {
+        if rows[at].marks.permit || rows[at].marks.question {
             app.notice = "Stop the thread first."
         } else {
-            app.emit(.ArchiveThread(chat.clone()))
+            let panel = app.panel
+            app.archive_thread(chat.clone())
+            // The list keeps the focus, also when the thread on screen was archived.
+            app.panel = panel
         }
     }
 }
@@ -691,6 +708,13 @@ pub fn App.sidebar_act(mut app: App, act: Act) -> tui.Action {
         .WiderSidebar => app.list_resize(2),
         .NarrowerSidebar => app.list_resize(-2),
         .ShowArchived => app.list_archive(),
+        .ListPage(down) => {
+            let page = std.num.max<u64>(app.side.page, 2) - 1
+            app.side.from = if down { app.side.from + page } else { app.side.from.saturating_sub(page) }
+            app.side.top = .None
+            app.side.follow = false
+            app.side.moved_ms = app.now_ms
+        },
         _ => {},
     }
     .Redraw
@@ -712,7 +736,8 @@ priv fn App.list_toggle_threads(mut app: App, owner: obt_model.ChatRef) {
 }
 
 priv fn App.list_resize(mut app: App, by: i64) {
-    let from = if app.side.width == 0 { LIST_COLS } else { app.side.width }
+    let shown = app.sidebar_width(app.layout.cols)
+    let from = if shown == 0 { LIST_COLS } else { shown }
     let to = from.to_i64() + by
     app.side.width = std.num.clamp<u64>(if to < 0 { 0 } else { to.to_u64() }, LIST_MIN, LIST_MAX)
 }

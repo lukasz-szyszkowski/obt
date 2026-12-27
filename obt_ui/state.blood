@@ -43,6 +43,10 @@ pub struct State {
     pub last_server: str
     // Nothing was remembered about the list of the current server.
     pub first_visit: bool
+    // The file was read, or there was none.
+    pub loaded: bool
+    // Names of the hints that were shown and do not come back.
+    pub tips: Vec<str>
     // Message boxes a question for a secret was asked over, with their text from before it. That is
     // what the file gets: anything typed since may be the secret, typed into the wrong field.
     held: Vec<Draft>
@@ -55,7 +59,7 @@ pub struct State {
 }
 
 pub fn State.new() -> State {
-    State { drafts: [], places: [], servers: [], last_server: "", first_visit: true, held: [], shown: "", written: "", pending: "", due_ms: 0 }
+    State { drafts: [], places: [], servers: [], last_server: "", first_visit: true, loaded: false, tips: [], held: [], shown: "", written: "", pending: "", due_ms: 0 }
 }
 
 // ---- the file ----
@@ -96,6 +100,8 @@ struct StateFile {
     theme: str = ""
     mouse: bool = true
     recent: Vec<str> = []
+    tips: Vec<str> = []
+    folded: Vec<str> = []
 }
 
 priv fn file_chat(c: obt_model.ChatRef) -> FileChat {
@@ -136,6 +142,8 @@ priv fn App.encode_state(app: App) -> str {
         theme: theme_word(app.theme.mode),
         mouse: app.mouse.on,
         recent: app.palette.recent.clone(),
+        tips: app.saved.tips.clone(),
+        folded: app.side.folded.clone(),
     }
     for m in app.saved.servers {
         file.servers.push(FileServer {
@@ -355,6 +363,7 @@ pub fn App.last_chat(app: App) -> Option<obt_model.ChatRef> {
 
 /// Reads the content of the state file. A damaged one is ignored, and overwritten later.
 pub fn App.load_state(mut app: App, content: str) {
+    app.saved.loaded = true
     let file = try { std.json.decode<StateFile>(content)? } catch { std.json.Bad { .. } => return }
     app.saved.last_server = file.server.clone()
     for s in file.servers {
@@ -383,6 +392,8 @@ pub fn App.load_state(mut app: App, content: str) {
         app.theme.mode = .Light
     }
     app.mouse.on = file.mouse
+    app.saved.tips = file.tips.clone()
+    app.side.folded = file.folded.clone()
     app.palette.recent = []
     for r in file.recent {
         if app.palette.recent.len() < RECENT_LIMIT { app.palette.recent.push(r.clone()) }
@@ -424,7 +435,11 @@ pub fn App.state_wake_ms(app: App) -> u64 {
 pub fn App.reset_state(mut app: App) {
     // A sign-in refused before anything was shown is not a sign-out: the drafts wait for the next one.
     if app.screen == .Start { return }
+    let tips = app.saved.tips.clone()
     app.saved = State.new()
+    app.saved.loaded = true
+    app.saved.tips = move tips
+    app.side.folded = []
     app.side.collapsed = []
     app.side.expanded = []
     app.side.all_threads = []

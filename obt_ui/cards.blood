@@ -469,7 +469,8 @@ priv fn App.all_seen(app: App) -> bool {
 /// Called with every finished frame: notes which lines of the approval really are on screen, after
 /// windows were laid over it and what did not fit was cut off.
 pub fn App.card_frame(mut app: App, screen: Vec<Line>) {
-    let drawn = app.cards.drawing
+    // Below a window nothing can be read: when it closes, the wait starts anew.
+    let drawn = app.cards.drawing && !app.covered()
     app.cards.drawing = false
     app.cards.visible = drawn
     if !drawn {
@@ -565,16 +566,16 @@ priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line>
     foot.spans.push(Span { text: "[ Send ]", st: St { bold: true }, hit: .Some(.SendAnswer), card: serial })
     if at > 0 {
         foot.frame(" ", St {})
-        foot.spans.push(Span { text: "[ Back ]", st: St {}, hit: .Some(.Redo), card: serial })
+        foot.spans.push(Span { text: "[ Back ]", st: St {}, hit: .Some(.QuestionBack), card: serial })
     }
     let hint = if !focused {
         "Tab: answer the question"
     } else if n == 0 {
-        "Enter confirm · Tab to message"
+        "Enter confirm · Esc to message"
     } else if multi {
-        "Space toggle · Enter confirm · Tab to message"
+        "Space toggle · Enter confirm · Esc to message"
     } else {
-        "↑↓ or digit · Enter confirm · Tab to message"
+        "↑↓ or digit · Enter confirm · Esc to message"
     }
     let taken = foot.cols(app.wm) + 2
     let foot_room = if boxed { width - 4 } else { width }
@@ -668,10 +669,6 @@ priv fn App.card_key(mut app: App, c: u64, k: Key) -> bool {
         app.decide(c, k.ctrl('y'), true)
         return true
     }
-    if k.plain(terminal.KEY_TAB) {
-        app.chats[c].cards.focus = !app.chats[c].cards.focus
-        return true
-    }
     app.chats[c].cards.focus && app.query_key(c, k)
 }
 
@@ -726,7 +723,7 @@ pub fn App.card_act(mut app: App, act: Act) -> tui.Action {
         .SendAnswer => {
             if !permit { let _ = app.query_key(c, Key { code: terminal.KEY_ENTER, mods: 0 }) }
         },
-        .Redo => {
+        .QuestionBack => {
             if !permit && app.chats[c].cards.asks[0].query.at > 0 { back(mut app.chats[c].cards.asks[0].query) }
         },
         _ => {},

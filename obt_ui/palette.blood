@@ -27,13 +27,12 @@ pub struct Palette {
     // The thread being renamed, and its new title.
     renaming: obt_model.ChatRef
     field: tui.TextInputState
-    back: Panel
 }
 
 pub fn Palette.new() -> Palette {
     Palette {
         finder: tui.TextInputState.single_line(), pick: 0, scope: .All, recent: [], view: .Find,
-        renaming: obt_model.ChatRef.main(""), field: tui.TextInputState.single_line(), back: .None,
+        renaming: obt_model.ChatRef.main(""), field: tui.TextInputState.single_line(),
     }
 }
 
@@ -69,12 +68,17 @@ fn item(kind: Scope, key: str, move act: Act, mark: str, title: str) -> PaletteI
     }
 }
 
+/// Whether the window searches in this scope now.
+fn Palette.finding(p: Palette, scope: Scope) -> bool {
+    p.view == .Find && p.scope == scope
+}
+
 // ---- opening ----
 
 pub fn App.open_palette(mut app: App, scope: Scope) -> tui.Action {
-    let back = app.return_to(app.palette.back)
+    let back = app.return_to()
     app.card_disarm()
-    app.palette.back = back
+    app.back = back
     app.palette.view = .Find
     app.palette.finder = tui.TextInputState.single_line()
     app.palette.pick = 0
@@ -91,10 +95,10 @@ pub fn App.open_palette(mut app: App, scope: Scope) -> tui.Action {
 /// The window that renames a thread.
 fn App.open_rename(mut app: App, chat: obt_model.ChatRef) -> tui.Action {
     if !app.features.rename || !real_thread(chat) { return .Redraw }
-    let back = app.return_to(app.palette.back)
+    let back = app.return_to()
     let title = if app.listed_thread(chat) is .Some(t) { t.title.clone() } else { "" }
     app.card_disarm()
-    app.palette.back = back
+    app.back = back
     app.palette.view = .Rename
     app.palette.renaming = chat.clone()
     app.palette.field = tui.TextInputState.single_line()
@@ -113,9 +117,9 @@ pub fn App.palette_act(mut app: App, act: Act) -> tui.Action {
             return app.open_rename(chat)
         },
         .SignOut => {
-            let back = app.return_to(app.palette.back)
+            let back = app.return_to()
             app.card_disarm()
-            app.palette.back = back
+            app.back = back
             app.palette.view = .SignOut
             // Cancel is chosen at first: a stray Enter must not sign out.
             app.palette.pick = 0
@@ -471,7 +475,7 @@ priv fn App.remember(mut app: App, choice: str) {
 }
 
 /// Puts back the last thing undone in the message box.
-priv fn App.redo_edit(mut app: App) {
+fn App.redo_edit(mut app: App) {
     let c = app.chat_at(app.current)
     let _ = app.chats[c].draft.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT })
 }
@@ -479,13 +483,11 @@ priv fn App.redo_edit(mut app: App) {
 priv fn App.run_item(mut app: App, it: PaletteItem) -> tui.Action {
     if it.off { return .Redraw }
     app.remember(it.key)
-    app.panel = app.palette.back
+    app.panel = app.back
     match it.act {
         .SelectServer(id) => if id != app.server_id { return app.perform(.SelectServer(id.clone())) },
-        .ArchiveThread => app.archive_thread(app.current.clone()),
         // "This thread" is the one on screen, whatever row the list has selected.
         .RenameThread => return app.open_rename(app.current.clone()),
-        .Redo => app.redo_edit(),
         _ => return app.perform(it.act.clone()),
     }
     .Redraw
@@ -500,7 +502,7 @@ priv fn App.step_pick(mut app: App, count: u64, dy: i64) -> tui.Action {
 }
 
 priv fn App.close_palette(mut app: App) -> tui.Action {
-    app.panel = app.palette.back
+    app.panel = app.back
     .Redraw
 }
 
@@ -508,17 +510,6 @@ priv fn App.find_input(mut app: App, input: Input) -> tui.Action {
     match input {
         .Key(k) => {
             if k.code == terminal.KEY_ESCAPE { return app.close_palette() }
-            if app.key_act(k) is .Some(act) {
-                if act == Act.Palette(.All) || act == Act.Palette(.Agents) { return app.close_palette() }
-                if act == Act.Palette(.Servers) {
-                    app.panel = app.palette.back
-                    return app.open_palette(.Servers)
-                }
-                if act == Act.Reconnect && app.palette.scope == .Servers {
-                    app.emit(.Reconnect)
-                    return .Redraw
-                }
-            }
             if k.code == terminal.KEY_UP { return app.step_pick(app.matches().len(), -1) }
             if k.code == terminal.KEY_DOWN { return app.step_pick(app.matches().len(), 1) }
             if k.code == terminal.KEY_PAGE_UP { return app.step_pick(app.matches().len(), -8) }
@@ -550,7 +541,7 @@ priv fn App.rename_input(mut app: App, input: Input) -> tui.Action {
                 if title.is_empty() || char_count(title) > TITLE_CHARS { return .Redraw }
                 let chat = app.palette.renaming.clone()
                 let old = if app.listed_thread(chat) is .Some(t) { t.title.clone() } else { "" }
-                app.panel = app.palette.back
+                app.panel = app.back
                 if app.link != .Online {
                     app.notice = "Offline. The thread was not renamed."
                 } else if title != old && app.features.rename {
@@ -661,7 +652,7 @@ priv fn App.marked_name(app: App, mut out: Line, name: str, terms: Vec<str>, bas
     if name.len() > start { out.add(name[start..name.len()].clone(), if on { strong } else { base }) }
 }
 
-priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on: bool) -> Line {
+priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on: bool, at: u64) -> Line {
     let right = app.right_text(it)
     let right_cols = ui.tokens.str_width_with(right, app.wm)
     let mark_st: St = if it.mark == "!" {
@@ -686,9 +677,7 @@ priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on:
         if inner > at + right_cols + 1 { l.add(spaces(inner - at - right_cols - 1), St {}) }
         l.add(right, dim())
     }
-    if !it.off && !(it.act == Act.ArchiveThread) && !(it.act == Act.Redo) {
-        for s in 0..l.spans.len() { l.spans[s].hit = .Some(it.act.clone()) }
-    }
+    for s in 0..l.spans.len() { l.spans[s].hit = .Some(.Row(at)) }
     l
 }
 
@@ -739,7 +728,7 @@ priv fn App.find_window(app: App, width: u64, height: u64) -> Vec<Line> {
             .Some(i) => {
                 let on = i == app.palette.pick
                 if on { marked = rows.len() }
-                rows.push(app.item_row(found[i], terms, inner, on))
+                rows.push(app.item_row(found[i], terms, inner, on, i))
             },
             // The heading of the entry below.
             .None => {
@@ -788,6 +777,7 @@ priv fn App.sign_out_window(app: App, width: u64) -> Vec<Line> {
     for i in 0..2u64 {
         let l = line(if i == app.palette.pick { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
         l.add(choices[i], St {})
+        for s in 0..l.spans.len() { l.spans[s].hit = .Some(.Row(i)) }
         body.push(move l)
     }
     app.window("Sign out?", [body, [app.one(" ↑↓ choose · Enter run · Esc cancel", dim(), inner)]], width, 0, marked)
