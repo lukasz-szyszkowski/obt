@@ -201,6 +201,15 @@ priv fn seconds_of(at: str) -> i64 {
     try { std.time.parse_rfc3339(at)?.ns / 1000000000 } catch { std.Malformed { .. } => 0 }
 }
 
+/// The time as the host writes it; "" while it is not known.
+fn stamp_of(wall_ms: u64) -> str {
+    if wall_ms == 0 { return "" }
+    let s = (wall_ms / 1000).to_i64()
+    let date = std.time.civil_from_days(s / 86400)
+    let of_day = s % 86400
+    "${date.year}-${two(date.month.to_i64())}-${two(date.day.to_i64())}T${two(of_day / 3600)}:${two((of_day % 3600) / 60)}:${two(of_day % 60)}Z"
+}
+
 priv fn entry_of(move msg: obt_model.Message) -> Entry {
     let at_s = seconds_of(msg.created_at)
     Entry { msg, pending: false, accepted: false, lines: [], width: 0, at_s, after: 0, lead: 0, decor: no_decor() }

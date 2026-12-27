@@ -356,3 +356,31 @@ test "every size from tiny to huge draws, with each window, and nothing sticks o
         }
     }
 }
+
+test "a message just sent has its time and stands under its day" {
+    assert stamp_of(tree_wall()) == TREE_NOW && stamp_of(0) == ""
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.set_wall(tree_wall())
+    let old = msg("m1", .Assistant, "From yesterday.")
+    old.created_at = "2026-12-26T10:00:00Z"
+    app.apply(page("a1", [old], "", false))
+    type_text(mut app, "good morning")
+    press(mut app, terminal.KEY_ENTER)
+    let s = draw(mut t, mut app)
+    assert row_of(s, "Yesterday") < row_of(s, "Today") && row_of(s, "Today") < row_of(s, "You · 14:30")
+}
+
+test "Ctrl+C in the conversation copies the message and pressed again quits" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "hi"), msg("m2", .Assistant, "hello")], "", false))
+    let _ = draw(mut t, mut app)
+    let _ = key(mut app, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert ctrl(mut app, 'c') == .Redraw && app.take_copy() is .Some(_)
+    assert draw(mut t, mut app).contains("Ctrl+C again to quit")
+    // Another message in between: it is copied, nothing quits.
+    press(mut app, terminal.KEY_UP)
+    assert ctrl(mut app, 'c') == .Redraw && app.take_copy() is .Some(text) && text.contains("hi")
+    assert ctrl(mut app, 'c') == .Quit
+}

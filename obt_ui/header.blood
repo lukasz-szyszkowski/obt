@@ -20,7 +20,7 @@ priv struct Path {
 }
 
 /// Seconds until the next attempt; `None` when none is planned.
-priv fn App.retry_left(mut app: App) -> Option<u64> {
+fn App.retry_left(mut app: App) -> Option<u64> {
     if app.link != .Offline || app.retry_s == 0 { return .None }
     let end = app.offline_ms + app.retry_s * 1000
     let left = (end.saturating_sub(app.now_ms) + 999) / 1000

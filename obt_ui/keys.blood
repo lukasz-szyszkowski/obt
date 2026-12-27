@@ -178,8 +178,11 @@ priv fn App.key(mut app: App, k: Key) -> tui.Action {
     if k.ctrl('c') || k.code == 3 {
         // With a selection on screen Ctrl+C copies it.
         if app.select_copy() { return .Redraw }
-        // So does a message chosen in the conversation.
-        if app.screen == .Chats && app.panel == .None && app.transcript_input(.Key(Key { code: 'c', mods: terminal.MOD_CTRL })) { return .Redraw }
+        // So does a message chosen in the conversation; pressed again it quits, like anywhere else.
+        if !app.armed_quit && app.screen == .Chats && app.panel == .None && app.transcript_input(.Key(Key { code: 'c', mods: terminal.MOD_CTRL })) {
+            app.armed_quit = true
+            return .Redraw
+        }
         return app.quit_key()
     }
     app.armed_quit = false

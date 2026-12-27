@@ -448,7 +448,7 @@ priv fn App.session_expired(mut app: App) {
     app.drop_server()
     app.screen = .Email
     app.field = tui.TextInputState.single_line()
-    if !email.is_empty() { app.field.set_text(move email) }
+    if email.contains("@") && !email.contains(" ") { app.field.set_text(move email) }
     app.sending = false
     app.error = "Your session ended. Sign in again."
     app.servers = []
@@ -960,7 +960,7 @@ pub fn App.send(mut app: App) {
         sender_id: "",
         sender: "",
         text: text.clone(),
-        created_at: "",
+        created_at: stamp_of(app.wall_ms),
         status: .Completed,
         item_type: "",
         extra: "",

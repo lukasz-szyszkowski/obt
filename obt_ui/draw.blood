@@ -438,10 +438,13 @@ priv fn App.nothing_rows(mut app: App, width: u64) -> Vec<Line> {
 }
 
 /// The connection is gone: why, and a way to try at once.
-priv fn App.offline_row(app: App, width: u64) -> Line {
+priv fn App.offline_row(mut app: App, width: u64) -> Line {
     let button = "[ Try again ]"
     let room = width.saturating_sub(ui.tokens.str_width_with(button, app.wm) + 1)
-    let l = app.one(if app.offline_reason.is_empty() { "○ Offline" } else { "○ Offline: ${app.offline_reason}" }, St { ink: .Danger }, room)
+    let text = if app.offline_reason.is_empty() { "○ Offline" } else { "○ Offline: ${app.offline_reason}" }
+    // The header of a narrow screen has no room for the countdown.
+    if app.sidebar_width(app.layout.cols) == 0 && app.retry_left() is .Some(s) { text.push(if s > 0 { " · retry in $s s" } else { " · retrying…" }) }
+    let l = app.one(text, St { ink: .Danger }, room)
     right_button(mut l, button, .Reconnect, width, app.wm)
     l
 }
