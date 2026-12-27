@@ -5,7 +5,7 @@ namespace obt_net
 
 // Only what the client really handles. "long-capability-lists-v1" and "open-providers-v1"
 // make the host settle on protocol 9.
-const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1 agent-activity turn-started-at-v1"
+const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1 agent-activity turn-started-at-v1 agent-tasks-v1 agent-threads-v1 agent-thread-reads-v1 agent-thread-reads-events-v1 agent-thread-unread-v1 agent-thread-pages-v1 agent-archived-threads-v1 channel-chats-v1 channel-attention-v1 channel-page-tasks-v1 channel-stopped-work-v1 channel-task-cancel-v1 sidebar-layout sidebar-folders-v1 sidebar-pins-v1 sidebar-folder-pins-v1 agent-hidden-v1"
 
 pub struct Auth {
     pub host_id: str

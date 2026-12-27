@@ -5,3 +5,583 @@ test "without thread support a request keeps the chat it names" {
     let chat = obt_model.ChatRef.unknown(obt_model.ChatRef.main("a1"), "th-1")
     assert e.thread_chat(chat) == chat && e.threads_due() == NEVER
 }
+
+// ---- against the fake host of engine_tests ----
+
+const THREADS_COMPAT: str = r#"{"protocol":{"minimum":9,"maximum":9},"capabilities":["agent-tasks-v1","agent-threads-v1","agent-thread-reads-v1","agent-thread-pages-v1","something-else"]}"#
+const THREAD_AGENTS: str = r#"[{"id":"a1","name":"Alpha","threadId":"th-main"},{"id":"a2","name":"Beta","threadId":"th-main-2"}]"#
+const TASK_LIST: str = "/v1/agent-tasks/list"
+const TASK_START: str = "/v1/agent-tasks/start"
+const TASK_READ: str = "/v1/agent-tasks/read"
+const THREAD_OLDER: str = "/v1/agent-threads/read-older"
+const TASK_SEND: str = "/v1/agent-tasks/send"
+const THREAD_READS: str = "/v1/agent-threads/reads"
+const THREAD_UNREAD: str = "/v1/agent-threads/unread"
+const THREAD_ARCHIVE: str = "/v1/agent-threads/list-archived"
+
+/// A task as the host lists it. `turn` and `queued` are "" for none.
+priv fn thread_task_json(id: str, state: str, turn: str, queued: str) -> str {
+    let active = if turn.is_empty() { "null" } else { "\"$turn\"" }
+    let waiting = if queued.is_empty() { "[]" } else { "[{\"deliveryId\":\"d-$id\",\"text\":\"$queued\",\"createdAt\":\"c\"}]" }
+    "{\"id\":\"$id\",\"agentId\":\"a1\",\"threadId\":\"th-$id\",\"origin\":\"user\",\"title\":\"Title $id\",\"state\":\"$state\",\"outcome\":null,\"hold\":null,\"activeTurnId\":$active,\"queuedMessages\":$waiting,\"updatedAt\":\"u-$state\"}"
+}
+
+priv fn thread_list_json(tasks: Vec<str>) -> str {
+    "{\"agentId\":\"a1\",\"tasks\":[${std.text.join(tasks, ",")}],\"limit\":4}"
+}
+
+priv fn threads_changed_event(tasks: Vec<str>) -> str {
+    "{\"type\":\"agent-tasks-changed\",\"snapshot\":${thread_list_json(tasks)}}"
+}
+
+priv fn thread_snapshot_json(revision: u64, turn: str, message: str, text: str) -> str {
+    let active = if turn.is_empty() { "null" } else { "\"$turn\"" }
+    "{\"agentId\":\"a1\",\"threadId\":\"th-k1\",\"activeTurnId\":$active,\"revision\":$revision,\"messages\":[{\"id\":\"$message\",\"author\":\"user\",\"text\":\"$text\"}]}"
+}
+
+priv fn thread_delta_event(task: str, revision: u64) -> str {
+    "{\"type\":\"agent-task-conversation-delta\",\"taskId\":\"$task\",\"agentId\":\"a1\",\"threadId\":\"th-$task\",\"turnId\":\"t1\",\"messageId\":\"m9\",\"delta\":\"more\",\"createdAt\":\"c\",\"revision\":$revision}"
+}
+
+/// A host with threads; agent a1 has an idle k1 and an archived k2.
+priv fn threaded_host() -> FakeHost {
+    let h = fake_host()
+    h.compatibility = THREADS_COMPAT.clone()
+    h.agents = THREAD_AGENTS.clone()
+    h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k1", "idle", "", ""), thread_task_json("k2", "closed", "", "")]))
+    h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[]}"#)
+    h.answers.insert(THREAD_READS.clone(), r#"{"reads":[]}"#)
+    h.answers.insert(TASK_READ.clone(), thread_snapshot_json(5, "", "m5", "hello"))
+    h
+}
+
+priv fn thread_requests(h: FakeHost, path: str) -> u64 {
+    count(h.requests, "POST $path")
+}
+
+/// The id of the latest request of this path.
+priv fn last_thread_request(h: FakeHost, path: str) -> str {
+    let id = ""
+    for i in 0..h.requests.len() {
+        if h.requests[i] == "POST $path" { id = h.ids[i].clone() }
+    }
+    id
+}
+
+priv fn listed_threads(h: FakeHost) -> Vec<obt_model.Thread> {
+    let out: Vec<obt_model.Thread> = []
+    for event in h.raw {
+        if event is .Threads(owner, list) && owner.owner_id == "a1" { out = list.clone() }
+    }
+    out
+}
+
+priv fn last_thread_unread(h: FakeHost) -> u64 {
+    let out: u64 = 999
+    for event in h.raw {
+        if event is .Agents(list) { out = list[0].thread_unread }
+    }
+    out
+}
+
+priv fn last_page_cursor(h: FakeHost) -> str {
+    let out = "<no page>"
+    for event in h.raw {
+        if event is .PageLoaded(page) { out = page.older_cursor.clone() }
+    }
+    out
+}
+
+priv fn open_thread_list(mut e: Engine, mut h: FakeHost)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    command(mut e, mut h, obt_model.Command.LoadThreads(main_chat("a1")))?
+}
+
+priv fn send_first_message(mut e: Engine, mut h: FakeHost, client_id: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    command(mut e, mut h, obt_model.Command.StartThread(main_chat("a1"), "hello", client_id.clone()))?
+}
+
+test "a host with threads says what it offers and gives the unread counts of all agents" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":2},{"taskId":"k2","unreadCount":1}]}]}"#)
+        let e = connected(mut h)?
+        assert count(h.events, "Supports true true true true true") == 1
+        assert thread_requests(h, THREAD_UNREAD) == 1 && last_thread_unread(h) == 3
+        // Lists are read for the agents that are needed, not for all of them.
+        assert thread_requests(h, TASK_LIST) == 0 && e.threads_due() == NEVER
+    }
+}
+
+test "the open threads of an agent are listed with their unread counts" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_READS.clone(), r#"{"reads":[{"taskId":"k1","unreadCount":4}]}"#)
+        h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":2}]}]}"#)
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        open_thread_list(mut e, mut h)?
+        assert body_of(h, "POST $TASK_LIST") == r#"{"agentId":"a1"}"#
+        let threads = listed_threads(h)
+        assert threads.len() == 1 && threads[0].id == "k1" && threads[0].host_thread_id == "th-k1" && threads[0].unread == 2
+        assert threads[0].title == "Title k1" && threads[0].state == obt_model.ThreadState.Idle && threads[0].turn_id == ""
+        // A change of the list may mean new messages, which the host does not announce by itself.
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k1", "queued", "", "")]))?
+        pass(mut e, mut h, 1000)?
+        assert thread_requests(h, THREAD_READS) == 1 && listed_threads(h)[0].unread == 4 && last_thread_unread(h) == 4
+        assert listed_threads(h)[0].state == obt_model.ThreadState.Queued
+    }
+}
+
+test "a first message sent twice makes one thread" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        send_first_message(mut e, mut h, "c1")?
+        send_first_message(mut e, mut h, "c2")?
+        assert thread_requests(h, TASK_START) == 1
+        assert body_of(h, "POST $TASK_START") == r#"{"agentId":"a1","text":"hello","clientMessageId":"c1"}"#
+        assert count(h.events, "SendFailed c2") == 1 && count_containing(h.events, "SendFailed c1") == 0
+
+        // The event about the new thread comes before the reply: nothing is said about its turn yet.
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k9", "running", "t9", ""), thread_task_json("k1", "idle", "", "")]))?
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k9", "running", "t10", ""), thread_task_json("k1", "idle", "", "")]))?
+        assert count_containing(h.events, "TurnStarted") == 0
+        respond(mut h, last_thread_request(h, TASK_START), thread_task_json("k9", "running", "t10", ""))?
+        pump(mut e, mut h)?
+        assert count(h.events, "ThreadStarted c1") == 1 && count(h.events, "Sent c1") == 1
+        assert listed_threads(h).len() == 2 && listed_threads(h)[0].id == "k9"
+        let started = ""
+        for event in h.raw {
+            if event is .ThreadStarted(_, chat, thread) { started = "${where_of(chat)} ${thread.host_thread_id}" }
+        }
+        assert started == "a1/k9 th-k9"
+        pass(mut e, mut h, 130000)?
+        assert count_containing(h.events, "SendFailed c1") == 0
+        // Now that it exists, the thread is like any other, and the next first message goes out.
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k9", "idle", "", ""), thread_task_json("k1", "idle", "", "")]))?
+        assert count(h.events, "TurnCompleted a1/k9") == 1
+        send_first_message(mut e, mut h, "c3")?
+        assert thread_requests(h, TASK_START) == 2
+    }
+}
+
+test "after a lost reply the list is checked and a queued message is recognised" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        forget_seen(mut h)
+        h.muted = ""
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k9", "queued", "", "hello"), thread_task_json("k1", "idle", "", "")]))
+        drop_and_return(mut e, mut h)?
+        assert thread_requests(h, TASK_START) == 0 && thread_requests(h, TASK_READ) == 0
+        assert count(h.events, "ThreadStarted c1") == 1 && count(h.events, "Sent c1") == 1
+        assert count_containing(h.events, "SendFailed") == 0 && e.threads_expiry() == NEVER
+    }
+}
+
+test "after a lost reply the new threads are read until the message is found" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        forget_seen(mut h)
+        h.muted = TASK_READ.clone()
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k9", "running", "t9", ""), thread_task_json("k8", "idle", "", ""), thread_task_json("k1", "idle", "", "")]))
+        drop_and_return(mut e, mut h)?
+        // One at a time; the older k1 is never looked at.
+        assert thread_requests(h, TASK_READ) == 1 && count_containing(h.events, "ThreadStarted") == 0
+        assert json_text(body_of(h, "POST $TASK_READ"), "taskId") == "k8"
+        respond(mut h, last_thread_request(h, TASK_READ), thread_snapshot_json(1, "", "m1", "something from the phone"))?
+        pump(mut e, mut h)?
+        assert thread_requests(h, TASK_READ) == 2
+        respond(mut h, last_thread_request(h, TASK_READ), thread_snapshot_json(1, "", "m1", "hello"))?
+        pump(mut e, mut h)?
+        assert count(h.events, "ThreadStarted c1") == 1 && count(h.events, "Sent c1") == 1
+        assert thread_requests(h, TASK_START) == 0 && count_containing(h.events, "SendFailed") == 0
+    }
+}
+
+test "a first message that cannot be found is reported once and not sent again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        // No reply on a live connection: after the request's deadline the list is read.
+        pass(mut e, mut h, 65000)?
+        assert thread_requests(h, TASK_START) == 1 && thread_requests(h, TASK_LIST) == 1
+        assert count(h.events, "SendFailed c1") == 1
+        pass(mut e, mut h, 130000)?
+        drop_and_return(mut e, mut h)?
+        assert thread_requests(h, TASK_START) == 1 && count(h.events, "SendFailed c1") == 1
+    }
+}
+
+test "without a list from before it is read ahead of the first message" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        assert h.requests[0] == "POST $TASK_LIST" && h.requests[1] == "POST $TASK_START"
+        h.muted = ""
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k9", "queued", "", "hello"), thread_task_json("k1", "idle", "", "")]))
+        drop_and_return(mut e, mut h)?
+        assert count(h.events, "ThreadStarted c1") == 1
+    }
+}
+
+test "a refused first message is reported with the reason and nothing is checked" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.refused.insert(TASK_START.clone(), 409)
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        send_first_message(mut e, mut h, "c1")?
+        pass(mut e, mut h, 1000)?
+        assert count(h.events, "SendFailed c1") == 1 && thread_requests(h, TASK_LIST) == 0
+        let why = ""
+        for event in h.raw {
+            if event is .SendFailed(_, reason) { why = reason.clone() }
+        }
+        assert why == "refused here"
+    }
+}
+
+test "a first message is given up while offline and when the server is left" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        h.muted = TASK_START.clone()
+        send_first_message(mut e, mut h, "c1")?
+        command(mut e, mut h, obt_model.Command.SelectServer(OTHER_HOST, 2))?
+        assert count(h.events, "SendFailed c1") == 1 && e.threads_expiry() == NEVER
+
+        pass(mut e, mut h, 0)?
+        send_first_message(mut e, mut h, "c2")?
+        http.ClientStubCtrl.clear_routes()
+        e.socket_failed("the connection broke", 0)
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 115000)?
+        assert count_containing(h.events, "SendFailed c2") == 0
+        pass(mut e, mut h, 10000)?
+        assert count(h.events, "SendFailed c2") == 1
+        send_first_message(mut e, mut h, "c3")?
+        assert count(h.events, "SendFailed c3") == 1
+    }
+}
+
+test "the thread on screen has its history, older pages and live text" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_OLDER.clone(), "{\"conversation\":${thread_snapshot_json(0, "", "m1", "earlier")},\"hasOlder\":false}")
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_READ.clone()
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        // Text that comes before the history has nothing to continue.
+        host_event(mut e, mut h, thread_delta_event("k1", 4))?
+        assert count_containing(h.events, "TextDelta") == 0
+        respond(mut h, last_thread_request(h, TASK_READ), thread_snapshot_json(5, "", "m5", "hello"))?
+        pump(mut e, mut h)?
+        h.muted = ""
+        assert body_of(h, "POST $TASK_READ") == r#"{"agentId":"a1","taskId":"k1"}"#
+        assert count(h.events, "PageLoaded a1/k1") == 1 && last_page_cursor(h) == "m5"
+
+        command(mut e, mut h, obt_model.Command.LoadOlder(side_thread_chat("a1", "k1"), "m5"))?
+        assert body_of(h, "POST $THREAD_OLDER") == r#"{"agentId":"a1","taskId":"k1","beforeMessageId":"m5","limit":50}"#
+        assert count(h.events, "OlderPage a1/k1 1") == 1 && last_page_cursor(h) == ""
+
+        host_event(mut e, mut h, thread_delta_event("k1", 6))?
+        host_event(mut e, mut h, thread_delta_event("k1", 6))?
+        host_event(mut e, mut h, thread_delta_event("k2", 9))?
+        assert count(h.events, "TextDelta a1/k1") == 1 && count_containing(h.events, "TextDelta") == 1
+
+        let newer = "{\"type\":\"agent-task-conversation\",\"taskId\":\"k1\",\"snapshot\":${thread_snapshot_json(7, "", "m5", "hello")}}"
+        let stale = "{\"type\":\"agent-task-conversation\",\"taskId\":\"k1\",\"snapshot\":${thread_snapshot_json(4, "", "m5", "old")}}"
+        forget_seen(mut h)
+        host_event(mut e, mut h, newer)?
+        host_event(mut e, mut h, stale)?
+        assert count(h.events, "PageLoaded a1/k1") == 1
+
+        // Back in the main chat the thread's traffic is dropped.
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        forget_seen(mut h)
+        host_event(mut e, mut h, thread_delta_event("k1", 8))?
+        host_event(mut e, mut h, newer)?
+        assert h.events.len() == 0
+    }
+}
+
+test "lost events make the lists and the thread on screen be read again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        forget_seen(mut h)
+        h.sequence = 40
+        host_send(mut h, CHANNEL_EVENTS, r#"{"version":2,"type":"event-reset","nextSequence":41}"#)?
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 0)?
+        assert thread_requests(h, TASK_LIST) == 1 && thread_requests(h, TASK_READ) == 1 && thread_requests(h, THREAD_UNREAD) == 1
+
+        forget_seen(mut h)
+        drop_and_return(mut e, mut h)?
+        assert thread_requests(h, TASK_LIST) == 1 && thread_requests(h, TASK_READ) == 1 && count(h.events, "PageLoaded a1/k1") == 1
+    }
+}
+
+test "a turn of a side thread starts and ends with the list" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        forget_seen(mut h)
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k1", "running", "t1", "")]))?
+        assert count(h.events, "TurnStarted a1/k1") == 1 && listed_threads(h)[0].turn_id == "t1"
+        let failed = thread_task_json("k1", "idle", "", "").replace("\"outcome\":null", "\"outcome\":\"failed\"")
+        host_event(mut e, mut h, threads_changed_event([failed]))?
+        let status = ""
+        for event in h.raw {
+            if event is .TurnCompleted(_, how) { status = how.clone() }
+        }
+        assert status == "failed" && listed_threads(h)[0].outcome == obt_model.Outcome.Failed
+        // A snapshot too big for the host to send would leave the end of the answer missing.
+        assert thread_requests(h, TASK_READ) == 1
+    }
+}
+
+priv fn running_steps_event(thread: str, turn: str, detail: str) -> str {
+    "{\"type\":\"running-turn-steps\",\"agentId\":\"a1\",\"threadId\":\"$thread\",\"turnId\":\"$turn\",\"steps\":[{\"callId\":\"c-$turn\",\"detail\":\"$detail\"}]}"
+}
+
+test "running steps of a side thread stay out of the main chat" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(TASK_READ.clone(), thread_snapshot_json(5, "t1", "m5", "hello"))
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        // Neither a thread nobody listed nor a listed one belongs to the main chat.
+        host_event(mut e, mut h, running_steps_event("th-k1", "t1", "make"))?
+        open_thread_list(mut e, mut h)?
+        host_event(mut e, mut h, running_steps_event("th-k1", "t1", "make"))?
+        assert count_containing(h.events, "TurnSteps") == 0
+        host_event(mut e, mut h, running_steps_event("th-main", "t0", "ls"))?
+        assert count(h.events, "TurnSteps a1 ls") == 1
+
+        // Opening the thread shows what was kept for its turn.
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        assert count(h.events, "TurnSteps a1/k1 make") == 1
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"agent-task-step","taskId":"k1","agentId":"a1","threadId":"th-k1","turnId":"t1","step":1,"detail":"make test","callId":"c2"}"#)?
+        assert count(h.events, "TurnSteps a1/k1 make|make test") == 1 && count(h.events, "TurnProgress a1/k1 make test") == 1
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"agent-task-step","taskId":"k7","agentId":"a1","threadId":"th-k7","turnId":"t7","step":0,"detail":"pwd"}"#)?
+        assert h.events.len() == 0
+    }
+}
+
+test "running steps of another thread stay out of the main chat on a host without threads" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.agents = THREAD_AGENTS.clone()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        host_event(mut e, mut h, running_steps_event("th-channel-work", "t1", "make"))?
+        assert count_containing(h.events, "TurnSteps") == 0
+        host_event(mut e, mut h, running_steps_event("th-main", "t0", "ls"))?
+        assert count(h.events, "TurnSteps a1 ls") == 1
+    }
+}
+
+test "a message to a side thread is sent once, also across a reconnect" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_SEND.clone()
+        command(mut e, mut h, obt_model.Command.Send(side_thread_chat("a1", "k1"), "again", "c1"))?
+        assert body_of(h, "POST $TASK_SEND") == r#"{"agentId":"a1","taskId":"k1","text":"again","clientMessageId":"c1"}"#
+        h.muted = ""
+        drop_and_return(mut e, mut h)?
+        assert thread_requests(h, TASK_SEND) == 2 && count(h.events, "Sent c1") == 1 && count_containing(h.events, "SendFailed") == 0
+        h.refused.insert(TASK_SEND.clone(), 409)
+        command(mut e, mut h, obt_model.Command.Send(side_thread_chat("a1", "k2"), "to the archive", "c2"))?
+        assert count(h.events, "SendFailed c2") == 1
+    }
+}
+
+test "the queue of a thread follows the list and a queued message is cancelled" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k1", "queued", "", "later")]))
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        let queued = ""
+        for event in h.raw {
+            if event is .Queue(chat, items) && items.len() > 0 { queued = "${where_of(chat)} ${items[0].id} ${items[0].text} ${items[0].status}" }
+        }
+        assert queued == "a1/k1 d-k1 later queued"
+        command(mut e, mut h, obt_model.Command.CancelQueued(side_thread_chat("a1", "k1"), "d-k1"))?
+        assert body_of(h, "POST /v1/agents/a1/queue/cancel") == r#"{"deliveryId":"d-k1"}"#
+        forget_seen(mut h)
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k1", "idle", "", "")]))?
+        let left: u64 = 9
+        for event in h.raw {
+            if event is .Queue(_, items) { left = items.len() }
+        }
+        assert left == 0
+    }
+}
+
+test "a thread is stopped, renamed, archived and restored" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k1", "running", "t1", ""), thread_task_json("k3", "idle", "", "")]))
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        let running = side_thread_chat("a1", "k1")
+        let idle = side_thread_chat("a1", "k3")
+        command(mut e, mut h, obt_model.Command.Interrupt(running.clone()))?
+        assert body_of(h, "POST /v1/agent-tasks/stop") == r#"{"agentId":"a1","taskId":"k1"}"#
+        command(mut e, mut h, obt_model.Command.ArchiveThread(running.clone()))?
+        assert thread_requests(h, "/v1/agent-tasks/close") == 0 && count(h.events, "ThreadFailed a1/k1 stop the thread first") == 1
+        command(mut e, mut h, obt_model.Command.ArchiveThread(idle.clone()))?
+        assert body_of(h, "POST /v1/agent-tasks/close") == r#"{"agentId":"a1","taskId":"k3"}"#
+        command(mut e, mut h, obt_model.Command.RestoreThread(idle.clone()))?
+        assert body_of(h, "POST /v1/agent-tasks/reopen") == r#"{"agentId":"a1","taskId":"k3"}"#
+        command(mut e, mut h, obt_model.Command.RenameThread(idle.clone(), "  New\nname  "))?
+        assert body_of(h, "POST /v1/agent-threads/rename") == r#"{"agentId":"a1","taskId":"k3","title":"New name"}"#
+        let long = ""
+        for _ in 0..61 { long.push("🎉") }
+        command(mut e, mut h, obt_model.Command.RenameThread(idle.clone(), long))?
+        command(mut e, mut h, obt_model.Command.RenameThread(idle.clone(), "   "))?
+        assert thread_requests(h, "/v1/agent-threads/rename") == 1
+        assert count_containing(h.events, "ThreadFailed a1/k3 a title") == 2 && count_containing(h.events, "Failure ") == 0
+
+        h.refused.insert("/v1/agent-tasks/reopen", 409)
+        command(mut e, mut h, obt_model.Command.RestoreThread(idle.clone()))?
+        assert count(h.events, "ThreadFailed a1/k3 refused here") == 1
+    }
+}
+
+test "archived threads come in pages and are read again after a restore" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_ARCHIVE.clone(), "{\"tasks\":[${thread_task_json("k2", "closed", "", "")}],\"hasMore\":true}")
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.LoadArchived(main_chat("a1"), "", ""))?
+        assert body_of(h, "POST $THREAD_ARCHIVE") == r#"{"agentId":"a1","before":null}"#
+        assert count(h.events, "ArchivedThreads a1 1 false") == 1
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.LoadArchived(main_chat("a1"), "u-closed", "th-k2"))?
+        assert body_of(h, "POST $THREAD_ARCHIVE") == r#"{"agentId":"a1","before":{"updatedAt":"u-closed","threadId":"th-k2"}}"#
+        assert count(h.events, "ArchivedThreads a1 1 true") == 1
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.RestoreThread(side_thread_chat("a1", "k2")))?
+        assert thread_requests(h, THREAD_ARCHIVE) == 1 && count(h.events, "ArchivedThreads a1 1 false") == 1
+    }
+}
+
+test "an older host that refuses the archive and the count of all agents loses only those" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.refused.insert(THREAD_UNREAD.clone(), 404)
+        h.refused.insert(THREAD_ARCHIVE.clone(), 400)
+        h.answers.insert(THREAD_READS.clone(), r#"{"reads":[{"taskId":"k1","unreadCount":2}]}"#)
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        pass(mut e, mut h, 1000)?
+        // The counts are then read for each listed agent.
+        assert thread_requests(h, THREAD_READS) == 1 && last_thread_unread(h) == 2
+        assert count_containing(h.events, "Failure ") == 0
+
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.LoadArchived(main_chat("a1"), "", ""))?
+        assert count(h.events, "Supports true true false true true") == 1
+        assert count(h.events, "ArchivedThreads a1 0 false") == 1
+        command(mut e, mut h, obt_model.Command.LoadArchived(main_chat("a1"), "", ""))?
+        assert thread_requests(h, THREAD_ARCHIVE) == 1
+
+        forget_seen(mut h)
+        drop_and_return(mut e, mut h)?
+        assert thread_requests(h, THREAD_UNREAD) == 0 && count(h.events, "Supports true true false true true") == 1
+    }
+}
+
+test "reading a thread clears its count, and a burst of changed marks is read once" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":3}]}]}"#)
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.MarkRead(side_thread_chat("a1", "k1"), "m5"))?
+        assert body_of(h, "POST /v1/agent-threads/read") == r#"{"agentId":"a1","taskId":"k1","throughMessageId":"m5"}"#
+        assert last_thread_unread(h) == 0 && listed_threads(h)[0].unread == 0
+        for _ in 0..5 { host_event(mut e, mut h, r#"{"type":"agent-thread-reads-changed","agentId":"a1"}"#)? }
+        assert thread_requests(h, THREAD_READS) == 0
+        pass(mut e, mut h, 1000)?
+        assert thread_requests(h, THREAD_READS) == 1
+    }
+}
+
+test "questions and approvals of a thread move to it once the list is read" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        h.muted = TASK_LIST.clone()
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-k1","requestId":"p","questions":[]}"#)?
+        host_event(mut e, mut h, r#"{"type":"approval","approval":{"agentId":"a1","threadId":"th-k1","requestId":9}}"#)?
+        assert count(h.events, "PromptAsked \"p\" in a1/host:th-k1") == 1
+        pass(mut e, mut h, 0)?
+        assert thread_requests(h, TASK_LIST) >= 1
+        respond(mut h, last_thread_request(h, TASK_LIST), thread_list_json([thread_task_json("k1", "running", "t1", "")]))?
+        pump(mut e, mut h)?
+        assert count(h.events, "PromptAsked \"p\" in a1/k1") == 1 && count(h.events, "ApprovalAsked 9 in a1/k1") == 1
+        forget_seen(mut h)
+        // Asked in a thread that is listed: placed right away.
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-k1","requestId":"q","questions":[]}"#)?
+        host_event(mut e, mut h, r#"{"type":"agent-input-resolved","agentId":"a1","requestId":9}"#)?
+        assert count(h.events, "PromptAsked \"q\" in a1/k1") == 1 && count(h.events, "InputResolved 9 in a1/k1") == 1
+    }
+}
+
+test "a host without threads is asked nothing about them" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.agents = THREAD_AGENTS.clone()
+        let e = connected(mut h)?
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-x","requestId":"p","questions":[]}"#)?
+        host_event(mut e, mut h, threads_changed_event([thread_task_json("k1", "running", "t1", "")]))?
+        host_event(mut e, mut h, thread_delta_event("k1", 1))?
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        send_first_message(mut e, mut h, "c1")?
+        pass(mut e, mut h, 5000)?
+        assert count_containing(h.requests, "agent-task") == 0 && count_containing(h.requests, "agent-thread") == 0
+        assert count_containing(h.events, "Threads") == 0 && count_containing(h.events, "TurnStarted") == 0
+        assert count(h.events, "SendFailed c1") == 1 && e.threads_due() == NEVER
+    }
+}
