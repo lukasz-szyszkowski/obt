@@ -226,6 +226,7 @@ priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
         .CodeSent(_) => "CodeSent",
         .LoggedIn(_) => "LoggedIn",
         .LoggedOut => "LoggedOut",
+        .SessionExpired => "SessionExpired",
         .Servers(_) => "Servers",
         .ServerChanged(_) => "ServerChanged",
         .Connecting(_) => "Connecting",
@@ -563,7 +564,7 @@ test "an expired account session signs out and stops retrying" {
         e.socket_failed("the connection broke", 0)
         pump(mut e, mut h)?
         let _ = retry(mut e, mut h)?
-        assert count(h.events, "LoggedOut") == 1
+        assert count(h.events, "SessionExpired") == 1
         assert count(h.events, "SendFailed client-1") == 1
         assert load(TEST_DIR, "session") is .None
         assert e.phase == Phase.Idle && e.next_deadline() == NEVER
@@ -581,7 +582,7 @@ test "a session that has expired before start signs out" {
         let e = Engine.new(TEST_DIR)
         e.start()
         pump(mut e, mut h)?
-        assert count(h.events, "LoggedOut") == 1 && count_containing(h.events, "Offline") == 0
+        assert count(h.events, "SessionExpired") == 1 && count_containing(h.events, "Offline") == 0
         assert load(TEST_DIR, "session") is .None && e.next_deadline() == NEVER
     }
 }
@@ -895,7 +896,7 @@ test "trouble with the service never drops the saved session" {
             let e = Engine.new(TEST_DIR)
             e.start()
             pump(mut e, mut h)?
-            assert count(h.events, "LoggedOut") == 0 && count_containing(h.events, "Offline") == 1
+            assert count(h.events, "SessionExpired") == 0 && count_containing(h.events, "Offline") == 1
             assert load(TEST_DIR, "session") is .Some(_)
             assert e.next_deadline() != NEVER
         }
@@ -914,7 +915,7 @@ test "a refusal for a new relay session alone does not sign out" {
         e.start()
         command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
-        assert count(h.events, "LoggedOut") == 0 && count_containing(h.events, "Offline") == 1
+        assert count(h.events, "SessionExpired") == 0 && count_containing(h.events, "Offline") == 1
         assert load(TEST_DIR, "session") is .Some(_)
         // The same refusal, confirmed by the service, does sign out.
         http.ClientStubCtrl.clear_routes()
@@ -922,7 +923,7 @@ test "a refusal for a new relay session alone does not sign out" {
         http.ClientStubCtrl.on_post("/v2/remote/sessions/", 401u16, REJECTED)
         http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
         let _ = retry(mut e, mut h)?
-        assert count(h.events, "LoggedOut") == 1 && load(TEST_DIR, "session") is .None
+        assert count(h.events, "SessionExpired") == 1 && load(TEST_DIR, "session") is .None
     }
 }
 
@@ -937,7 +938,7 @@ test "a rejected session leaves a pending code and a newer sign-in alone" {
         let e = Engine.new(TEST_DIR)
         e.start()
         pump(mut e, mut h)?
-        assert count(h.events, "LoggedOut") == 1
+        assert count(h.events, "SessionExpired") == 1
         assert load(TEST_DIR, "session") is .None && load(TEST_DIR, "challenge") is .Some(_)
 
         // Another process signs in while this one still holds the old token.
@@ -1202,5 +1203,39 @@ test "the state file is read at start, written on request and erased at sign-out
         assert load_state(TEST_DIR) == r#"{"v":2}"#
         command(mut e, mut h, obt_model.Command.Logout)?
         assert load_state(TEST_DIR) == ""
+        // A save that was already on its way does not bring the file back.
+        command(mut e, mut h, obt_model.Command.SaveState(r#"{"v":3}"#))?
+        assert load_state(TEST_DIR) == ""
+    }
+}
+
+test "commands of threads, channels and folders keep the network loop going" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        let side = obt_model.ChatRef { owner_id: "a1", thread_id: "t1", ..main_chat("a1") }
+        let channel = obt_model.ChatRef.channel("c1")
+        let orders: Vec<obt_model.Command> = [
+            obt_model.Command.LoadThreads(main_chat("a1")), obt_model.Command.OpenChat(side),
+            obt_model.Command.OpenChat(channel), obt_model.Command.Send(channel, "hello", "client-7"),
+            obt_model.Command.MarkAllRead([channel]), obt_model.Command.CreateFolder("Work", ""),
+            obt_model.Command.PlaceChat(main_chat("a1"), "", ""), obt_model.Command.SetPins(obt_model.PinSet { top: [], in_folder: [] }),
+        ]
+        for i in 0..orders.len() {
+            assert !(route_of(orders[i]) is .Engine)
+            assert e.command(orders[i])
+        }
+        assert !e.command(obt_model.Command.Quit)
+    }
+}
+
+test "leaving a channel for a thread stops reading the channel" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(obt_model.ChatRef.channel("c1")))?
+        assert e.channels.open == obt_model.ChatRef.channel("c1")
+        command(mut e, mut h, obt_model.Command.OpenChat(obt_model.ChatRef { owner_id: "a1", thread_id: "t1", ..main_chat("a1") }))?
+        assert e.channels.open.owner_id.is_empty()
     }
 }

@@ -30,6 +30,7 @@ priv fn brief(ev: obt_model.Event) -> str {
         .ArchivedThreads(page) => "archived ${page.threads.len()} ${page.has_more}",
         .Servers(list) => "servers ${list.len()}",
         .LoggedOut => "logged-out",
+        .SessionExpired => "session-expired",
         .Fatal(_) => "fatal",
         _ => "",
     }

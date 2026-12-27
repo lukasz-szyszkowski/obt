@@ -125,6 +125,8 @@ pub struct Engine {
     pub actions: Vec<Action>
     account: Option<Account>
     dir: str
+    /// From sign-out until the next sign-in the state file stays erased.
+    state_erased: bool
     hosts: Vec<Host>
     server: str
     /// From the last `SelectServer`; every event carries it.
@@ -166,6 +168,7 @@ pub fn Engine.new(dir: str) -> Engine {
         actions: [],
         account: .None,
         dir: dir.clone(),
+        state_erased: false,
         hosts: [],
         server: "",
         epoch: 0,
@@ -229,6 +232,7 @@ pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.R
     let email: Option<str> = if e.account is .Some(a) { Option.Some(a.email.clone()) } else { Option.None }
     match email {
         .Some(address) => {
+            e.state_erased = false
             e.emit(obt_model.Event.LoggedIn(address))
             e.list_servers()
         },
@@ -236,21 +240,22 @@ pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.R
     }
 }
 
-fn Engine.logged_out(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+/// Drops the account and its server. The caller says whether it was signed out or ran out.
+fn Engine.forget_account(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Fs } {
     if e.account is .Some(account) { account.forget_rejected() }
     e.account = .None
     e.forget_server()
     e.hosts = []
     e.server = ""
     e.retry_at_ms = NEVER
-    e.emit(obt_model.Event.LoggedOut)
 }
 
 /// Account service error: a session confirmed as over signs out, anything else waits for a retry.
 fn Engine.account_failed(mut e: Engine, error: ApiError)
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if error.code == SESSION_REVOKED {
-        e.logged_out()
+        e.forget_account()
+        e.emit(obt_model.Event.SessionExpired)
         return
     }
     if error.status == 429 { e.wait_at_least_ms = 60000 }
@@ -317,6 +322,7 @@ fn Engine.verify_code(mut e: Engine, email: str, code: str)
         .Ok(account) => {
             let address = account.email.clone()
             e.account = .Some(account.clone())
+            e.state_erased = false
             e.emit(obt_model.Event.LoggedIn(address))
             e.list_servers()
         },
@@ -1163,16 +1169,18 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             // A side thread on screen: the main chat is no longer the one being followed.
             if command is .OpenChat(_) { e.open_agent = "" }
             e.threads_command(command)
-            return false
+            // The channel that was on screen is let go of as well.
+            if command is .OpenChat(_) { e.channels_command(command) }
+            return true
         },
         .Channels => {
             if command is .OpenChat(_) { e.open_agent = "" }
             e.channels_command(command)
-            return false
+            return true
         },
         .Layout => {
             e.layout_command(command)
-            return false
+            return true
         },
         .Engine => (),
     }
@@ -1183,8 +1191,11 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             // The relay session can only be ended while the account is still signed in.
             e.forget_server()
             if e.account is .Some(account) { account.sign_out() }
-            e.logged_out()
+            e.forget_account()
+            // A save the interface asked for before it heard of the sign-out must not bring the file back.
+            e.state_erased = true
             erase_state(e.dir)
+            e.emit(obt_model.Event.LoggedOut)
         },
         .SelectServer(id, epoch) => {
             // Leaving a server reports its unfinished sends as failed, so none of them reaches the next one.
@@ -1257,6 +1268,7 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
         .StopTask(_, _) | .MarkAllRead(_) | .CreateFolder(_, _) | .RenameFolder(_, _) | .DeleteFolder(_) => (),
         .MoveFolder(_, _, _) | .PlaceChat(_, _, _) | .SetPins(_) => (),
         .SaveState(content) => {
+            if e.state_erased { return true }
             try { save_state(e.dir, content)? } catch { LinkError { why } => e.emit(obt_model.Event.Failure(why.clone())) }
         },
         .AnswerPrompt(request_id, answers) => {

@@ -25,6 +25,7 @@ fn kind_of(event: obt_model.Event) -> str {
         .CodeSent(_) => "CodeSent",
         .LoggedIn(_) => "LoggedIn",
         .LoggedOut => "LoggedOut",
+        .SessionExpired => "SessionExpired",
         .Servers(_) => "Servers",
         .ServerChanged(_) => "ServerChanged",
         .Connecting(_) => "Connecting",
@@ -181,7 +182,7 @@ fn drive(
                 say("code sent to ${email}; finish with: probe verify CODE")
                 return 0u8
             },
-            .LoggedOut => {
+            .LoggedOut | .SessionExpired => {
                 // A stale session does not stop a new login: the code request is already queued.
                 if !logging_in {
                     say("the account session is no longer valid; run: probe login EMAIL")

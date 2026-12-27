@@ -378,7 +378,10 @@ pub enum Event {
     NeedEmail
     CodeSent(str)
     LoggedIn(str)
+    // The user signed out; nothing of the account is kept.
     LoggedOut
+    // The account service no longer accepts the session. Drafts and the last place stay.
+    SessionExpired
     Servers(Vec<Server>)
     // One entry of the list changed.
     ServerChanged(Server)
@@ -443,6 +446,7 @@ pub fn Event.server_bound(e: Event) -> bool {
         .CodeSent(_) => false,
         .LoggedIn(_) => false,
         .LoggedOut => false,
+        .SessionExpired => false,
         .Servers(_) => false,
         .ServerChanged(_) => false,
         .StateLoaded(_) => false,
