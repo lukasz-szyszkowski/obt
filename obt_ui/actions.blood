@@ -1,6 +1,7 @@
 namespace obt_ui
 
-// Everything the user can ask for, and the keys that ask for it.
+// The registry of actions: what each one is called, which keys ask for it and when it is offered.
+// The keys, the footer, the help, the menu and the palette all read it.
 
 @derive(Eq)
 pub enum Act {
@@ -71,53 +72,592 @@ pub enum Act {
     Quit
 }
 
-/// One entry of the list of actions, for the palette and the help.
+/// One action as it stands now.
 pub struct Spec {
     pub act: Act
+    // Stable name, for the list of recent choices.
+    pub id: str
+    // Name in the palette: says what it would act on.
     pub title: str
+    // Name in the menu of a thing and in the help.
+    pub label: str
+    // Word in the footer.
+    pub short: str
     // More words the palette searches.
     pub words: str
-    // "" when no key is bound.
+    // "" when no key works from the message box.
     pub keys: str
 }
 
-priv fn spec(move act: Act, title: str, words: str, keys: str) -> Spec {
-    Spec { act, title: title.clone(), words: words.clone(), keys: keys.clone() }
+/// One hint of the footer.
+pub struct Hint {
+    pub keys: str
+    pub short: str
+    // What a click on it does.
+    pub act: Option<Act>
 }
 
-pub fn App.actions(app: App) -> Vec<Spec> {
+/// Where a key works. Two rows of the key table collide only in the same place, or when one of
+/// them works anywhere. `Offline` and `Undo` come and go and take the key while they last.
+@derive(Copy, Eq)
+enum KeyPlace { Anywhere, Offline, Undo, Message, Card, Question, List, Queue }
+
+@derive(Copy, Eq)
+struct Chord {
+    code: u32
+    mods: u8
+}
+
+/// A row of the key table.
+struct KeyRow {
+    place: KeyPlace
+    // As shown to the user.
+    label: str
+    chords: Vec<Chord>
+    act: Option<Act>
+    // `key_act` answers it; the other keys are read by the part of the screen they belong to.
+    global: bool
+    // What the help says when there is no action.
+    text: str
+}
+
+priv fn bare(code: u32) -> Chord {
+    Chord { code, mods: 0 }
+}
+
+priv fn with_ctrl(letter: u32) -> Chord {
+    Chord { code: letter, mods: terminal.MOD_CTRL }
+}
+
+priv fn with_alt(code: u32) -> Chord {
+    Chord { code, mods: terminal.MOD_ALT }
+}
+
+priv fn with_shift(code: u32) -> Chord {
+    Chord { code, mods: terminal.MOD_SHIFT }
+}
+
+fn Chord.fits(c: Chord, k: Key) -> bool {
+    let held = k.mods & (terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER)
+    let code = if c.mods != 0 && k.code >= 'A' && k.code <= 'Z' { k.code | 32 } else { k.code }
+    code == c.code && held == c.mods
+}
+
+/// A key `key_act` answers.
+priv fn bound(place: KeyPlace, label: str, move chords: Vec<Chord>, move act: Act) -> KeyRow {
+    KeyRow { place, label: label.clone(), chords, act: .Some(act), global: true, text: "" }
+}
+
+/// An action whose key is read elsewhere.
+priv fn shown(place: KeyPlace, label: str, move chords: Vec<Chord>, move act: Act) -> KeyRow {
+    KeyRow { place, label: label.clone(), chords, act: .Some(act), global: false, text: "" }
+}
+
+/// A key that edits or moves and is no action of the registry.
+priv fn other(place: KeyPlace, label: str, move chords: Vec<Chord>, text: str) -> KeyRow {
+    KeyRow { place, label: label.clone(), chords, act: .None, global: false, text: text.clone() }
+}
+
+/// Every key of the program. The order is the order of the help.
+fn key_table() -> Vec<KeyRow> {
+    let digits: Vec<Chord> = [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)]
+    for d: u32 in '1'..='9' { digits.push(bare(d)) }
     [
-        spec(.Palette(.Agents), "Go to agent", "switch", "Ctrl+K"),
-        spec(.List, "Agent list", "sidebar", "Ctrl+L"),
-        spec(.PrevChat, "Previous agent", "up", "Alt+↑"),
-        spec(.NextChat, "Next agent", "down", "Alt+↓"),
-        spec(.Queue, "Message queue", "waiting messages", "Ctrl+O"),
-        spec(.Stop, "Interrupt the turn", "stop cancel", "Esc"),
-        spec(.Allow, "Allow", "approve yes", "Ctrl+Y"),
-        spec(.Deny, "Deny", "reject no", "Ctrl+N"),
-        spec(.ScrollStart, "Go to start of conversation", "top", "Home"),
-        spec(.ScrollEnd, "Go to end of conversation", "bottom", "End"),
-        spec(.Reconnect, "Reconnect", "connect again", "Ctrl+R"),
-        spec(.Help, "Help", "keys", "F1"),
-        spec(.Quit, "Quit", "exit", "Ctrl+C ×2"),
+        bound(.Anywhere, "Ctrl+P", [with_ctrl('p'), Chord { code: 'p', mods: terminal.MOD_SUPER }], .Palette(.All)),
+        bound(.Anywhere, "Ctrl+G", [with_ctrl('g')], .Palette(.Servers)),
+        bound(.Anywhere, "Ctrl+L", [with_ctrl('l')], .List),
+        // Ctrl+K and Ctrl+O still mean what they used to: later they edit the line and jump to
+        // the next waiting chat.
+        bound(.Anywhere, "Ctrl+K", [with_ctrl('k')], .Palette(.Agents)),
+        bound(.Anywhere, "Ctrl+O", [with_ctrl('o')], .Queue),
+        bound(.Anywhere, "Ctrl+T", [with_ctrl('t')], .NewThread),
+        bound(.Anywhere, "F2", [bare(terminal.KEY_F1 + 1)], .RenameThread),
+        bound(.Anywhere, "Alt+↑", [with_alt(terminal.KEY_UP)], .PrevChat),
+        bound(.Anywhere, "Alt+↓", [with_alt(terminal.KEY_DOWN)], .NextChat),
+        bound(.Anywhere, "F1", [bare(terminal.KEY_F1)], .Help),
+        bound(.Offline, "Ctrl+R", [with_ctrl('r')], .Reconnect),
+        bound(.Undo, "Ctrl+Z", [with_ctrl('z')], .Undo),
+        shown(.Anywhere, "Esc", [bare(terminal.KEY_ESCAPE)], .Stop),
+        shown(.Anywhere, "Ctrl+C ×2", [with_ctrl('c')], .Quit),
+        other(.Anywhere, "PgUp PgDn", [bare(terminal.KEY_PAGE_UP), bare(terminal.KEY_PAGE_DOWN)], "Scroll the chat or the card"),
+        other(.Anywhere, "Shift+↑ Shift+↓", [with_shift(terminal.KEY_UP), with_shift(terminal.KEY_DOWN)], "Scroll by a line"),
+        other(.Message, "Enter", [bare(terminal.KEY_ENTER)], "Send"),
+        other(.Message, "Alt+Enter, Ctrl+J", [with_alt(terminal.KEY_ENTER), with_ctrl('j')], "New line"),
+        other(.Message, "↑ ↓", [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)], "Earlier messages (empty box)"),
+        shown(.Message, "Home", [bare(terminal.KEY_HOME)], .ScrollStart),
+        shown(.Message, "End", [bare(terminal.KEY_END)], .ScrollEnd),
+        other(.Message, "Ctrl+A E U W", [with_ctrl('a'), with_ctrl('e'), with_ctrl('u'), with_ctrl('w')], "Edit the line"),
+        other(.Message, "Ctrl+Z", [with_ctrl('z')], "Undo typing"),
+        shown(.Message, "?", [bare('?')], .Help),
+        shown(.Card, "Ctrl+Y", [with_ctrl('y')], .Allow),
+        shown(.Card, "Ctrl+N", [with_ctrl('n')], .Deny),
+        other(.Question, "↑ ↓, 1–9", digits, "Choose an answer"),
+        other(.Question, "Space", [bare(' ')], "Mark one of several"),
+        other(.Question, "Enter", [bare(terminal.KEY_ENTER)], "Confirm the answer"),
+        other(.Question, "Tab", [bare(terminal.KEY_TAB)], "Question ⇄ message"),
+        other(.List, "↑ ↓", [bare(terminal.KEY_UP), bare(terminal.KEY_DOWN)], "Move"),
+        other(.List, "Enter", [bare(terminal.KEY_ENTER)], "Open"),
+        // The row is filled in by `key_act`.
+        bound(.List, "Alt+Enter", [with_alt(terminal.KEY_ENTER)], .Menu(.Folder(""))),
+        other(.Queue, "x, Delete", [bare('x'), bare(terminal.KEY_DELETE)], "Cancel the message"),
     ]
 }
 
-/// The action of a key that works the same wherever the focus is.
-pub fn App.key_act(app: App, k: Key) -> Option<Act> {
-    if k.code == terminal.KEY_F1 { return .Some(.Help) }
-    if k.ctrl('k') { return .Some(.Palette(.Agents)) }
-    if k.ctrl('l') { return .Some(.List) }
-    if k.ctrl('r') { return .Some(.Reconnect) }
-    if k.alt(terminal.KEY_UP) { return .Some(.PrevChat) }
-    if k.alt(terminal.KEY_DOWN) { return .Some(.NextChat) }
-    if k.ctrl('o') { return .Some(.Queue) }
+/// The key shown beside an action; "" when it has none that works from the message box.
+fn keys_of(act: Act) -> str {
+    for row in key_table() {
+        if row.place == .List { continue }
+        if row.act is .Some(a) && a == act { return row.label.clone() }
+    }
+    ""
+}
+
+// ---- what an action is about ----
+
+fn App.listed_channel(app: App, id: str) -> Option<u64> {
+    for i in 0..app.channels.len() {
+        if app.channels[i].id == id { return .Some(i) }
+    }
     .None
+}
+
+fn App.listed_thread(app: App, chat: obt_model.ChatRef) -> Option<obt_model.Thread> {
+    if chat.is_main() { return .None }
+    let listed = try { app.threads.get(chat.owner_key())? } catch { std.NotFound { .. } => return .None }
+    for t in listed {
+        if t.id == chat.thread_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Name of the agent or channel a conversation belongs to.
+fn App.owner_label(app: App, chat: obt_model.ChatRef) -> str {
+    if chat.is_agent() {
+        if app.agent_index(chat.owner_id) is .Some(a) { return app.agents[a].name.clone() }
+        return "agent"
+    }
+    if app.listed_channel(chat.owner_id) is .Some(c) { return "# ${app.channels[c].name}" }
+    "channel"
+}
+
+/// Name of a conversation: a thread has its title, a main conversation the name of its owner.
+fn App.chat_label(app: App, chat: obt_model.ChatRef) -> str {
+    if chat.is_main() { return app.owner_label(chat) }
+    if app.listed_thread(chat) is .Some(t) && !t.title.is_empty() { return t.title.clone() }
+    if chat.is_draft() { return "New thread" }
+    "Thread"
+}
+
+fn App.folder_name(app: App, id: str) -> str {
+    for f in app.folders.folders {
+        if f.id == id { return f.name.clone() }
+    }
+    "folder"
+}
+
+fn App.unread_of(app: App, chat: obt_model.ChatRef) -> u64 {
+    if !chat.is_main() {
+        return if app.listed_thread(chat) is .Some(t) { t.unread } else { 0 }
+    }
+    if chat.is_agent() {
+        return if app.agent_index(chat.owner_id) is .Some(a) { app.agents[a].unread } else { 0 }
+    }
+    if app.listed_channel(chat.owner_id) is .Some(c) { app.channels[c].unread } else { 0 }
+}
+
+/// Main conversations with something unread.
+fn App.unread_mains(app: App) -> Vec<obt_model.ChatRef> {
+    let out: Vec<obt_model.ChatRef> = []
+    for a in app.agents {
+        if a.unread > 0 { out.push(obt_model.ChatRef.main(a.id)) }
+    }
+    for c in app.channels {
+        if c.unread > 0 && !c.archived { out.push(obt_model.ChatRef.channel(c.id)) }
+    }
+    out
+}
+
+fn App.pinned(app: App, chat: obt_model.ChatRef) -> bool {
+    for p in app.pins.top {
+        if p == chat { return true }
+    }
+    false
+}
+
+/// Id of the last message the host has of a loaded conversation; "" when unknown.
+fn App.last_message(app: App, chat: obt_model.ChatRef) -> str {
+    let .Some(c) = app.chat_index(chat) else { return "" }
+    let i = app.chats[c].entries.len()
+    while i > 0 {
+        i -= 1
+        if !app.chats[c].entries[i].pending && !(app.chats[c].entries[i].msg.status is .Streaming) { return app.chats[c].entries[i].msg.id.clone() }
+    }
+    ""
+}
+
+/// A thread the host knows, so it can be renamed or archived.
+fn real_thread(chat: obt_model.ChatRef) -> bool {
+    !chat.is_main() && !chat.is_draft() && !chat.is_unknown()
+}
+
+fn App.has_reply(app: App, needle: str) -> bool {
+    let .Some(c) = app.chat_index(app.current) else { return false }
+    for e in app.chats[c].entries {
+        if (e.msg.author is .Assistant || e.msg.author is .Agent) && !e.msg.text.is_empty() && e.msg.text.contains(needle) { return true }
+    }
+    false
+}
+
+/// Whether the server and the account allow the action at all.
+fn App.permitted(app: App, act: Act) -> bool {
+    let f = app.features
+    match act {
+        .NewThread => f.threads && (app.current.is_agent() || f.channel_threads),
+        .RenameThread => f.rename,
+        .ArchiveThread => f.threads,
+        .RestoreThread(_) => f.threads,
+        .ShowArchived => f.archived,
+        .ToggleThreads(owner) => if owner.is_agent() { f.threads } else { f.channel_threads },
+        .MoreThreads(owner) => if owner.is_agent() { f.threads } else { f.channel_threads },
+        .Pin(_) => f.pins,
+        .Unpin(_) => f.pins,
+        .MoveToFolder(_) => f.folders && f.edit_folders,
+        .NewFolder(_) => f.folders && f.edit_folders,
+        .RenameFolder(_) => f.folders && f.edit_folders,
+        .Members => f.channels,
+        .StopTask(_) => f.channels,
+        .StopAll => f.channels,
+        .MarkRead(chat) => if !chat.is_main() { f.thread_reads } else if chat.is_agent() { true } else { f.channels },
+        _ => true,
+    }
+}
+
+/// Whether the action would do something right now.
+fn App.available(app: App, act: Act) -> bool {
+    if !app.permitted(act) { return false }
+    let here = !app.current.owner_id.is_empty()
+    match act {
+        .Palette(scope) => match scope {
+            .Servers => app.servers.len() > 0,
+            .Agents => app.agents.len() > 0,
+            .Channels => app.features.channels && app.channels.len() > 0,
+            .Threads => (app.features.threads || app.features.channel_threads) && app.threads.len() > 0,
+            _ => true,
+        },
+        .Menu(_) => here,
+        .NewThread => here,
+        .RenameThread => here && real_thread(app.current),
+        .ArchiveThread => here && real_thread(app.current),
+        .ShowArchived => here,
+        .MoveToFolder(chat) => here && !chat.owner_id.is_empty(),
+        .Pin(chat) => !chat.owner_id.is_empty() && !app.pinned(chat),
+        .Unpin(chat) => app.pinned(chat),
+        .MarkRead(chat) => app.unread_of(chat) > 0 && (chat.is_main() || !app.last_message(chat).is_empty()),
+        .MarkAllRead => app.unread_mains().len() > 0,
+        .Members => here && !app.current.is_agent(),
+        .StopTask(_) => here && !app.current.is_agent() && app.active_tasks(app.current).len() > 1,
+        .StopAll => here && !app.current.is_agent() && app.active_tasks(app.current).len() > 0,
+        .Stop => here && app.current.is_agent() && app.working(app.current),
+        .Queue => app.chat_index(app.current) is .Some(c) && app.chats[c].queue.len() > 0,
+        .NextWaiting => app.waiting().len() > 0,
+        .CopyReply => app.has_reply(""),
+        .CopyCode => app.has_reply("```"),
+        .Redo => app.chat_index(app.current) is .Some(c) && app.chats[c].draft.redo_len() > 0,
+        .ScrollStart => here,
+        .ScrollEnd => here,
+        .List => app.agents.len() > 0,
+        .PrevChat => app.agents.len() > 1,
+        .NextChat => app.agents.len() > 1,
+        .ToggleSidebar => app.layout.cols >= NARROW,
+        .WiderSidebar => app.sidebar_width(app.layout.cols) > 0,
+        .NarrowerSidebar => app.sidebar_width(app.layout.cols) > 0,
+        .Reconnect => app.link != .Online,
+        .SetTheme(mode) => app.theme.mode != mode,
+        .Undo => app.undo_live(),
+        _ => true,
+    }
+}
+
+/// Whether the action has to reach the host, so it cannot run without a connection.
+fn needs_host(act: Act) -> bool {
+    match act {
+        .MarkRead(_) => true,
+        .MarkAllRead => true,
+        .Pin(_) => true,
+        .Unpin(_) => true,
+        .MoveToFolder(_) => true,
+        .ShowArchived => true,
+        .RenameThread => true,
+        .ArchiveThread => true,
+        .Stop => true,
+        .StopAll => true,
+        .StopTask(_) => true,
+        _ => false,
+    }
+}
+
+/// The one place where an action gets its names.
+fn App.spec_of(app: App, move act: Act) -> Spec {
+    let (id, title, label, short, words): (str, str, str, str, str) = match act {
+        .Palette(scope) => match scope {
+            .All => ("commands", "Commands", "Commands: find anything", "commands", ""),
+            .Agents => ("go-agent", "Go to agent", "Go to agent", "agent", "switch"),
+            .Channels => ("go-channel", "Go to channel", "Go to channel", "channel", "switch"),
+            .Threads => ("go-thread", "Go to thread", "Go to thread", "thread", "switch"),
+            .Servers => ("servers", "Switch server", "Switch server", "servers", "vps server machine"),
+            .Actions => ("actions", "Find an action", "Find an action", "actions", ""),
+        },
+        .SelectServer(server) => {
+            let name = ""
+            for s in app.servers {
+                if s.id == server { name = s.name.clone() }
+            }
+            ("server:$server", name.clone(), name, "server", "server vps machine")
+        },
+        .OpenChat(chat) => ("open", app.chat_label(chat), "Open", "open", ""),
+        .ToggleThreads(owner) => {
+            let open = app.side.expanded.contains(owner.owner_key())
+            let word = if open { "Collapse threads" } else { "Expand threads" }
+            ("threads", "$word of ${app.owner_label(owner)}", word, "threads", "")
+        },
+        .MoreThreads(_) => ("more-threads", "Show all threads", "Show all threads", "threads", ""),
+        .ToggleFolder(folder) => {
+            let word = if app.side.collapsed.contains(folder) { "Open" } else { "Close" }
+            ("folder", "$word ${app.folder_name(folder)}", word, "folder", "")
+        },
+        .Menu(target) => {
+            let name = match target {
+                .Chat(chat) => app.chat_label(chat),
+                .Folder(folder) => app.folder_name(folder),
+            }
+            ("menu", "Actions for $name…", "Actions for a row", "actions", "menu")
+        },
+        .MarkRead(chat) => ("read", "Mark ${app.chat_label(chat)} as read", "Mark as read", "read", "unread"),
+        .MarkAllRead => ("read-all", "Mark everything as read", "Mark everything as read", "read all", "unread"),
+        .Pin(chat) => ("pin", "Pin ${app.chat_label(chat)}", "Pin", "pin", "favorite top"),
+        .Unpin(chat) => ("unpin", "Unpin ${app.chat_label(chat)}", "Unpin", "unpin", "favorite top"),
+        .MoveToFolder(chat) => ("move", "Move ${app.chat_label(chat)} to folder…", "Move to folder…", "move", "organize"),
+        .NewFolder(_) => ("new-folder", "New folder…", "New folder inside…", "new folder", ""),
+        .RenameFolder(folder) => ("rename-folder", "Rename folder ${app.folder_name(folder)}…", "Rename…", "rename", ""),
+        .Undo => ("undo", "Undo", "Undo a move or archive", "undo", ""),
+        .Members => ("members", "Show members", "Members", "members", "people agents"),
+        .StopTask(task) => {
+            let name = "one agent"
+            for t in app.active_tasks(app.current) {
+                if t.id == task && app.agent_index(t.agent_id) is .Some(a) { name = app.agents[a].name.clone() }
+            }
+            ("stop:$task", "Stop $name", "Stop", "stop", "interrupt cancel halt")
+        },
+        .StopAll => ("stop-all", "Stop all agents", "Stop all", "stop all", "interrupt cancel halt"),
+        .PickMention(_) => ("mention", "Mention", "Mention", "mention", ""),
+        .NewThread => ("new-thread", "New thread with ${app.owner_label(app.current)}", "New thread", "new thread", "topic"),
+        .RenameThread => ("rename", "Rename this thread", "Rename…", "rename", "title"),
+        .ArchiveThread => ("archive", "Archive this thread", "Archive", "archive", "close hide"),
+        .RestoreThread(_) => ("restore", "Restore thread", "Restore", "restore", "reopen"),
+        .ShowArchived => ("archived", "Show archived threads", "Show archived", "archived", "closed old"),
+        .NextWaiting => ("next-waiting", "Go to next waiting chat", "Next waiting chat", "next waiting", "approval question attention"),
+        .PrevChat => ("previous", "Previous agent", "Previous agent", "previous", "up"),
+        .NextChat => ("next", "Next agent", "Next agent", "next", "down"),
+        .List => ("list", "Chat list", "Chat list", "list", "sidebar agents folders"),
+        .ToggleSidebar => {
+            let word = if app.side.hidden { "Show sidebar" } else { "Hide sidebar" }
+            ("sidebar", word, "Show or hide sidebar", "sidebar", "list panel")
+        },
+        .WiderSidebar => ("wider", "Wider sidebar", "Wider sidebar", "wider", "list panel"),
+        .NarrowerSidebar => ("narrower", "Narrower sidebar", "Narrower sidebar", "narrower", "list panel"),
+        .Stop => ("stop", "Stop", "Stop", "stop", "interrupt cancel halt turn"),
+        .Queue => ("queue", "Show message queue", "Message queue", "queue", "waiting messages pending"),
+        .CancelQueued(_) => ("cancel-queued", "Cancel queued message", "Cancel message", "cancel", ""),
+        .Reconnect => ("reconnect", "Reconnect", "Reconnect", "reconnect", "connect retry"),
+        .ScrollStart => ("start", "Go to start of conversation", "Start of chat", "start", "top home"),
+        .ScrollEnd => ("end", "Go to end of conversation", "End of chat", "end", "bottom latest"),
+        .Expand(_) => ("expand", "Expand", "Expand", "expand", ""),
+        .CopyText(_) => ("copy-text", "Copy", "Copy", "copy", ""),
+        .CopyReply => ("copy-reply", "Copy last reply", "Copy last reply", "copy", "clipboard answer"),
+        .CopyCode => ("copy-code", "Copy last code block", "Copy last code block", "copy code", "clipboard"),
+        .CopyBlock(_, _) => ("copy-block", "Copy code", "Copy code", "copy code", ""),
+        .Allow => ("allow", "Allow", "Allow the command", "allow", ""),
+        .Deny => ("deny", "Deny", "Deny the command", "deny", ""),
+        .Choose(_) => ("choose", "Choose an answer", "Choose an answer", "choose", ""),
+        .SendAnswer => ("answer", "Send the answer", "Send the answer", "send", ""),
+        .Redo => ("redo", "Redo edit", "Redo edit", "redo", "typing"),
+        .ToggleMouse => {
+            let word = if app.mouse.on { "Turn mouse off" } else { "Turn mouse on" }
+            ("mouse", word, "Mouse on or off", "mouse", "mouse selection")
+        },
+        .SetTheme(mode) => {
+            let word = match mode {
+                .Auto => "auto",
+                .Dark => "dark",
+                .Light => "light",
+            }
+            ("theme-$word", "Theme: $word", "Theme: $word", "theme", "color appearance")
+        },
+        .Help => ("help", "Help", "Help", "help", "keys shortcuts"),
+        .SignOut => ("sign-out", "Sign out…", "Sign out", "sign out", "log out logout"),
+        .Quit => ("quit", "Quit", "Quit", "quit", "exit close"),
+    }
+    let keys = keys_of(act)
+    Spec { act, id, title, label, short, words, keys }
+}
+
+/// The actions that can be run now, in a fixed order. Allow and Deny are never among them: an
+/// approval is answered on its card only.
+pub fn App.actions(app: App) -> Vec<Spec> {
+    let root = app.current.root()
+    let all: Vec<Act> = [
+        .Palette(.Servers), .Palette(.Agents), .Palette(.Channels), .Palette(.Threads),
+        .Menu(.Chat(app.current.clone())),
+        .NewThread, .RenameThread, .ArchiveThread, .ShowArchived,
+        .MoveToFolder(root.clone()), .Pin(root.clone()), .Unpin(root.clone()),
+        .MarkRead(app.current.clone()), .MarkAllRead,
+        .Members,
+    ]
+    if !app.current.is_agent() {
+        for t in app.active_tasks(app.current) { all.push(.StopTask(t.id.clone())) }
+    }
+    let rest: Vec<Act> = [
+        .StopAll, .Stop, .Queue, .NextWaiting,
+        .CopyReply, .CopyCode, .Redo, .ScrollStart, .ScrollEnd,
+        .List, .PrevChat, .NextChat, .ToggleSidebar, .WiderSidebar, .NarrowerSidebar,
+        .ToggleMouse, .SetTheme(.Auto), .SetTheme(.Dark), .SetTheme(.Light),
+        .Reconnect, .Help, .SignOut, .Quit,
+    ]
+    all.append_move(move rest)
+    let out: Vec<Spec> = []
+    for act in all {
+        if app.available(act) { out.push(app.spec_of(act.clone())) }
+    }
+    out
+}
+
+// ---- keys ----
+
+/// The row of the list under its cursor, while the list has the keys.
+fn App.list_row(app: App) -> Option<ListRow> {
+    if app.panel != .Agents { return .None }
+    let rows = app.tree_rows()
+    if app.side.pick >= rows.len() { return .None }
+    .Some(rows[app.side.pick].clone())
+}
+
+/// F2: the selected row of the list, elsewhere the thread on screen.
+priv fn App.rename_act(app: App) -> Option<Act> {
+    let chat = app.current.clone()
+    if app.panel == .Agents {
+        let .Some(row) = app.list_row() else { return .None }
+        match row.target {
+            .Some(target) => match target {
+                .Folder(id) => return if app.permitted(.RenameFolder(id.clone())) { .Some(.RenameFolder(id.clone())) } else { .None },
+                .Chat(c) => chat = c.clone(),
+            },
+            .None => return .None,
+        }
+    }
+    if real_thread(chat) && app.permitted(.RenameThread) { .Some(.RenameThread) } else { .None }
+}
+
+/// The action of a key that works wherever the focus is, or in the list while it has the focus.
+pub fn App.key_act(app: App, k: Key) -> Option<Act> {
+    for row in key_table() {
+        if !row.global { continue }
+        let here = match row.place {
+            .Offline => app.link != .Online,
+            .Undo => app.undo_live(),
+            .List => app.panel == .Agents,
+            _ => true,
+        }
+        if !here { continue }
+        let hit = false
+        for c in row.chords {
+            if c.fits(k) { hit = true }
+        }
+        if !hit { continue }
+        let .Some(act) = row.act else { continue }
+        match act {
+            .Menu(_) => {
+                let .Some(under) = app.list_row() else { return .None }
+                return if under.target is .Some(target) { .Some(.Menu(target.clone())) } else { .None }
+            },
+            .RenameThread => return app.rename_act(),
+            .NewThread => return if app.permitted(.NewThread) { .Some(.NewThread) } else { .None },
+            _ => return .Some(act.clone()),
+        }
+    }
+    .None
+}
+
+// ---- footer ----
+
+priv fn App.hint_for(app: App, move act: Act, mut out: Vec<Hint>) {
+    let spec = app.spec_of(act.clone())
+    if spec.keys.is_empty() || out.len() >= 3 { return }
+    out.push(Hint { keys: spec.keys.clone(), short: spec.short.clone(), act: .Some(act) })
+}
+
+priv fn plain_hint(keys: str, short: str) -> Hint {
+    Hint { keys: keys.clone(), short: short.clone(), act: .None }
+}
+
+/// Up to three things worth doing where the focus is, the most urgent first.
+pub fn App.footer_items(app: App) -> Vec<Hint> {
+    let out: Vec<Hint> = []
+    if app.panel == .Agents {
+        out.push(plain_hint("↑↓", "move"))
+        out.push(plain_hint("Enter", "open"))
+        if app.list_row() is .Some(row) && row.target is .Some(target) { out.push(Hint { keys: "Alt+Enter", short: "actions", act: .Some(.Menu(target.clone())) }) }
+        return out
+    }
+    if app.panel != .None { return out }
+    if app.card_chat() is .Some(c) {
+        if app.chats[c].cards.asks[0].is_permit {
+            app.hint_for(.Allow, mut out)
+            app.hint_for(.Deny, mut out)
+        } else if app.card_focused(c) {
+            out.push(plain_hint("Enter", "confirm"))
+            out.push(plain_hint("Tab", "message"))
+        }
+    }
+    if app.working(app.current) { app.hint_for(.Stop, mut out) }
+    if app.available(.List) { app.hint_for(.List, mut out) }
+    if app.available(.Queue) { app.hint_for(.Queue, mut out) }
+    if app.available(.NewThread) { app.hint_for(.NewThread, mut out) }
+    out
+}
+
+/// Columns the status row needs to the left of the hint, so that the hint does not push out the
+/// name of the server, the agent and the model.
+priv fn App.left_of_hint(app: App, cols: u64) -> u64 {
+    let server = ui.tokens.str_width_with(app.server_name, app.wm)
+    let used = 5 + if server > 18 { 18 } else if server < 6 { 6 } else { server }
+    if app.current_agent() is .Some(a) {
+        if cols < NARROW { used += 3 + ui.tokens.str_width_with(app.agents[a].name, app.wm) }
+        if app.link == .Online && !app.agents[a].model.is_empty() { used += 3 + ui.tokens.str_width_with(app.agents[a].model, app.wm) }
+    }
+    used
 }
 
 /// The key hint at the right end of the status row.
 pub fn App.hint(app: App, cols: u64) -> str {
     if app.armed_quit { return "Ctrl+C again to quit" }
+    if app.undo_live() { return "${app.undo_word()}. Ctrl+Z undo" }
     if app.link == .Offline { return "Ctrl+R reconnect now" }
-    if cols < NARROW { "Ctrl+L agents · F1 help" } else { "Ctrl+K agent · F1 help" }
+    let commands = app.spec_of(.Palette(.All))
+    let help = app.spec_of(.Help)
+    let out = "${commands.keys} ${commands.short} · ${help.keys} ${help.short}"
+    let left = app.left_of_hint(cols)
+    let room = if cols > left { cols - left } else { 0 }
+    let items = app.footer_items()
+    let take: u64 = 0
+    let need = ui.tokens.str_width_with(out, app.wm)
+    while take < items.len() {
+        let more = ui.tokens.str_width_with("${items[take].keys} ${items[take].short} · ", app.wm)
+        if need + more > room { break }
+        need += more
+        take += 1
+    }
+    let head = ""
+    for i in 0..take { head.push("${items[i].keys} ${items[i].short} · ") }
+    head.push(out)
+    head
 }

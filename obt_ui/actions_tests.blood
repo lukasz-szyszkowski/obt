@@ -1,30 +1,169 @@
 namespace obt_ui
 
+priv fn cmd_features(on_: bool) -> obt_model.Features {
+    obt_model.Features { threads: on_, rename: on_, archived: on_, thread_reads: on_, older_pages: on_, channels: on_, folders: on_, pins: on_, edit_folders: on_, channel_threads: on_ }
+}
+
+/// Two places are live at once when they are the same or one of them always is.
+priv fn cmd_overlap(a: KeyPlace, b: KeyPlace) -> bool {
+    a == b || a == .Anywhere || b == .Anywhere
+}
+
+/// Keys with two meanings in one place, and keys the program must not take.
+priv fn cmd_faults(rows: Vec<KeyRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        for c in rows[i].chords {
+            let ctrl = c.mods == terminal.MOD_CTRL
+            // tmux, terminal flow control, and keys that arrive as Backspace and Tab.
+            if ctrl && (c.code == 'b' || c.code == 's' || c.code == 'q' || c.code == 'h' || c.code == 'i') { out.push("forbidden ${rows[i].label}") }
+            // Alt with a character types Polish letters.
+            if (c.mods & terminal.MOD_ALT) != 0 && c.code >= 32 && c.code < 57344 { out.push("forbidden ${rows[i].label}") }
+            for j in i + 1..rows.len() {
+                if !cmd_overlap(rows[i].place, rows[j].place) { continue }
+                for d in rows[j].chords {
+                    if c == d { out.push("twice ${rows[i].label} / ${rows[j].label}") }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cmd_ids(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in app.actions() { out.push(s.id.clone()) }
+    out
+}
+
+test "no key has two meanings in one place and no forbidden key is bound" {
+    let faults = cmd_faults(key_table())
+    assert std.text.join(faults, "; ") == ""
+}
+
+test "the check of the key table finds a double binding and a forbidden key" {
+    let table: Vec<KeyRow> = [
+        bound(.Anywhere, "Ctrl+L", [with_ctrl('l')], .List),
+        other(.Message, "Ctrl+L", [with_ctrl('l')], "Clear"),
+        other(.Card, "Enter", [bare(terminal.KEY_ENTER)], "Allow"),
+        other(.List, "Enter", [bare(terminal.KEY_ENTER)], "Open"),
+        other(.Message, "Ctrl+B", [with_ctrl('b')], "Bold"),
+        other(.Message, "Alt+a", [with_alt('a')], "Accent"),
+    ]
+    let faults = cmd_faults(table)
+    assert faults.len() == 3
+    assert has(faults, "twice Ctrl+L / Ctrl+L") && has(faults, "forbidden Ctrl+B") && has(faults, "forbidden Alt+a")
+}
+
 test "the listed keys are distinct and the global ones resolve to their actions" {
     let app = online()
     let seen: Vec<str> = []
     for spec in app.actions() {
+        assert !spec.title.is_empty() && !spec.id.is_empty()
+        assert !(spec.act == Act.Allow) && !(spec.act == Act.Deny)
         if spec.keys.is_empty() { continue }
         for k in seen { assert k != spec.keys }
         seen.push(spec.keys.clone())
     }
     assert app.key_act(Key { code: terminal.KEY_F1, mods: 0 }) is .Some(a) && a == .Help
     assert app.key_act(Key { code: 'k', mods: terminal.MOD_CTRL }) is .Some(b) && b == .Palette(.Agents)
+    assert app.key_act(Key { code: 'o', mods: terminal.MOD_CTRL }) is .Some(o) && o == .Queue
+    assert app.key_act(Key { code: 'p', mods: terminal.MOD_CTRL }) is .Some(p) && p == .Palette(.All)
+    assert app.key_act(Key { code: 'p', mods: terminal.MOD_SUPER }) is .Some(s) && s == .Palette(.All)
+    assert app.key_act(Key { code: 'g', mods: terminal.MOD_CTRL }) is .Some(g) && g == .Palette(.Servers)
     assert app.key_act(Key { code: 'k', mods: 0 }).is_none()
+    // Ctrl+Y belongs to the card alone.
+    assert app.key_act(Key { code: 'y', mods: terminal.MOD_CTRL }).is_none()
 }
 
-test "an action does the same whoever asks for it" {
+test "keys as a terminal sends them reach their actions" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let lf = LineFeeds {}
     let app = online()
-    let _ = app.perform(.OpenChat(on("a2")))
-    assert app.current == on("a2") && has(sent_commands(mut app), "open a2")
-    let _ = app.perform(.NextChat)
-    assert app.current == on("a3")
-    let _ = app.perform(.Stop)
-    assert app.take_commands().len() == 1
-    app.apply(.TurnStarted(on("a3"), "t1"))
-    let _ = app.perform(.Stop)
-    assert has(sent_commands(mut app), "interrupt a3")
-    // Without thread support there is nothing to open.
-    let _ = app.perform(.NewThread)
-    assert app.current == on("a3") && app.take_commands().len() == 0
+    app.apply(.Supports(cmd_features(true)))
+    let _ = draw(mut t, mut app)
+    wire(mut t, mut app, mut lf, "\u{10}")
+    assert app.panel == .Palette && app.palette.scope == .All
+    wire(mut t, mut app, mut lf, "\u{10}")
+    assert app.panel == .None
+    // Cmd+P of a terminal with the Kitty keyboard protocol.
+    wire(mut t, mut app, mut lf, "\u{1b}[112;9u")
+    assert app.panel == .Palette
+    wire(mut t, mut app, mut lf, "\u{10}")
+    wire(mut t, mut app, mut lf, "\u{7}")
+    assert app.panel == .Palette && app.palette.scope == .Servers
+    wire(mut t, mut app, mut lf, "\u{10}")
+    wire(mut t, mut app, mut lf, "\u{14}")
+    assert app.current.is_draft()
+    // Alt+Enter in the message box is still a new line.
+    wire(mut t, mut app, mut lf, "a\u{1b}\rb")
+    assert app.panel == .None && app.chats[app.chats.len() - 1].draft.text() == "a\nb"
+}
+
+test "actions the server does not allow are not offered" {
+    let app = online()
+    app.apply(page("a1", [msg("m1", .Assistant, "```\nls\n```")], "", false))
+    let bare_host = cmd_ids(app)
+    for id in ["new-thread", "rename", "archive", "archived", "pin", "move"] { assert !bare_host.contains(id) }
+    assert bare_host.contains("copy-reply") && bare_host.contains("copy-code") && bare_host.contains("sign-out")
+    assert app.key_act(Key { code: 't', mods: terminal.MOD_CTRL }).is_none()
+
+    app.apply(.Supports(cmd_features(true)))
+    let full = cmd_ids(app)
+    for id in ["new-thread", "archived", "pin", "move"] { assert full.contains(id) }
+    // The main chat cannot be renamed or archived, and there is nothing to stop.
+    assert !full.contains("rename") && !full.contains("archive") && !full.contains("stop") && !full.contains("unpin")
+    assert app.key_act(Key { code: 't', mods: terminal.MOD_CTRL }) is .Some(a) && a == .NewThread
+
+    app.switch_to(obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: "t1" })
+    assert cmd_ids(app).contains("rename") && cmd_ids(app).contains("archive")
+    app.apply(.Pins(obt_model.PinSet { top: [on("a1")], in_folder: [] }))
+    assert cmd_ids(app).contains("unpin") && !cmd_ids(app).contains("pin")
+}
+
+test "F2 and Alt+Enter follow the focus" {
+    let app = online()
+    app.apply(.Supports(cmd_features(true)))
+    let f2 = Key { code: terminal.KEY_F1 + 1, mods: 0 }
+    let alt_enter = Key { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT }
+    assert app.key_act(f2).is_none()
+    assert app.key_act(alt_enter).is_none()
+
+    app.switch_to(obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: "t1" })
+    assert app.key_act(f2) is .Some(a) && a == .RenameThread
+
+    let _ = app.focus_list()
+    app.side.pick = 1
+    assert app.key_act(alt_enter) is .Some(menu) && menu == .Menu(.Chat(on("a2")))
+    // The selected row is a main chat, which keeps its name.
+    assert app.key_act(f2).is_none()
+}
+
+test "Ctrl+R reconnects only without a connection and Ctrl+Z only while undo is offered" {
+    let app = online()
+    let ctrl_r = Key { code: 'r', mods: terminal.MOD_CTRL }
+    let ctrl_z = Key { code: 'z', mods: terminal.MOD_CTRL }
+    assert app.key_act(ctrl_r).is_none() && app.key_act(ctrl_z).is_none()
+    app.apply(.Offline("gone", 3))
+    assert app.key_act(ctrl_r) is .Some(a) && a == .Reconnect
+}
+
+test "the footer is made of the registry and fits the status row" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(.Supports(cmd_features(true)))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Ctrl+P commands · F1 help")
+        if s.cols >= 80 { assert screen.contains("Ctrl+L list · ") }
+        if s.cols >= 100 { assert screen.contains("Ctrl+T new thread") }
+        assert app.footer_items().len() <= 3
+
+        app.apply(approval("a1", "ls"))
+        let items = app.footer_items()
+        assert items.len() == 3 && items[0].keys == "Ctrl+Y" && items[1].keys == "Ctrl+N"
+        assert items[0].act is .Some(allow) && allow == .Allow
+        let asking = draw(mut t, mut app)
+        assert asking.contains("Ctrl+P commands · F1 help")
+    }
 }

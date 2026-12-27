@@ -1,17 +1,316 @@
 namespace obt_ui
 
-test "the menu opens from the right button, shows over the conversation and closes with Esc" {
-    let t = tui.TestApp.new<u8>(100, 30)
-    let app = online()
-    let _ = app.context_menu(.OpenChat(on("a2")))
-    assert app.panel == .Menu && app.menu.target is .Some(target) && target == MenuTarget.Chat(on("a2"))
-    assert draw(mut t, mut app).contains("Actions")
-    press(mut app, terminal.KEY_ESCAPE)
-    assert app.panel == .None
+priv fn menu_features(pins: bool, edit: bool) -> obt_model.Features {
+    obt_model.Features { threads: true, rename: true, archived: true, thread_reads: true, older_pages: true, channels: true, folders: true, pins, edit_folders: edit, channel_threads: true }
 }
 
-test "a refused change says why" {
+priv fn menu_thread(id: str, state: obt_model.ThreadState, unread: u64) -> obt_model.Thread {
+    obt_model.Thread { id: id.clone(), host_thread_id: "h-$id", title: "Fix deploy", state, outcome: .None, hold: "", turn_id: "", updated_at: "", unread }
+}
+
+priv fn menu_layout() -> obt_model.FolderLayout {
+    obt_model.FolderLayout {
+        folders: [
+            obt_model.Folder { id: "f1", name: "Product", parent_id: "" },
+            obt_model.Folder { id: "f2", name: "Operations", parent_id: "" },
+            obt_model.Folder { id: "f3", name: "Backups", parent_id: "f2" },
+        ],
+        unfiled_at: 2,
+        placed: [obt_model.Placement { chat_id: "a1", folder_id: "f1" }, obt_model.Placement { chat_id: "a3", folder_id: "f1" }],
+        order: ["a1", "a3", "a2"],
+    }
+}
+
+priv fn menu_app() -> App {
     let app = online()
-    app.apply(.Refused(on("a1"), "place", "you cannot change folders on this server"))
-    assert app.notice == "you cannot change folders on this server"
+    app.apply(.Supports(menu_features(true, true)))
+    app.apply(.Folders(menu_layout()))
+    app.apply(.Threads(on("a2"), [menu_thread("t1", .Idle, 0)]))
+    let _ = app.take_commands()
+    app
+}
+
+priv fn menu_labels(app: App) -> str {
+    let out: Vec<str> = []
+    for row in app.menu_rows() { out.push(row.label.clone()) }
+    std.text.join(out, ",")
+}
+
+/// Moves to the row with this label and presses Enter.
+priv fn menu_pick(mut app: App, label: str) {
+    let rows = app.menu_rows()
+    for i in 0..rows.len() {
+        if rows[i].label == label {
+            app.menu.pick = i
+            press(mut app, terminal.KEY_ENTER)
+            return
+        }
+    }
+    assert false
+}
+
+priv fn menu_side() -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: "a2", thread_id: "t1" }
+}
+
+test "the menu opens from the right button, shows over the conversation and closes with Esc" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        let _ = app.context_menu(.OpenChat(on("a2")))
+        assert app.panel == .Menu && app.menu.target is .Some(target) && target == MenuTarget.Chat(on("a2"))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("╭─ Release Bot") && screen.contains("▌ Open") && screen.contains("Enter run · Esc close")
+        press(mut app, terminal.KEY_ESCAPE)
+        assert app.panel == .None
+    }
+}
+
+test "each kind of row has its own actions, never an approval" {
+    let app = menu_app()
+    app.apply(request("a2", "9", "ls"))
+    let _ = app.open_menu(.Chat(on("a2")))
+    assert menu_labels(app) == "Open,New thread,Pin,Move to folder…,Expand threads"
+    app.apply(.TurnStarted(on("a2"), "u1"))
+    assert menu_labels(app).ends_with(",Stop")
+
+    let _ = app.open_menu(.Chat(menu_side()))
+    assert menu_labels(app) == "Open,Rename…,Archive"
+
+    let _ = app.open_menu(.Folder("f2"))
+    assert menu_labels(app) == "Close,Rename…,New folder inside…"
+
+    app.apply(.Channels([obt_model.Channel { id: "c1", parent_id: "", name: "Launch", title: "", lead_agent_id: "", member_ids: ["a1"], archived: false, unread: 2, active_tasks: 0, open_tasks: 0, preview_author: "", preview: "", updated_at: "", stopped_agent_ids: [] }]))
+    let _ = app.open_menu(.Chat(obt_model.ChatRef.channel("c1")))
+    assert menu_labels(app) == "Open,New thread,Mark as read,Pin,Move to folder…,Expand threads,Members"
+
+    // A row that waits for the user offers only to open it.
+    let _ = app.focus_list()
+    app.side.pick = 1
+    let rows = app.tree_rows()
+    assert rows[1].kind == .Chat && app.open_menu(.Chat(on("a2"))) == .Redraw
+    assert menu_labels(app).contains("Pin")
+}
+
+test "without the right to change folders or pin, the actions are not there" {
+    let app = menu_app()
+    app.apply(.Supports(menu_features(false, false)))
+    let _ = app.open_menu(.Chat(on("a2")))
+    assert menu_labels(app) == "Open,New thread,Expand threads"
+    let _ = app.open_menu(.Folder("f1"))
+    // Reading folders, closing them and marking read stay.
+    assert menu_labels(app) == "Close"
+    let _ = app.perform(.MoveToFolder(on("a2")))
+    let _ = app.perform(.Pin(on("a2")))
+    let _ = app.perform(.RenameFolder("f1"))
+    assert app.take_commands().len() == 0 && app.pins.top.len() == 0 && app.menu.view == .Actions
+}
+
+test "a move shows at once, Ctrl+Z takes it back to the same place for 8 seconds" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        app.set_now(1000)
+        let _ = app.open_menu(.Chat(on("a1")))
+        menu_pick(mut app, "Move to folder…")
+        let window = draw(mut t, mut app)
+        assert window.contains("Move Tester to") && window.contains("No folder") && window.contains("current")
+        assert window.contains("Shared with everyone here · Esc")
+        type_text(mut app, "back")
+        assert draw(mut t, mut app).contains("▌ Operations / Backups")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .None && app.folder_of("a1") == "f3"
+        assert has(sent_commands(mut app), "place a1 in [f3] before []")
+        assert draw(mut t, mut app).contains("Moved. Ctrl+Z undo")
+        app.menu_wake()
+        assert app.wake_ms() == 9000
+
+        let _ = ctrl(mut app, 'z')
+        assert app.folder_of("a1") == "f1"
+        // Back before the chat that followed it.
+        assert has(sent_commands(mut app), "place a1 in [f1] before [a3]")
+        assert !draw(mut t, mut app).contains("Ctrl+Z undo")
+
+        let _ = app.open_menu(.Chat(on("a1")))
+        menu_pick(mut app, "Move to folder…")
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "place a1 in [] before []")
+        app.set_now(app.now_ms + 8000)
+        assert !draw(mut t, mut app).contains("Ctrl+Z undo")
+        assert app.key_act(Key { code: 'z', mods: terminal.MOD_CTRL }).is_none()
+        let _ = app.perform(.Undo)
+        assert app.take_commands().len() == 0
+    }
+}
+
+test "a refused change is taken back and says what failed" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        let _ = app.open_menu(.Chat(on("a1")))
+        menu_pick(mut app, "Move to folder…")
+        type_text(mut app, "oper")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.folder_of("a1") == "f2"
+        app.apply(.Refused(on("a1"), "place", "you cannot change folders on this server"))
+        assert app.folder_of("a1") == "f1" && !app.undo_live()
+        assert app.notice == "Tester was not moved: you cannot change folders on this server."
+        assert draw(mut t, mut app).contains("Tester was not moved")
+
+        let _ = app.open_menu(.Chat(on("a2")))
+        menu_pick(mut app, "Pin")
+        assert app.pins.top.len() == 1 && has(sent_commands(mut app), "pins 1 0")
+        app.apply(.Refused(on(""), "pins", ""))
+        assert app.pins.top.len() == 0 && app.notice == "Release Bot was not pinned. The server refused."
+
+        let _ = app.perform(.RenameFolder("f1"))
+        type_text(mut app, " line")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.folders.folders[0].name == "Product line" && has(sent_commands(mut app), "rename folder f1 Product line")
+        app.apply(.Refused(on(""), "rename-folder", "name taken."))
+        assert app.folders.folders[0].name == "Product" && app.notice == "Folder Product was not renamed: name taken."
+    }
+}
+
+test "a new folder takes the chat once the host has made it" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        let _ = app.perform(.MoveToFolder(on("a2")))
+        type_text(mut app, "Research")
+        assert draw(mut t, mut app).contains("▌ + New folder “Research”")
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "new folder Research in []")
+        // Another change of the folders arrives first.
+        app.apply(.Folders(menu_layout()))
+        app.folders_listed()
+        assert app.take_commands().len() == 0
+
+        let layout = menu_layout()
+        layout.folders.push(obt_model.Folder { id: "f9", name: "Research", parent_id: "" })
+        app.apply(.Folders(move layout))
+        app.folders_listed()
+        assert app.folder_of("a2") == "f9" && has(sent_commands(mut app), "place a2 in [f9]")
+    }
+}
+
+test "an existing name, in any case, does not offer a new folder" {
+    let app = menu_app()
+    let _ = app.perform(.MoveToFolder(on("a2")))
+    type_text(mut app, "product")
+    let rows = app.move_rows()
+    assert rows.len() == 1 && rows[0].folder == "f1"
+    let _ = ctrl(mut app, 'u')
+    type_text(mut app, "operations / backups")
+    let path = app.move_rows()
+    assert path.len() == 1 && path[0].folder == "f3"
+}
+
+test "a folder inside another one is made from its menu" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        let _ = app.open_menu(.Folder("f2"))
+        menu_pick(mut app, "New folder inside…")
+        assert draw(mut t, mut app).contains("New folder in Operations")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .Menu && app.take_commands().len() == 0
+        type_text(mut app, "Logs")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .None && has(sent_commands(mut app), "new folder Logs in [f2]")
+        app.apply(.Refused(on(""), "create-folder", "too many folders"))
+        assert app.notice == "Folder Logs was not created: too many folders."
+    }
+}
+
+test "marking read reaches chats, folders and everything, and a refusal brings the count back" {
+    let app = menu_app()
+    app.apply(.Agents([
+        obt_model.Agent { id: "a1", name: "Tester", title: "", model: "", preview: "", updated_at: "", busy: false, unread: 2, thread_unread: 0 },
+        obt_model.Agent { id: "a2", name: "Release Bot", title: "", model: "", preview: "", updated_at: "", busy: false, unread: 3, thread_unread: 0 },
+    ]))
+    let _ = app.take_commands()
+    let _ = app.open_menu(.Folder("f1"))
+    menu_pick(mut app, "Mark as read")
+    assert app.agents[0].unread == 0 && app.agents[1].unread == 3
+    assert has(sent_commands(mut app), "read all 1")
+
+    let _ = app.perform(.MarkAllRead)
+    assert app.agents[1].unread == 0 && has(sent_commands(mut app), "read all 1")
+    app.apply(.Refused(on(""), "mark-read", "not supported"))
+    assert app.agents[0].unread == 2 && app.agents[1].unread == 3
+    assert app.notice == "Not everything was marked as read: not supported."
+}
+
+test "a thread is marked read up to its last message, when that is known" {
+    let app = menu_app()
+    app.apply(.Threads(on("a2"), [menu_thread("t1", .Idle, 4)]))
+    let _ = app.open_menu(.Chat(menu_side()))
+    assert !menu_labels(app).contains("Mark as read")
+    app.apply(.PageLoaded(obt_model.Page { chat: menu_side(), active_turn_id: "", revision: 1, messages: [msg("m7", .Assistant, "done")], older_cursor: "", older: false, turn_age_ms: 0 }))
+    let _ = app.open_menu(.Chat(menu_side()))
+    menu_pick(mut app, "Mark as read")
+    assert has(sent_commands(mut app), "read a2/t1 m7") && app.unread_of(menu_side()) == 0
+}
+
+test "archiving can be taken back, and a working thread is not archived" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = menu_app()
+        app.switch_to(menu_side())
+        let _ = app.take_commands()
+        let _ = app.open_menu(.Chat(menu_side()))
+        menu_pick(mut app, "Archive")
+        assert app.current == on("a2") && has(sent_commands(mut app), "archive a2/t1")
+        assert draw(mut t, mut app).contains("Archived. Ctrl+Z undo")
+        let _ = ctrl(mut app, 'z')
+        assert app.current == menu_side()
+        let sent = sent_commands(mut app)
+        assert sent[0] == "restore a2/t1" && has(sent, "open a2/t1")
+
+        app.apply(.Threads(on("a2"), [menu_thread("t1", .Running, 0)]))
+        let _ = app.open_menu(.Chat(menu_side()))
+        menu_pick(mut app, "Archive")
+        assert app.take_commands().len() == 0 && app.notice == "Stop the thread first."
+    }
+}
+
+test "rows of the menu run for their own target, not for the chat on screen" {
+    let app = menu_app()
+    app.apply(.TurnStarted(on("a2"), "u1"))
+    let _ = app.open_menu(.Chat(on("a2")))
+    menu_pick(mut app, "Stop")
+    assert has(sent_commands(mut app), "interrupt a2") && app.current == on("a1")
+
+    let _ = app.open_menu(.Chat(on("a2")))
+    menu_pick(mut app, "New thread")
+    assert app.current.is_draft() && app.current.owner_id == "a2"
+
+    let _ = app.open_menu(.Chat(menu_side()))
+    menu_pick(mut app, "Rename…")
+    type_text(mut app, "!")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "rename a2/t1 Fix deploy!")
+}
+
+test "a menu opened from the list gives it the focus back" {
+    let app = menu_app()
+    let _ = app.focus_list()
+    app.side.pick = 1
+    let act = app.key_act(Key { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT }) ?? .Quit
+    let _ = app.perform(move act)
+    assert app.panel == .Menu
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .Agents
+}
+
+test "without a connection a change in the menu does nothing" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = menu_app()
+    app.apply(.Offline("gone", 5))
+    let _ = app.take_commands()
+    let _ = app.open_menu(.Chat(on("a2")))
+    assert draw(mut t, mut app).contains("offline")
+    menu_pick(mut app, "Pin")
+    assert app.panel == .Menu && app.pins.top.len() == 0 && app.take_commands().len() == 0
 }

@@ -1,12 +1,24 @@
 namespace obt_ui
 
+/// Everything the help shows, from the top to the end.
+priv fn help_all(mut t: tui.TestApp<u8>, mut app: App) -> str {
+    let seen = draw(mut t, mut app)
+    for _ in 0..30u64 {
+        press(mut app, terminal.KEY_PAGE_DOWN)
+        seen.push(draw(mut t, mut app))
+    }
+    seen
+}
+
 test "F1 and ? in an empty box show help" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
         let app = online()
         press(mut app, terminal.KEY_F1)
         let screen = draw(mut t, mut app)
-        assert screen.contains("Help") && screen.contains("Alt+Enter, Ctrl+J") && screen.contains("Ctrl+Y, Ctrl+N")
+        assert screen.contains("╭─ Help") && screen.contains("Ctrl+P") && screen.contains("Esc close")
+        let all = help_all(mut t, mut app)
+        assert all.contains("Alt+Enter, Ctrl+J") && all.contains("Ctrl+Y") && all.contains("Ctrl+N") && all.contains("Shift+drag")
         press(mut app, terminal.KEY_ESCAPE)
         press(mut app, '?')
         assert app.panel == .Help
@@ -14,4 +26,34 @@ test "F1 and ? in an empty box show help" {
         type_text(mut app, "so?")
         assert app.panel == .None && app.chats[0].draft.text() == "so?"
     }
+}
+
+test "help lists only what the server allows and gives the focus back to the list" {
+    let t = tui.TestApp.new<u8>(100, 50)
+    let app = online()
+    press(mut app, terminal.KEY_F1)
+    let bare_host = help_all(mut t, mut app)
+    assert !bare_host.contains("New thread") && !bare_host.contains("Rename…")
+    press(mut app, terminal.KEY_ESCAPE)
+
+    app.apply(.Supports(obt_model.Features { threads: true, rename: true, archived: false, thread_reads: false, older_pages: false, channels: false, folders: false, pins: false, edit_folders: false, channel_threads: false }))
+    let _ = app.focus_list()
+    let _ = app.open_help()
+    let full = help_all(mut t, mut app)
+    assert full.contains("New thread") && full.contains("Rename…")
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .Agents
+}
+
+test "help scrolls only as far as it has lines" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    press(mut app, terminal.KEY_F1)
+    let _ = draw(mut t, mut app)
+    assert app.help_input(.Wheel(-3)) == .None
+    assert app.help_input(.Wheel(3)) == .Redraw && app.help.from == 3
+    for _ in 0..40u64 { press(mut app, terminal.KEY_DOWN) }
+    let last = app.help.from
+    assert app.help_input(.Wheel(3)) == .None && app.help.from == last
+    assert draw(mut t, mut app).contains("Shift+drag")
 }
