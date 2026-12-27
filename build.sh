@@ -1,6 +1,6 @@
 #!/bin/sh
-# Buduje dist/obt-macos-arm64 i dist/obt-linux-x64 (bez AVX2). Uruchamiaj na macOS arm64.
-# BLOOD: kompilator Blood 0.0.25. LINUX_CLANG: wrapper o nazwie `clang` z sysrootem Linuksa.
+# Builds dist/obt-macos-arm64 and dist/obt-linux-x64 (no AVX2). Run on macOS arm64.
+# BLOOD: Blood 0.0.25 compiler. LINUX_CLANG: wrapper named `clang` with a Linux sysroot.
 set -eu
 cd "$(dirname "$0")"
 T="../toolchain"
@@ -14,5 +14,5 @@ mkdir -p dist
 if [ -x "$LINUX_CLANG" ]; then
   BLOOD_CPU=generic BLOOD_CC="$LINUX_CLANG" "$BLOOD" build obt.main --release --target linux-x64 -o dist/obt-linux-x64
 else
-  echo "Pomijam Linux: brak wrappera clang ($LINUX_CLANG)" >&2
+  echo "Skipping Linux: no clang wrapper ($LINUX_CLANG)" >&2
 fi

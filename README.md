@@ -1,43 +1,43 @@
 # obt
 
-Lekki klient terminalowy do zdalnej pracy z agentami OpenBota, napisany w języku [Blood](https://github.com/anomalyco/blood).
+A lightweight terminal client for working remotely with OpenBot agents, written in [Blood](https://github.com/anomalyco/blood).
 
-Nieoficjalny klient oparty na OpenBot (https://github.com/openbot-hub/openbot), niepowiązany z Synthetify Labs.
+Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not affiliated with Synthetify Labs.
 
-> **Status: w budowie.** Nie ma jeszcze działającego wydania.
+> **Status: in development.** There is no working release yet.
 
-## Cel
+## Goals
 
-- czat z agentami na żywo, historia, pytania i zgody, przerwanie tury, kolejka
-- praca w zwykłym terminalu i w tmux
-- mało pamięci, także na starym laptopie z Linuksem bez AVX2
+- live chat with agents, history, questions and approvals, turn interruption, queue
+- runs in a plain terminal and in tmux
+- low memory use, including on an old Linux laptop without AVX2
 
-Klient łączy się z serwerem OpenBota przez Team API i szyfrowany Team relay. Nie używa WebRTC.
+The client connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
-## Pakiety
+## Packages
 
-| Pakiet | Zadanie |
+| Package | Purpose |
 |---|---|
-| `obt_model` | wspólne zdarzenia i polecenia |
-| `obt_net` | logowanie, połączenie, protokół |
-| `obt_ui` | ekrany i klawisze |
-| `obt` | program |
+| `obt_model` | shared events and commands |
+| `obt_net` | sign-in, connection, protocol |
+| `obt_ui` | screens and keys |
+| `obt` | the program |
 
-## Budowanie
+## Building
 
-Potrzebujesz Blood 0.0.25 i macOS na Apple Silicon.
+You need Blood 0.0.25 and macOS on Apple Silicon.
 
 ```sh
 blood test
 BLOOD=blood ./build.sh
 ```
 
-Plik na Linux x86_64 powstaje przez cross-build. Ustaw `LINUX_CLANG` na skrypt o nazwie `clang`, który dodaje `--target=x86_64-unknown-linux-gnu`, `--sysroot` i `-fuse-ld=lld`. Skrypt `build.sh` ustawia `BLOOD_CPU=generic`, bo domyślny build Blood wymaga AVX2.
+The Linux x86_64 binary is cross-compiled. Set `LINUX_CLANG` to a script named `clang` that adds `--target=x86_64-unknown-linux-gnu`, `--sysroot` and `-fuse-ld=lld`. `build.sh` sets `BLOOD_CPU=generic`, because default Blood builds require AVX2.
 
-## Bezpieczeństwo
+## Security
 
-Blood jest we wczesnej fazie, a jego TLS i kryptografia nie przeszły audytu. Przez nie idzie token konta OpenBota. Używaj osobnego konta z dostępem tylko do potrzebnych agentów.
+Blood is at an early stage, and its TLS and cryptography are unaudited. Your OpenBot account token passes through them. Use a separate account that can access only the agents you need.
 
-## Licencja
+## License
 
-Kod jawny (source-available) na licencji [PolyForm Noncommercial 1.0.0](LICENSE). Użycie komercyjne nie jest dozwolone. Projekt korzysta z kodu OpenBota, © 2026 Synthetify Labs spółka z ograniczoną odpowiedzialnością.
+Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use is not permitted. This project uses code from OpenBot, © 2026 Synthetify Labs spółka z ograniczoną odpowiedzialnością.

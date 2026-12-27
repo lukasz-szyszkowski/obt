@@ -1,7 +1,7 @@
 namespace obt_model
 
-// Wspólny język warstwy sieciowej (obt_net) i interfejsu (obt_ui).
-// Sieć wysyła Event, interfejs wysyła Command. Żadna strona nie zna wnętrza drugiej.
+// Shared vocabulary of the network layer (obt_net) and the interface (obt_ui).
+// The network sends Event, the interface sends Command. Neither side knows the other's internals.
 
 pub struct Server {
     pub id: str
@@ -35,7 +35,7 @@ pub struct Message {
     pub created_at: str
     pub status: MessageStatus
     pub item_type: str
-    // Krótki opis tego, czego terminal nie pokaże: załącznik, blok UI, obraz. Pusty, gdy nic takiego nie ma.
+    // Short label for content a terminal cannot show: attachment, UI block, image. Empty when there is none.
     pub extra: str
 }
 
@@ -44,9 +44,9 @@ pub struct Page {
     pub active_turn_id: str
     pub revision: u64
     pub messages: Vec<Message>
-    // Pusty, gdy nie ma starszych wiadomości.
+    // Empty when there are no older messages.
     pub older_cursor: str
-    // true: strona starszych wiadomości do dołożenia na początku. false: zastępuje najnowszą część rozmowy.
+    // true: older messages to prepend. false: replaces the latest part of the conversation.
     pub older: bool
 }
 
@@ -81,7 +81,7 @@ pub struct Question {
     pub choices: Vec<Choice>
 }
 
-// request_id to surowy JSON (liczba albo napis w cudzysłowie). Odsyłamy go bez zmian.
+// request_id is raw JSON (a number or a quoted string). It is sent back unchanged.
 pub struct Prompt {
     pub request_id: str
     pub agent_id: str
@@ -118,15 +118,15 @@ pub enum Event {
     Servers(Vec<Server>)
     Connecting(str)
     Online(str)
-    // Powód i liczba sekund do następnej próby.
+    // Reason and seconds until the next attempt.
     Offline(str, u64)
     Agents(Vec<Agent>)
     PageLoaded(Page)
     TextDelta(Delta)
     TurnStarted(str, str)
-    // agent_id, opis kroku
+    // agent_id, step description
     TurnProgress(str, str)
-    // agent_id, kroki trwającej tury
+    // agent_id, steps of the running turn
     TurnSteps(str, Vec<Step>)
     // agent_id, status
     TurnCompleted(str, str)
@@ -135,13 +135,13 @@ pub enum Event {
     // agent_id, request_id
     InputResolved(str, str)
     Queue(str, Vec<QueueItem>)
-    // client_id wiadomości, którą host przyjął
+    // client_id of a message the host accepted
     Sent(str)
-    // client_id, powód. Interfejs ma oddać tekst do pola.
+    // client_id, reason. The interface puts the text back into the input.
     SendFailed(str, str)
-    // Błąd do pokazania użytkownikowi.
+    // Error to show to the user.
     Failure(str)
-    // Praca wymaga nowszego klienta albo nie może trwać dalej.
+    // A newer client is required, or work cannot continue.
     Fatal(str)
 }
 
@@ -154,13 +154,13 @@ pub enum Command {
     OpenAgent(str)
     // agent_id, older_cursor
     LoadOlder(str, str)
-    // agent_id, tekst, client_id
+    // agent_id, text, client_id
     Send(str, str, str)
     Interrupt(str)
-    // agent_id, id ostatniej widocznej wiadomości
+    // agent_id, id of the last visible message
     MarkRead(str, str)
     AnswerPrompt(str, Vec<Answer>)
-    // request_id, zgoda
+    // request_id, approved
     AnswerApproval(str, bool)
     CancelQueued(str, str)
     Reconnect
@@ -171,5 +171,5 @@ test "the shared types carry a page and a command" {
     let page = Page { agent_id: "a", active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false }
     let ev = Event.PageLoaded(move page)
     assert ev is .PageLoaded(p) && p.revision == 1
-    assert Command.Send("a", "hej", "c1") is .Send(_, text, _) && text == "hej"
+    assert Command.Send("a", "hello", "c1") is .Send(_, text, _) && text == "hello"
 }
