@@ -37,17 +37,27 @@ pub fn erase(dir: str, name: str) -> bool needs { std.sys.Fs } {
 }
 
 const STATE_FILE: str = "state.json"
+// Written first and renamed over the state file, which makes that one 0600 whatever it was before.
+// A write that is cut short leaves the old file as it was.
+const STATE_NEW: str = "state.json.new"
 
-/// What the interface asked to remember; "" when nothing was saved. The network does not read it.
+/// What the interface asked to remember; "" when nothing was saved or it cannot be read. The
+/// network does not read it.
 pub fn load_state(dir: str) -> str needs { std.sys.Fs } {
     load(dir, STATE_FILE) ?? ""
 }
 
 pub fn save_state(dir: str, content: str) needs { std.sys.Fs } fails { LinkError } {
-    save(dir, STATE_FILE, content)?
+    // A leftover of an interrupted write would keep its own mode.
+    let _ = erase(dir, STATE_NEW)
+    save(dir, STATE_NEW, content)?
+    try { std.sys.Fs.rename("${dir}/${STATE_NEW}", "${dir}/${STATE_FILE}")? } catch {
+        std.sys.IoError { .. } => fail LinkError { why: "cannot write ${dir}/${STATE_FILE}" },
+    }
 }
 
 pub fn erase_state(dir: str) needs { std.sys.Fs } {
     // Missing is fine.
+    let _ = erase(dir, STATE_NEW)
     let _ = erase(dir, STATE_FILE)
 }

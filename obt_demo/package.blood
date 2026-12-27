@@ -6,6 +6,8 @@ Package {
         Dep { name: "obt_model" }
         Dep { name: "obt_ui", caps: [.Clock, .Env, .Random], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        // The tests render the demo through the interface.
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
     ffi: Ffi {}
 }

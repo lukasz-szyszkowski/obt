@@ -1,7 +1,14 @@
 namespace obt_ui
 
-// What the interface remembers: unsent text and the last conversation of each server. It is kept
-// in memory so far; nothing is written to the state file.
+// What the interface remembers: unsent text, the last server and conversation, and how the list and
+// the window were set up. It is kept in memory and written to the state file through the network.
+// Only what `encode_state` lists goes to the file, so answers to questions never do.
+
+/// The file is written this long after the last change.
+const SAVE_DELAY_MS: u64 = 2000
+const DRAFT_LIMIT: u64 = 50
+const DRAFT_BYTES: u64 = 16384
+const RECENT_LIMIT: u64 = 20
 
 /// Text typed for a conversation that is not on screen any more.
 pub struct Draft {
@@ -16,52 +23,323 @@ pub struct Place {
     pub chat: obt_model.ChatRef
 }
 
+/// The list of one server as it was left, and the last known counts of the server.
+pub struct Memory {
+    pub server_id: str
+    // Ids of closed folders, and `ChatRef.owner_key` of those whose threads are shown.
+    pub collapsed: Vec<str>
+    pub expanded: Vec<str>
+    pub unread: u64
+    pub waiting: u64
+    // Wall clock of the two counts; 0 when never seen.
+    pub seen_ms: u64
+}
+
 pub struct State {
     pub drafts: Vec<Draft>
     pub places: Vec<Place>
+    pub servers: Vec<Memory>
+    // The server in use when the client was closed; "" when unknown.
+    pub last_server: str
+    // Nothing was remembered about the list of the current server.
+    pub first_visit: bool
+    // Message boxes a question for a secret was asked over, with their text from before it. That is
+    // what the file gets: anything typed since may be the secret, typed into the wrong field.
+    held: Vec<Draft>
+    // Server that `app.side` describes now; "" before the first one.
+    shown: str
+    // Content of the file, the content waiting to be written and when.
+    written: str
+    pending: str
+    due_ms: u64
 }
 
 pub fn State.new() -> State {
-    State { drafts: [], places: [] }
+    State { drafts: [], places: [], servers: [], last_server: "", first_visit: true, held: [], shown: "", written: "", pending: "", due_ms: 0 }
+}
+
+// ---- the file ----
+
+@derive(std.Json)
+struct FileChat {
+    channel: bool = false
+    owner: str
+    thread: str = ""
+}
+
+@derive(std.Json)
+struct FileDraft {
+    server: str
+    chat: FileChat
+    text: str
+}
+
+@derive(std.Json)
+struct FileServer {
+    id: str
+    chat: Option<FileChat>
+    collapsed: Vec<str> = []
+    expanded: Vec<str> = []
+    unread: u64 = 0
+    waiting: u64 = 0
+    seen_ms: u64 = 0
+}
+
+/// A missing key takes its default and an unknown one is skipped, so other versions can read it.
+@derive(std.Json)
+struct StateFile {
+    server: str = ""
+    servers: Vec<FileServer> = []
+    drafts: Vec<FileDraft> = []
+    width: u64 = 0
+    hidden: bool = false
+    theme: str = ""
+    mouse: bool = true
+    recent: Vec<str> = []
+}
+
+priv fn file_chat(c: obt_model.ChatRef) -> FileChat {
+    FileChat { channel: !c.is_agent(), owner: c.owner_id.clone(), thread: c.thread_id.clone() }
+}
+
+priv fn chat_of(f: FileChat) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: if f.channel { .Channel } else { .Agent }, owner_id: f.owner.clone(), thread_id: f.thread.clone() }
+}
+
+priv fn file_draft(server_id: str, chat: obt_model.ChatRef, text: str) -> FileDraft {
+    let cut = if text.len() > DRAFT_BYTES { text[0..text.floor_char_boundary(DRAFT_BYTES)].clone() } else { text.clone() }
+    FileDraft { server: server_id.clone(), chat: file_chat(chat), text: move cut }
+}
+
+priv fn theme_word(mode: ThemeMode) -> str {
+    match mode {
+        .Auto => "auto",
+        .Dark => "dark",
+        .Light => "light",
+    }
+}
+
+priv fn App.place_on(app: App, server_id: str) -> Option<FileChat> {
+    for p in app.saved.places {
+        if p.server_id == server_id { return .Some(file_chat(p.chat)) }
+    }
+    .None
+}
+
+priv fn App.encode_state(app: App) -> str {
+    let file = StateFile {
+        server: app.saved.last_server.clone(),
+        servers: [],
+        drafts: [],
+        width: app.side.width,
+        hidden: app.side.hidden,
+        theme: theme_word(app.theme.mode),
+        mouse: app.mouse.on,
+        recent: app.palette.recent.clone(),
+    }
+    for m in app.saved.servers {
+        file.servers.push(FileServer {
+            id: m.server_id.clone(),
+            chat: app.place_on(m.server_id),
+            collapsed: m.collapsed.clone(),
+            expanded: m.expanded.clone(),
+            unread: m.unread,
+            waiting: m.waiting,
+            seen_ms: m.seen_ms,
+        })
+    }
+    // Parked drafts are older than those on screen, so the oldest come first.
+    let drafts: Vec<FileDraft> = []
+    for d in app.saved.drafts {
+        let text = app.safe_text(d.server_id, d.chat, d.text)
+        if !text.is_empty() { drafts.push(file_draft(d.server_id, d.chat, text)) }
+    }
+    for i in 0..app.chats.len() {
+        let text = app.safe_text(app.server_id, app.chats[i].chat, app.chats[i].draft.text())
+        if !text.is_empty() { drafts.push(file_draft(app.server_id, app.chats[i].chat, text)) }
+    }
+    let skip = drafts.len().saturating_sub(DRAFT_LIMIT)
+    let n: u64 = 0
+    for d in move drafts {
+        if n >= skip { file.drafts.push(move d) }
+        n += 1
+    }
+    std.json.encode(file)
+}
+
+// ---- what is remembered ----
+
+/// Whether a question for a secret waits in a conversation of the owner of `chat`.
+priv fn App.secret_asked(app: App, chat: obt_model.ChatRef) -> bool {
+    for c in 0..app.chats.len() {
+        if !app.chats[c].chat.same_owner(chat) { continue }
+        for a in 0..app.chats[c].cards.asks.len() {
+            if app.chats[c].cards.asks[a].is_permit { continue }
+            for q in app.chats[c].cards.asks[a].query.prompt.questions {
+                if q.secret { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn App.held_at(app: App, server_id: str, chat: obt_model.ChatRef) -> Option<u64> {
+    for i in 0..app.saved.held.len() {
+        if app.saved.held[i].server_id == server_id && app.saved.held[i].chat == chat { return .Some(i) }
+    }
+    .None
+}
+
+/// What of a draft may be written.
+priv fn App.safe_text(app: App, server_id: str, chat: obt_model.ChatRef, text: str) -> str {
+    if app.held_at(server_id, chat) is .Some(i) { app.saved.held[i].text.clone() } else { text.clone() }
+}
+
+/// Starts holding the boxes a secret is asked over, and lets go of those that are safe again. It
+/// runs after every batch of events, so before anything is typed over a new question.
+priv fn App.watch_secrets(mut app: App) {
+    for i in 0..app.chats.len() {
+        let chat = app.chats[i].chat.clone()
+        let text = app.chats[i].draft.text()
+        let held = app.held_at(app.server_id, chat)
+        if app.secret_asked(chat) {
+            if held is .None { app.saved.held.push(Draft { server_id: app.server_id.clone(), chat: chat.clone(), text: text.clone() }) }
+        } else if held is .Some(h) && (text.is_empty() || text == app.saved.held[h].text) {
+            let kept: Vec<Draft> = []
+            for d in move std.mem.replace(mut app.saved.held, []) {
+                if !(d.server_id == app.server_id && d.chat == chat) { kept.push(move d) }
+            }
+            app.saved.held = move kept
+        }
+    }
+}
+
+priv fn App.memory_of(app: App, server_id: str) -> Option<u64> {
+    for i in 0..app.saved.servers.len() {
+        if app.saved.servers[i].server_id == server_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives the list the folds of the selected server: it holds those of one server at a time.
+priv fn App.adopt_server(mut app: App) {
+    if app.server_id.is_empty() || app.saved.shown == app.server_id { return }
+    let known = app.memory_of(app.server_id)
+    let other = !app.saved.shown.is_empty()
+    if known is .Some(i) {
+        app.side.collapsed = app.saved.servers[i].collapsed.clone()
+        app.side.expanded = app.saved.servers[i].expanded.clone()
+    } else if other {
+        app.side.collapsed = []
+        app.side.expanded = []
+    }
+    if other { app.side.all_threads = [] }
+    app.saved.first_visit = known.is_none()
+    app.saved.shown = app.server_id.clone()
+}
+
+/// Records what the current server looks like now. `leaving`: it is the last chance to see it.
+priv fn App.note_server(mut app: App, leaving: bool) {
+    if app.server_id.is_empty() { return }
+    app.adopt_server()
+    app.watch_secrets()
+    app.saved.last_server = app.server_id.clone()
+
+    if !app.current.owner_id.is_empty() && !app.current.is_draft() {
+        let found = false
+        for i in 0..app.saved.places.len() {
+            if app.saved.places[i].server_id == app.server_id {
+                app.saved.places[i].chat = app.current.clone()
+                found = true
+            }
+        }
+        if !found { app.saved.places.push(Place { server_id: app.server_id.clone(), chat: app.current.clone() }) }
+    }
+
+    if app.memory_of(app.server_id).is_none() {
+        app.saved.servers.push(Memory { server_id: app.server_id.clone(), collapsed: [], expanded: [], unread: 0, waiting: 0, seen_ms: 0 })
+    }
+    let i = app.memory_of(app.server_id) ?? 0
+    app.saved.servers[i].collapsed = app.side.collapsed.clone()
+    app.saved.servers[i].expanded = app.side.expanded.clone()
+
+    // Counts are known only once the server has sent them.
+    if app.link != .Online || app.agents.is_empty() { return }
+    let unread: u64 = 0
+    for a in app.agents { unread += a.unread + a.thread_unread }
+    for c in app.channels {
+        if !c.archived { unread += c.unread }
+    }
+    let waiting = app.waiting().len()
+    // The time alone is not a change worth writing.
+    if leaving || unread != app.saved.servers[i].unread || waiting != app.saved.servers[i].waiting {
+        app.saved.servers[i].unread = unread
+        app.saved.servers[i].waiting = waiting
+        app.saved.servers[i].seen_ms = app.wall_ms
+    }
 }
 
 /// Puts aside the drafts and the place of the current server, before its chats are dropped.
 pub fn App.park(mut app: App) {
     if app.server_id.is_empty() { return }
+    app.note_server(true)
     for i in 0..app.chats.len() {
         let text = app.chats[i].draft.text()
         if !text.is_empty() { app.keep_draft(app.server_id.clone(), app.chats[i].chat.clone(), text) }
     }
-    if app.current.owner_id.is_empty() || app.current.is_draft() { return }
-    for i in 0..app.saved.places.len() {
-        if app.saved.places[i].server_id == app.server_id {
-            app.saved.places[i].chat = app.current.clone()
-            return
+    // The list of servers shows what was last known of the one being left.
+    let .Some(m) = app.memory_of(app.server_id) else { return }
+    for j in 0..app.servers.len() {
+        if app.servers[j].id != app.server_id || app.saved.servers[m].seen_ms == 0 { continue }
+        app.servers[j].unread = app.saved.servers[m].unread
+        app.servers[j].seen_ms = app.saved.servers[m].seen_ms
+        app.servers[j].waiting = app.waiting()
+    }
+}
+
+/// Fills the listed servers with what was last known of them and says which one was in use, so
+/// that it can be chosen without asking.
+pub fn App.recall_servers(mut app: App) -> Option<u64> {
+    let last: Option<u64> = .None
+    for j in 0..app.servers.len() {
+        if app.servers[j].id == app.saved.last_server { last = .Some(j) }
+        if app.memory_of(app.servers[j].id) is .Some(m) && app.servers[j].seen_ms == 0 {
+            app.servers[j].unread = app.saved.servers[m].unread
+            app.servers[j].seen_ms = app.saved.servers[m].seen_ms
         }
     }
-    app.saved.places.push(Place { server_id: app.server_id.clone(), chat: app.current.clone() })
+    last
 }
 
 /// Adds text to the parked draft of a conversation, above what is already there.
 pub fn App.keep_draft(mut app: App, server_id: str, chat: obt_model.ChatRef, text: str) {
-    for i in 0..app.saved.drafts.len() {
-        if app.saved.drafts[i].server_id == server_id && app.saved.drafts[i].chat == chat {
-            let joined = text.clone()
+    let joined = text.clone()
+    let kept: Vec<Draft> = []
+    for d in move std.mem.replace(mut app.saved.drafts, []) {
+        if d.server_id == server_id && d.chat == chat {
             joined.push("\n")
-            joined.push(app.saved.drafts[i].text)
-            app.saved.drafts[i].text = move joined
-            return
+            joined.push(d.text)
+        } else {
+            kept.push(move d)
         }
     }
-    app.saved.drafts.push(Draft { server_id: server_id.clone(), chat: chat.clone(), text: text.clone() })
+    // The newest draft is last: the oldest are the ones that do not fit the file.
+    kept.push(Draft { server_id: server_id.clone(), chat: chat.clone(), text: move joined })
+    app.saved.drafts = move kept
 }
 
 /// The parked draft of a conversation of the current server, removing it; "" when there is none.
+/// The text of an unsent new thread comes back with the next new thread of the same owner.
 pub fn App.take_draft(mut app: App, chat: obt_model.ChatRef) -> str {
     let text = ""
     let kept: Vec<Draft> = []
     for d in move std.mem.replace(mut app.saved.drafts, []) {
-        if d.server_id == app.server_id && d.chat == chat { text = d.text.clone() } else { kept.push(move d) }
+        if d.server_id == app.server_id && (d.chat == chat || (chat.is_draft() && d.chat.is_draft() && d.chat.same_owner(chat))) {
+            if !text.is_empty() { text.push("\n") }
+            text.push(d.text)
+        } else {
+            kept.push(move d)
+        }
     }
     app.saved.drafts = move kept
     text
@@ -75,18 +353,80 @@ pub fn App.last_chat(app: App) -> Option<obt_model.ChatRef> {
     .None
 }
 
-/// Reads the content of the state file.
-pub fn App.load_state(mut app: App, content: str) {}
+/// Reads the content of the state file. A damaged one is ignored, and overwritten later.
+pub fn App.load_state(mut app: App, content: str) {
+    let file = try { std.json.decode<StateFile>(content)? } catch { std.json.Bad { .. } => return }
+    app.saved.last_server = file.server.clone()
+    for s in file.servers {
+        if app.memory_of(s.id).is_some() { continue }
+        app.saved.servers.push(Memory {
+            server_id: s.id.clone(),
+            collapsed: s.collapsed.clone(),
+            expanded: s.expanded.clone(),
+            unread: s.unread,
+            waiting: s.waiting,
+            seen_ms: s.seen_ms,
+        })
+        if s.chat is .Some(c) && !c.owner.is_empty() {
+            app.saved.places.push(Place { server_id: s.id.clone(), chat: chat_of(c) })
+        }
+    }
+    for d in file.drafts {
+        if d.text.is_empty() || d.chat.owner.is_empty() { continue }
+        app.saved.drafts.push(Draft { server_id: d.server.clone(), chat: chat_of(d.chat), text: clean(d.text) })
+    }
+    if file.width >= 20 && file.width <= 100 { app.side.width = file.width }
+    app.side.hidden = file.hidden
+    if file.theme == "dark" {
+        app.theme.mode = .Dark
+    } else if file.theme == "light" {
+        app.theme.mode = .Light
+    }
+    app.mouse.on = file.mouse
+    app.palette.recent = []
+    for r in file.recent {
+        if app.palette.recent.len() < RECENT_LIMIT { app.palette.recent.push(r.clone()) }
+    }
+    app.saved.written = content.clone()
+}
 
 /// Emits `SaveState` when a change is due for writing; `force`: before quitting.
-pub fn App.flush_state(mut app: App, force: bool) {}
+pub fn App.flush_state(mut app: App, force: bool) {
+    // Before the account is known there is nothing of it to write, and the file must stay.
+    if app.screen == .Start || app.screen == .Email || app.screen == .Code {
+        app.saved.due_ms = 0
+        return
+    }
+    app.note_server(force)
+    let content = app.encode_state()
+    if content == app.saved.written {
+        app.saved.pending = ""
+        app.saved.due_ms = 0
+        return
+    }
+    if content != app.saved.pending {
+        app.saved.pending = move content
+        app.saved.due_ms = app.now_ms + SAVE_DELAY_MS
+    }
+    if force || app.now_ms >= app.saved.due_ms {
+        app.saved.written = std.mem.replace(mut app.saved.pending, "")
+        app.saved.due_ms = 0
+        app.emit(.SaveState(app.saved.written.clone()))
+    }
+}
 
 /// When `flush_state` has to run again, on the clock of `set_now`; 0 when nothing is waiting.
 pub fn App.state_wake_ms(app: App) -> u64 {
-    0
+    app.saved.due_ms
 }
 
 /// Forgets everything, at sign-out.
 pub fn App.reset_state(mut app: App) {
+    // A sign-in refused before anything was shown is not a sign-out: the drafts wait for the next one.
+    if app.screen == .Start { return }
     app.saved = State.new()
+    app.side.collapsed = []
+    app.side.expanded = []
+    app.side.all_threads = []
+    app.palette.recent = []
 }

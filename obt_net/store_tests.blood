@@ -1,0 +1,49 @@
+namespace obt_net
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode & 0o777u16
+}
+
+test "the state file is private, also when an older one was not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("obt-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/obt"
+        save_state(dir, "one")?
+        assert mode_of("${dir}/state.json")? == 0o600u16
+
+        std.sys.Fs.remove("${dir}/state.json")?
+        let loose = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${dir}/state.json"), .CreateNew, 0o644u32)?
+        std.sys.Fs.close(move loose)?
+        assert mode_of("${dir}/state.json")? != 0o600u16
+        save_state(dir, "two")?
+        assert mode_of("${dir}/state.json")? == 0o600u16 && load_state(dir) == "two"
+
+        erase_state(dir)
+        assert load_state(dir) == "" && !std.sys.Fs.exists("${dir}/state.json.new")?
+    }
+}
+
+test "a write that fails leaves the old state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("obt-state")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/obt"
+        save_state(dir, "old")?
+        // Nothing can be written where the new content goes first.
+        std.sys.Fs.create_dir_mode("${dir}/state.json.new", 0o700u32)?
+        std.sys.Fs.create_dir_mode("${dir}/state.json.new/x", 0o700u32)?
+        let failed = try { save_state(dir, "new")?; false } catch { LinkError { .. } => true }
+        assert failed && load_state(dir) == "old"
+    }
+}
+
+test "a state file that is not text reads as none" {
+    provide { std.sys.MemFs } {
+        assert load_state("/cfg/obt") == ""
+        let bytes: Vec<u8> = [0xffu8, 0xfeu8, 0x00u8]
+        std.sys.Fs.make_dir_all("/cfg/obt")?
+        std.sys.Fs.write("/cfg/obt/state.json", bytes)?
+        assert load_state("/cfg/obt") == ""
+    }
+}

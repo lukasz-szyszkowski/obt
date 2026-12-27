@@ -1,44 +1,120 @@
 namespace obt_demo
 
-// The pretend host. It answers commands and plays scheduled events, sleeping in between.
-// Words in a sent message trigger the rare cases: question, approve, disconnect, fail.
+// The pretend host. It answers commands and plays what was planned, sleeping in between.
+// Messages that start with "/" set the rare cases going; see scenes.blood.
 
-const HISTORY: u64 = 2000
 const PAGE: u64 = 50
+const ARCHIVE_PAGE: u64 = 20
 const MS: u64 = 1_000_000
+/// How fast a reply is written: this many characters per fragment.
+const PIECE: u64 = 12
+const PIECE_MS: u64 = 80
+
+/// Plan key of what belongs to one attempt to connect.
+const CONNECT: str = "connect"
+
+enum Todo {
+    Emit(obt_model.Event)
+    // One part of what a server sends after a connect; built when due.
+    Welcome(Part)
+    // chat, cursor. Built when due, so that it holds what was written by then.
+    Page(obt_model.ChatRef, str)
+    // A message written into a channel, new or grown.
+    Say(obt_model.ChatRef, obt_model.Message)
+    // chat, status: the turn is over.
+    Finish(obt_model.ChatRef, str)
+    Ask(Asked)
+    // A request answered somewhere else.
+    Resolve(str)
+    // task id, final state
+    TaskDone(str, obt_model.TaskState)
+    // agent id or channel id: a message nobody asked for arrived there.
+    News(obt_model.ChatRef)
+    // chat, message of the user: its turn begins.
+    Run(obt_model.ChatRef, str)
+    // main conversation of the owner whose threads changed
+    Threads(obt_model.ChatRef)
+    // The line drops; the number of seconds until the next attempt.
+    Drop(u64)
+    // The next attempt to reach a server that does not answer.
+    Retry
+}
+
+@derive(Copy, Eq)
+enum Part { Online, Agents, Channels, Layout, Threads, Asks }
 
 struct Timed {
     at: u64
-    // Non-empty for events of an agent's turn; an interrupt drops them.
-    turn: str
-    ev: obt_model.Incoming
+    // What an interrupt or a new connection drops: CONNECT, a turn or a task id.
+    key: str
+    // Server it is about; "" for the account.
+    server: str
+    todo: Todo
 }
 
-struct Said {
-    agent_id: str
-    mine: bool
-    text: str
+struct Talk {
+    chat: obt_model.ChatRef
+    messages: Vec<obt_model.Message>
 }
 
-struct Waiting {
-    agent_id: str
+struct Turn {
+    chat: obt_model.ChatRef
+    id: str
+    since: u64
+    steps: Vec<obt_model.Step>
+}
+
+struct Queued {
+    chat: obt_model.ChatRef
     text: str
     id: str
 }
 
 struct Demo {
+    // Monotonic time now and at the start, and the wall clock at the start.
     now: u64
+    start: u64
+    base: std.time.Timestamp
     // Sorted by time, latest first, so the next one is at the end.
     plan: Vec<Timed>
-    said: Vec<Said>
-    queue: Vec<Waiting>
-    busy: Vec<str>
+    // Ready to be sent to the interface.
+    out: Vec<obt_model.Incoming>
+    // From the last SelectServer.
+    server_id: str
+    epoch: u64
+    online: bool
+    // The conversation the interface asked for last.
+    open: obt_model.ChatRef
+    sites: Vec<Site>
+    talks: Vec<Talk>
+    turns: Vec<Turn>
+    queue: Vec<Queued>
     revision: u64
     seq: u64
-    server: str
-    server_id: str
-    // From the last SelectServer.
-    epoch: u64
+    older_fails: bool
+}
+
+fn Demo.new(now: u64, base: std.time.Timestamp) -> Demo {
+    let d = Demo {
+        now,
+        start: now,
+        base,
+        plan: [],
+        out: [],
+        server_id: "",
+        epoch: 0,
+        online: false,
+        open: obt_model.ChatRef.main(""),
+        sites: [big_site(base), small_site(base)],
+        talks: [],
+        turns: [],
+        queue: [],
+        revision: 1,
+        seq: 0,
+        older_fails: false,
+    }
+    d.plan_at(100, "", "", .Emit(.NeedEmail))
+    d
 }
 
 fn serve(
@@ -46,20 +122,13 @@ fn serve(
     events: std.sync.Channel<obt_model.Incoming>,
     waker: terminal.Waker,
 ) needs { std.sys.Clock, terminal.TermWakeSys } {
-    let d = Demo { now: std.sys.Clock.now(), plan: [], said: [], queue: [], busy: [], revision: 1, seq: 0, server: "home", server_id: "", epoch: 0 }
-    d.later(100, "", .NeedEmail)
+    let d = Demo.new(std.sys.Clock.now(), std.sys.Clock.wall())
     loop {
         d.now = std.sys.Clock.now()
-        while d.plan.len() > 0 && d.plan[d.plan.len() - 1].at <= d.now {
-            let due = match move (try d.plan.pop()) {
-                .Ok(t) => t,
-                .Err(_) => break,
-            }
-            let Timed { at: _, turn, ev } = move due
-            let finished = if ev.event is .TurnCompleted(_, _) { turn.clone() } else { "" }
-            let _ = events.send(move ev)
+        d.run_due()
+        for ev in std.mem.replace(mut d.out, []) {
+            let _ = events.send(ev.clone())
             let _ = waker.wake()
-            if !finished.is_empty() { d.turn_over(finished) }
         }
         let got = if d.plan.len() == 0 {
             commands.recv_timeout(3600_000 * MS)
@@ -77,303 +146,939 @@ fn serve(
     }
 }
 
-fn Demo.later(mut d: Demo, ms: u64, turn: str, move ev: obt_model.Event) {
+// ---- the plan ----
+
+fn Demo.plan_at(mut d: Demo, ms: u64, key: str, server: str, move todo: Todo) {
     let at = d.now + ms * MS
     let i: u64 = 0
     while i < d.plan.len() && d.plan[i].at > at { i += 1 }
-    let tagged = obt_model.Incoming { server_id: d.server_id.clone(), epoch: d.epoch, event: move ev }
-    d.plan.insert(i, Timed { at, turn: turn.clone(), ev: move tagged }) catch { std.NotFound { .. } => assert false }
+    d.plan.insert(i, Timed { at, key: key.clone(), server: server.clone(), todo }) catch { std.NotFound { .. } => assert false }
 }
 
-fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
-    match move command {
-        .RequestCode(email) => d.later(500, "", .CodeSent(move email)),
-        .VerifyCode(_, code) => {
-            if code == "000000" {
-                d.later(400, "", .Failure("Wrong code. Try again."))
-            } else {
-                d.later(400, "", .Servers([
-                    server("home", "home server", .Online),
-                    server("office", "office", .Offline),
-                ]))
-            }
-        },
-        .SelectServer(id, epoch) => {
-            d.server_id = id.clone()
-            d.epoch = epoch
-            d.server = if id == "office" { "office" } else { "home server" }
-            d.later(100, "", .Connecting(d.server.clone()))
-            d.connect(600)
-            // Another agent asks for approval: it only marks the list.
-            d.later(2500, "", .ApprovalAsked(approval("release", "apr-release")))
-        },
-        .OpenChat(chat) => {
-            let page = d.page(chat.owner_id, "")
-            d.later(150, "", .PageLoaded(move page))
-        },
-        .LoadOlder(chat, cursor) => {
-            let page = d.page(chat.owner_id, cursor)
-            d.later(700, "", .PageLoaded(move page))
-        },
-        .Send(chat, text, client_id) => d.send(chat.owner_id.clone(), move text, move client_id),
-        .Interrupt(chat) => d.interrupt(chat.owner_id),
-        .CancelQueued(chat, item) => {
-            let id = chat.owner_id.clone()
-            let kept: Vec<Waiting> = []
-            for w in std.mem.replace(mut d.queue, []) {
-                if w.id != item { kept.push(Waiting { agent_id: w.agent_id.clone(), text: w.text.clone(), id: w.id.clone() }) }
-            }
-            d.queue = move kept
-            d.publish_queue(id)
-        },
-        .AnswerPrompt(request_id, answers) => {
-            let text = "Thanks. You answered:\n\n"
-            for a in answers {
-                // Never echo a secret back.
-                let shown = if a.question_id == "password" { "(hidden)" } else { std.text.join(a.values, ", ") }
-                text.push("- **${a.question_id}**: $shown\n")
-            }
-            d.later(50, "", .InputResolved(obt_model.ChatRef.main("tester"), move request_id))
-            d.reply("tester", text)
-        },
-        .AnswerApproval(request_id, approved) => {
-            let agent = if request_id == "apr-release" { "release" } else { "tester" }
-            d.later(50, "", .InputResolved(obt_model.ChatRef.main(agent), move request_id))
-            if agent == "tester" {
-                d.reply("tester", if approved { "Approved. The build directory is gone." } else { "Denied. I left everything as it was." })
-            }
-        },
-        .Reconnect => d.connect(200),
-        .RefreshAgents => d.later(100, "", .Agents(agents())),
-        .Logout => d.later(100, "", .LoggedOut),
-        _ => {},
+/// Plans something about the selected server.
+fn Demo.later(mut d: Demo, ms: u64, key: str, move todo: Todo) {
+    d.plan_at(ms, key, d.server_id.clone(), move todo)
+}
+
+fn Demo.tell(mut d: Demo, ms: u64, move ev: obt_model.Event) {
+    d.later(ms, "", .Emit(move ev))
+}
+
+fn Demo.cancel(mut d: Demo, key: str) {
+    let kept: Vec<Timed> = []
+    for t in move std.mem.replace(mut d.plan, []) {
+        if t.key != key { kept.push(move t) }
+    }
+    d.plan = move kept
+}
+
+/// Carries out everything that is due.
+fn Demo.run_due(mut d: Demo) {
+    while d.plan.len() > 0 && d.plan[d.plan.len() - 1].at <= d.now {
+        let due = match move (try d.plan.pop()) {
+            .Ok(t) => t,
+            .Err(_) => break,
+        }
+        let Timed { at: _, key, server, todo } = move due
+        // What happens on another server, or while the line is down, is kept but not sent.
+        let live = server.is_empty() || (server == d.server_id && (d.online || key == CONNECT))
+        d.carry_out(server, live, move todo)
     }
 }
 
-fn Demo.connect(mut d: Demo, ms: u64) {
-    d.later(ms, "", .Online(d.server.clone()))
-    d.later(ms + 10, "", .Supports(obt_model.Features { threads: false, rename: false, archived: false, thread_reads: false, older_pages: false, channels: false, folders: false, pins: false, edit_folders: false, channel_threads: false }))
-    d.later(ms + 50, "", .Agents(agents()))
+fn Demo.send_out(mut d: Demo, server: str, move event: obt_model.Event) {
+    d.out.push(obt_model.Incoming { server_id: server.clone(), epoch: d.epoch, event })
 }
 
-fn server(id: str, name: str, state: obt_model.ServerState) -> obt_model.Server {
-    obt_model.Server { id: id.clone(), name: name.clone(), state, unread: 0, waiting: [], seen_ms: 0 }
+fn Demo.carry_out(mut d: Demo, server: str, live: bool, move todo: Todo) {
+    match move todo {
+        .Emit(ev) => {
+            let fresh = d.note(ev)
+            if fresh is .Some(renewed) {
+                if live { d.send_out(server, renewed.clone()) }
+            } else if live {
+                d.send_out(server, move ev)
+            }
+        },
+        .Welcome(part) => { if live { d.welcome(server, part) } },
+        .Page(chat, cursor) => {
+            if live {
+                let page = d.page(chat, cursor)
+                d.send_out(server, .PageLoaded(move page))
+                d.tell_steps(server, chat)
+            }
+        },
+        .Say(chat, message) => d.said(server, live, chat, move message),
+        .Finish(chat, status) => d.finish(server, live, chat, status),
+        .Ask(asked) => d.asked(server, live, move asked),
+        .Resolve(id) => d.resolve(server, live, id),
+        .TaskDone(id, state) => d.task_done(server, live, id, state),
+        .News(chat) => d.news(server, live, chat),
+        .Run(chat, text) => d.run_command(chat, text),
+        .Threads(owner) => {
+            if live && d.site(server) is .Some(s) { d.send_threads(s, owner) }
+        },
+        .Drop(retry_s) => {
+            d.online = false
+            if server == d.server_id { d.send_out(server, .Offline("connection lost", retry_s)) }
+        },
+        .Retry => d.connect(500),
+    }
 }
 
-fn agent(id: str, name: str, title: str, unread: u64) -> obt_model.Agent {
-    obt_model.Agent { id: id.clone(), name: name.clone(), title: title.clone(), model: "demo-large", preview: "", updated_at: "", busy: false, unread, thread_unread: 0 }
+/// Keeps what an event says. A delta comes back with its revision, given only now so that a page
+/// built earlier never looks newer than it is.
+fn Demo.note(mut d: Demo, ev: obt_model.Event) -> Option<obt_model.Event> {
+    match ev {
+        .TextDelta(delta) => {
+            d.revision += 1
+            let t = d.talk(delta.chat)
+            let found = false
+            for i in 0..d.talks[t].messages.len() {
+                if d.talks[t].messages[i].id == delta.message_id {
+                    d.talks[t].messages[i].text.push(delta.text)
+                    found = true
+                }
+            }
+            if !found {
+                let m = message(delta.message_id, .Assistant, delta.text, delta.created_at)
+                m.turn_id = delta.turn_id.clone()
+                m.status = .Streaming
+                d.talks[t].messages.push(move m)
+            }
+            let renewed = delta.clone()
+            renewed.revision = d.revision
+            return .Some(.TextDelta(move renewed))
+        },
+        .TurnStarted(chat, id) => {
+            d.turns.push(Turn { chat: chat.clone(), id: id.clone(), since: d.now, steps: [] })
+            d.mark_busy(chat, true, .None)
+        },
+        .TurnSteps(chat, steps) => {
+            for i in 0..d.turns.len() {
+                if d.turns[i].chat == chat { d.turns[i].steps = steps.clone() }
+            }
+        },
+        _ => {},
+    }
+    .None
 }
 
-fn agents() -> Vec<obt_model.Agent> {
+// ---- the servers ----
+
+fn Demo.site(d: Demo, server: str) -> Option<u64> {
+    for i in 0..d.sites.len() {
+        if d.sites[i].id == server { return .Some(i) }
+    }
+    .None
+}
+
+/// The selected server, when it is one that answers.
+fn Demo.here(d: Demo) -> Option<u64> {
+    d.site(d.server_id)
+}
+
+fn Demo.wall_ms(d: Demo) -> u64 {
+    (d.base.ns / 1_000_000).to_u64() + (d.now - d.start) / MS
+}
+
+fn Demo.stamp(d: Demo) -> str {
+    at_offset_ms(d.base, ((d.now - d.start) / MS).to_i64())
+}
+
+fn server(id: str, name: str, state: obt_model.ServerState, unread: u64, move waiting: Vec<obt_model.Waiting>, seen_ms: u64) -> obt_model.Server {
+    obt_model.Server { id: id.clone(), name: name.clone(), state, unread, waiting, seen_ms }
+}
+
+fn Demo.servers(d: Demo) -> Vec<obt_model.Server> {
+    let now = d.wall_ms()
+    let forgotten = obt_model.Waiting {
+        request_id: "\"office-1\"",
+        chat: obt_model.ChatRef.main("office-print"),
+        agent_id: "office-print",
+        agent_name: "Office Printer Helper Flash",
+        channel_name: "",
+        thread_title: "",
+        kind: .Question,
+        since_ms: now.saturating_sub(200 * 60_000),
+    }
     [
-        agent("tester", "Tester", "runs the test suite", 0),
-        agent("release", "Release Bot", "builds and ships", 2),
-        agent("docs", "Docs Writer", "keeps the manual current", 0),
+        server("vps", "vps-frankfurt", .Unknown, 0, [], 0),
+        server("home", "home (slow)", .Online, 2, [], now.saturating_sub(5 * 60_000)),
+        server("office", "office", .Offline, 4, [move forgotten], now.saturating_sub(180 * 60_000)),
     ]
 }
 
-fn approval(agent_id: str, request_id: str) -> obt_model.Approval {
-    obt_model.Approval {
-        request_id: request_id.clone(),
-        chat: obt_model.ChatRef.main(agent_id),
-        agent_id: agent_id.clone(),
-        kind: "command",
-        command: "rm -rf ./build && make release",
-        cwd: "/srv/project",
-        reason: "a clean build is needed",
-        detail: "",
+/// Connecting takes `ms`, then everything about the server arrives, part by part.
+fn Demo.connect(mut d: Demo, ms: u64) {
+    d.cancel(CONNECT)
+    d.online = false
+    d.attempt(0, ms)
+}
+
+/// One attempt to connect, `after` ms from now.
+fn Demo.attempt(mut d: Demo, after: u64, ms: u64) {
+    let name = if d.here() is .Some(s) { d.sites[s].name.clone() } else { d.server_id.clone() }
+    d.later(after, CONNECT, .Emit(.Connecting(move name)))
+    if d.here().is_none() {
+        d.later(after + 1500, CONNECT, .Emit(.Offline("office is not reachable", 30)))
+        d.later(after + 31_500, CONNECT, .Retry)
+        return
+    }
+    // The far server is slow to answer after the connection too.
+    let gap: u64 = if d.server_id == "home" { 2500 } else { 40 }
+    let at = after + ms
+    d.later(at, CONNECT, .Welcome(.Online))
+    d.later(at + gap, CONNECT, .Welcome(.Agents))
+    d.later(at + gap + 10, CONNECT, .Welcome(.Channels))
+    d.later(at + gap + 20, CONNECT, .Welcome(.Layout))
+    d.later(at + gap + 30, CONNECT, .Welcome(.Threads))
+    d.later(at + gap + 40, CONNECT, .Welcome(.Asks))
+}
+
+fn Demo.welcome(mut d: Demo, server: str, part: Part) {
+    let .Some(s) = d.site(server) else { return }
+    match part {
+        .Online => {
+            d.online = true
+            d.send_out(server, .Online(d.sites[s].name.clone()))
+            d.send_out(server, .Supports(d.sites[s].features))
+        },
+        .Agents => d.send_agents(s),
+        .Channels => d.send_channels(s),
+        .Layout => {
+            if d.sites[s].features.folders {
+                d.send_out(server, .Folders(d.sites[s].layout.clone()))
+                d.send_out(server, .Pins(d.sites[s].pins.clone()))
+            }
+        },
+        .Threads => {
+            if d.sites[s].features.threads {
+                d.send_threads(s, obt_model.ChatRef.main("release"))
+                d.send_threads(s, obt_model.ChatRef.channel("launch"))
+            }
+        },
+        .Asks => {
+            for i in 0..d.sites[s].asks.len() { d.send_ask(s, i) }
+            if !d.sites[s].started {
+                d.sites[s].started = true
+                d.start_scenes(s)
+            }
+        },
     }
 }
 
-fn message(id: str, author: obt_model.Author, text: str) -> obt_model.Message {
-    obt_model.Message { id: id.clone(), sequence: 0, turn_id: "", author, sender_id: "", sender: "", text: text.clone(), created_at: "", status: .Completed, item_type: "", extra: "" }
+fn Demo.send_agents(mut d: Demo, s: u64) {
+    d.send_out(d.sites[s].id, .Agents(d.sites[s].agents.clone()))
 }
 
-fn past(agent_id: str, i: u64) -> obt_model.Message {
-    let id = "$agent_id-$i"
-    if i % 2 == 0 {
-        return message(id, .User, "Run check number ${i / 2 + 1}, please.")
+fn Demo.send_channels(mut d: Demo, s: u64) {
+    if !d.sites[s].features.channels { return }
+    d.send_out(d.sites[s].id, .Channels(d.sites[s].channels.clone()))
+    for i in 0..d.sites[s].channels.len() {
+        let id = d.sites[s].channels[i].id.clone()
+        let tasks: Vec<obt_model.ChannelTask> = []
+        for j in d.sites[s].jobs {
+            if j.channel_id == id { tasks.push(j.task.clone()) }
+        }
+        if tasks.len() > 0 { d.send_out(d.sites[s].id, .ChannelTasks(obt_model.ChatRef.channel(id), move tasks)) }
     }
-    let text = match i % 10 {
-        1 => "## Results\n\nAll **${i % 97 + 3}** tests passed. Details in `report-$i.txt`.",
-        3 => "Steps taken:\n\n1. fetched the sources\n2. built the project\n3. ran the tests\n   - unit\n   - end to end",
-        5 => "```\n$ make test\nok   parser   0.41s\nok   storage  1.02s\n```",
-        7 => "| Module | Time | Result |\n|---|--:|---|\n| parser | 0.41 | ok |\n| storage | 1.02 | ok |",
-        _ => "Done. This answer is long enough to wrap in a narrow window, and it mentions [the docs](https://example.com/docs) along with some *emphasis* and ~~old text~~. 🎉",
+}
+
+fn Demo.threads_of(d: Demo, s: u64, owner: obt_model.ChatRef) -> Vec<obt_model.Thread> {
+    let out: Vec<obt_model.Thread> = []
+    for side in d.sites[s].sides {
+        if side.owner == owner && !side.archived { out.push(side.thread.clone()) }
     }
-    let m = message(id, .Assistant, text)
-    if i % 30 == 9 { m.extra = "image: chart.png" }
-    m
+    out
+}
+
+fn Demo.send_threads(mut d: Demo, s: u64, owner: obt_model.ChatRef) {
+    let threads = d.threads_of(s, owner)
+    d.send_out(d.sites[s].id, .Threads(owner.clone(), move threads))
+}
+
+/// Archived threads of `owner` that come after `before`; the first of them when it is "".
+fn Demo.send_archive(mut d: Demo, s: u64, owner: obt_model.ChatRef, before: str) {
+    let threads: Vec<obt_model.Thread> = []
+    let passed = before.is_empty()
+    let has_more = for side in d.sites[s].sides {
+        if !(side.owner == owner && side.archived) { continue }
+        if !passed {
+            passed = side.thread.host_thread_id == before
+            continue
+        }
+        if threads.len() >= ARCHIVE_PAGE { break true }
+        threads.push(side.thread.clone())
+    } else {
+        false
+    }
+    d.send_out(d.sites[s].id, .ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads, has_more, older: !before.is_empty() }))
+}
+
+fn Demo.side_at(d: Demo, s: u64, chat: obt_model.ChatRef) -> Option<u64> {
+    for i in 0..d.sites[s].sides.len() {
+        if d.sites[s].sides[i].owner.same_owner(chat) && d.sites[s].sides[i].thread.id == chat.thread_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Demo.agent_at(d: Demo, s: u64, id: str) -> Option<u64> {
+    for i in 0..d.sites[s].agents.len() {
+        if d.sites[s].agents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Demo.channel_at(d: Demo, s: u64, id: str) -> Option<u64> {
+    for i in 0..d.sites[s].channels.len() {
+        if d.sites[s].channels[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Demo.agent_name(d: Demo, id: str) -> str {
+    for site in d.sites {
+        for a in site.agents {
+            if a.id == id { return a.name.clone() }
+        }
+    }
+    id.clone()
+}
+
+/// The server that has the agent or channel of `chat`.
+fn Demo.owner_site(d: Demo, chat: obt_model.ChatRef) -> u64 {
+    for s in 0..d.sites.len() {
+        if chat.is_agent() && d.agent_at(s, chat.owner_id).is_some() { return s }
+        if !chat.is_agent() && d.channel_at(s, chat.owner_id).is_some() { return s }
+    }
+    0
+}
+
+/// A turn started or ended: the agent or the thread shows it, with `outcome` when it ended.
+fn Demo.mark_busy(mut d: Demo, chat: obt_model.ChatRef, busy: bool, outcome: obt_model.Outcome) {
+    let s = d.owner_site(chat)
+    if chat.is_agent_main() {
+        if d.agent_at(s, chat.owner_id) is .Some(a) { d.sites[s].agents[a].busy = busy }
+    } else if d.side_at(s, chat) is .Some(i) {
+        d.sites[s].sides[i].thread.state = if busy { .Running } else { .Idle }
+        d.sites[s].sides[i].thread.outcome = outcome
+        d.sites[s].sides[i].thread.hold = ""
+    }
+}
+
+/// Sets the unread count of a conversation; true when it was not that already.
+fn Demo.set_unread(mut d: Demo, chat: obt_model.ChatRef, count: u64) -> bool {
+    let s = d.owner_site(chat)
+    if !chat.is_main() {
+        let .Some(i) = d.side_at(s, chat) else { return false }
+        let old = d.sites[s].sides[i].thread.unread
+        d.sites[s].sides[i].thread.unread = count
+        if chat.is_agent() && d.agent_at(s, chat.owner_id) is .Some(a) {
+            let total = d.sites[s].agents[a].thread_unread + count
+            d.sites[s].agents[a].thread_unread = total.saturating_sub(old)
+        }
+        return old != count
+    }
+    if chat.is_agent() {
+        let .Some(a) = d.agent_at(s, chat.owner_id) else { return false }
+        let old = d.sites[s].agents[a].unread
+        d.sites[s].agents[a].unread = count
+        return old != count
+    }
+    let .Some(c) = d.channel_at(s, chat.owner_id) else { return false }
+    let old = d.sites[s].channels[c].unread
+    d.sites[s].channels[c].unread = count
+    old != count
+}
+
+/// Sends the list in which `chat` shows.
+fn Demo.send_list(mut d: Demo, chat: obt_model.ChatRef) {
+    let s = d.owner_site(chat)
+    if !chat.is_main() { d.send_threads(s, chat.root()) }
+    if chat.is_agent() { d.send_agents(s) } else { d.send_channels(s) }
+}
+
+// ---- conversations ----
+
+fn Demo.talk(mut d: Demo, chat: obt_model.ChatRef) -> u64 {
+    for i in 0..d.talks.len() {
+        if d.talks[i].chat == chat { return i }
+    }
+    let s = d.owner_site(chat)
+    let messages = history(d.base, chat, d.sites[s].agents)
+    d.talks.push(Talk { chat: chat.clone(), messages })
+    d.talks.len() - 1
+}
+
+/// Adds a message, or replaces the one with its id.
+fn Demo.write(mut d: Demo, chat: obt_model.ChatRef, move m: obt_model.Message) {
+    let t = d.talk(chat)
+    for i in 0..d.talks[t].messages.len() {
+        if d.talks[t].messages[i].id == m.id {
+            // A message that grew keeps its place and its time.
+            m.sequence = d.talks[t].messages[i].sequence
+            m.created_at = d.talks[t].messages[i].created_at.clone()
+            d.talks[t].messages[i] = move m
+            return
+        }
+    }
+    if !chat.is_agent() { m.sequence = d.talks[t].messages.len() + 1 }
+    d.talks[t].messages.push(move m)
+}
+
+fn Demo.turn_at(d: Demo, chat: obt_model.ChatRef) -> Option<u64> {
+    for i in 0..d.turns.len() {
+        if d.turns[i].chat == chat { return .Some(i) }
+    }
+    .None
 }
 
 /// The newest page, or the one that ends where `cursor` points.
-fn Demo.page(d: Demo, agent_id: str, cursor: str) -> obt_model.Page {
-    let total: u64 = if agent_id == "tester" { HISTORY } else { 4 }
-    let end = if cursor.is_empty() { total } else { std.num.parse_u64(cursor) ?? total }
+fn Demo.page(mut d: Demo, chat: obt_model.ChatRef, cursor: str) -> obt_model.Page {
+    let t = d.talk(chat)
+    let total = d.talks[t].messages.len()
+    let end = if cursor.is_empty() { total } else { std.num.min<u64>(std.num.parse_u64(cursor) ?? total, total) }
     let start = end.saturating_sub(PAGE)
     let messages: Vec<obt_model.Message> = []
-    for i in start..end { messages.push(past(agent_id, i)) }
-    if cursor.is_empty() {
-        let n: u64 = 0
-        for s in d.said {
-            if s.agent_id == agent_id {
-                messages.push(message("$agent_id-said-$n", if s.mine { .User } else { .Assistant }, s.text))
-                n += 1
-            }
-        }
+    for i in start..end { messages.push(d.talks[t].messages[i].clone()) }
+    let turn = ""
+    let age: u64 = 0
+    if d.turn_at(chat) is .Some(i) {
+        turn = d.turns[i].id.clone()
+        age = (d.now - d.turns[i].since) / MS
     }
     obt_model.Page {
-        chat: obt_model.ChatRef.main(agent_id),
-        active_turn_id: "",
+        chat: chat.clone(),
+        active_turn_id: move turn,
         revision: d.revision,
         messages,
         older_cursor: if start == 0 { "" } else { "$start" },
         older: !cursor.is_empty(),
-        turn_age_ms: 0,
+        turn_age_ms: age,
     }
 }
 
-fn Demo.is_busy(d: Demo, agent_id: str) -> bool {
-    for a in d.busy {
-        if a == agent_id { return true }
-    }
-    false
-}
-
-fn Demo.send(mut d: Demo, move agent_id: str, move text: str, move client_id: str) {
-    if text.contains("fail") {
-        d.later(600, "", .SendFailed(move client_id, "the host refused it"))
-        return
-    }
-    d.later(200, "", .Sent(client_id.clone()))
-    if d.is_busy(agent_id) {
-        d.queue.push(Waiting { agent_id: agent_id.clone(), text: move text, id: move client_id })
-        d.publish_queue(agent_id)
-        return
-    }
-    d.start(move agent_id, move text)
-}
-
-fn Demo.start(mut d: Demo, move agent_id: str, move text: str) {
-    let lower = text.lower()
-    d.said.push(Said { agent_id: agent_id.clone(), mine: true, text: move text })
-    if lower.contains("question") {
-        d.later(600, "", .PromptAsked(questions(agent_id)))
-    } else if lower.contains("approve") {
-        d.later(600, "", .ApprovalAsked(approval(agent_id, "apr-tester")))
-    } else if lower.contains("disconnect") {
-        d.later(600, "", .Offline("connection lost", 4))
-        d.later(4600, "", .Connecting(d.server.clone()))
-        d.connect(5200)
-    } else {
-        d.reply(agent_id, "Here is what I found.\n\n## Summary\n\nThe suite is **green**. Accents (café, naïve), wide characters 漢字 and emoji 🎉 render as they should.\n\n- parser: `ok`\n- storage: `ok`\n\n```\nfn main() {\n    println(\"hello\")\n}\n```\n\n| Module | Tests |\n|---|--:|\n| parser | 41 |\n| storage | 102 |\n\nSend *question*, *approve*, *disconnect* or *fail* to see the other cases.")
+/// The steps of a turn that was already running when the conversation was opened.
+fn Demo.tell_steps(mut d: Demo, server: str, chat: obt_model.ChatRef) {
+    if d.turn_at(chat) is .Some(i) && d.turns[i].steps.len() > 0 {
+        d.send_out(server, .TurnSteps(chat.clone(), d.turns[i].steps.clone()))
     }
 }
 
-/// Plays one turn: two tool steps, then the answer in small fragments.
-fn Demo.reply(mut d: Demo, agent_id: str, text: str) {
+/// A message written into a channel.
+fn Demo.said(mut d: Demo, server: str, live: bool, chat: obt_model.ChatRef, move m: obt_model.Message) {
+    // Written now, however long ago it was planned.
+    m.created_at = d.stamp()
+    let s = d.owner_site(chat)
+    if d.channel_at(s, chat.owner_id) is .Some(c) && chat.is_main() {
+        d.sites[s].channels[c].preview = m.text.clone()
+        d.sites[s].channels[c].preview_author = m.sender.clone()
+        d.sites[s].channels[c].updated_at = m.created_at.clone()
+    }
+    d.write(chat, move m)
+    if live && d.open == chat {
+        d.revision += 1
+        let page = d.page(chat, "")
+        d.send_out(server, .PageLoaded(move page))
+    }
+}
+
+/// A message nobody asked for: the list shows it as unread.
+fn Demo.news(mut d: Demo, server: str, live: bool, chat: obt_model.ChatRef) {
     d.seq += 1
-    let turn = agent_id.clone()
-    let turn_id = "turn-${d.seq}"
-    d.busy.push(agent_id.clone())
-    d.later(100, turn, .TurnStarted(obt_model.ChatRef.main(agent_id), turn_id.clone()))
-    d.later(400, turn, .TurnSteps(obt_model.ChatRef.main(agent_id), [step("reading the project files")]))
-    d.later(1400, turn, .TurnSteps(obt_model.ChatRef.main(agent_id), [step("reading the project files"), step("running make test")]))
-    let at: u64 = 2400
+    let text = "I noticed something while you were away."
+    d.write(chat, message("news-${d.seq}", .Assistant, text, d.stamp()))
+    let s = d.owner_site(chat)
+    if d.agent_at(s, chat.owner_id) is .Some(a) && chat.is_agent() {
+        d.sites[s].agents[a].preview = text
+        d.sites[s].agents[a].updated_at = d.stamp()
+        let _ = d.set_unread(chat, d.sites[s].agents[a].unread + 1)
+    }
+    if live { d.send_list(chat) }
+}
+
+// ---- turns ----
+
+fn turn_key(chat: obt_model.ChatRef) -> str {
+    "turn:${chat.owner_key()}/${chat.thread_id}"
+}
+
+fn step(n: u64, detail: str, error: str) -> obt_model.Step {
+    obt_model.Step { call_id: "call-$n", detail: detail.clone(), error: error.clone() }
+}
+
+/// Plays one turn in `chat`: a tool step every `gap` ms, then the answer in small fragments, then
+/// `status`.
+fn Demo.reply(mut d: Demo, chat: obt_model.ChatRef, move details: Vec<str>, gap: u64, text: str, status: str) {
+    d.seq += 1
+    let key = turn_key(chat)
+    let turn = "turn-${d.seq}"
+    let failing = "exit 1"
+    d.later(100, key, .Emit(.TurnStarted(chat.clone(), turn.clone())))
+    let steps: Vec<obt_model.Step> = []
+    let at: u64 = 300
+    for i in 0..details.len() {
+        // A detail that ends with "!" is a step that fails.
+        let failed = details[i].ends_with("!")
+        let detail = if failed { details[i][0..details[i].len() - 1].clone() } else { details[i].clone() }
+        steps.push(step(i, detail, if failed { failing } else { "" }))
+        d.later(at, key, .Emit(.TurnSteps(chat.clone(), steps.clone())))
+        at += gap
+    }
+    let message_id = "live-$turn"
+    let created = d.stamp()
     let piece = ""
     let count: u64 = 0
     for c in text.chars() {
         std.text.push_scalar(mut piece, c)
         count += 1
-        if count < 12 { continue }
-        d.fragment(at, agent_id, turn_id, std.mem.replace(mut piece, ""))
+        if count < PIECE { continue }
+        d.fragment(at, key, turn, message_id, chat, std.mem.replace(mut piece, ""), created)
         count = 0
-        at += 80
+        at += PIECE_MS
     }
-    if !piece.is_empty() { d.fragment(at, agent_id, turn_id, move piece) }
-    d.said.push(Said { agent_id: agent_id.clone(), mine: false, text: text.clone() })
-    d.later(at + 100, turn, .TurnCompleted(obt_model.ChatRef.main(agent_id), "completed"))
+    if !piece.is_empty() {
+        d.fragment(at, key, turn, message_id, chat, move piece, created)
+        at += PIECE_MS
+    }
+    d.later(at + 100, key, .Finish(chat.clone(), status.clone()))
 }
 
-fn Demo.fragment(mut d: Demo, at: u64, agent_id: str, turn_id: str, move text: str) {
-    d.revision += 1
-    d.later(at, agent_id, .TextDelta(obt_model.Delta {
-        chat: obt_model.ChatRef.main(agent_id),
-        turn_id: turn_id.clone(),
-        message_id: "live-$turn_id",
+fn Demo.fragment(mut d: Demo, at: u64, key: str, turn: str, message_id: str, chat: obt_model.ChatRef, move text: str, created: str) {
+    d.later(at, key, .Emit(.TextDelta(obt_model.Delta {
+        chat: chat.clone(),
+        turn_id: turn.clone(),
+        message_id: message_id.clone(),
         text,
-        created_at: "",
-        revision: d.revision,
+        created_at: created.clone(),
+        revision: 0,
         item_type: "",
-    }))
+    })))
 }
 
-fn step(detail: str) -> obt_model.Step {
-    obt_model.Step { call_id: detail.clone(), detail: detail.clone(), error: "" }
-}
-
-fn Demo.turn_over(mut d: Demo, agent_id: str) {
-    let busy: Vec<str> = []
-    for a in d.busy {
-        if a != agent_id { busy.push(a.clone()) }
+fn Demo.finish(mut d: Demo, server: str, live: bool, chat: obt_model.ChatRef, status: str) {
+    let kept: Vec<Turn> = []
+    let ran = false
+    for t in move std.mem.replace(mut d.turns, []) {
+        if t.chat == chat { ran = true } else { kept.push(move t) }
     }
-    d.busy = move busy
+    d.turns = move kept
+    if !ran && status == "completed" { return }
+
+    let t = d.talk(chat)
+    let result: obt_model.MessageStatus = if status == "failed" { .Failed } else if status == "interrupted" { .Interrupted } else { .Completed }
+    for i in 0..d.talks[t].messages.len() {
+        if d.talks[t].messages[i].status == .Streaming { d.talks[t].messages[i].status = result }
+    }
+    let outcome: obt_model.Outcome = if status == "failed" { .Failed } else if status == "interrupted" { .Interrupted } else { .Completed }
+    d.mark_busy(chat, false, outcome)
+    if live {
+        d.send_out(server, .TurnCompleted(chat.clone(), status.clone()))
+        if !chat.is_main() { d.send_threads(d.owner_site(chat), chat.root()) }
+    }
+    d.next_queued(chat)
+}
+
+/// The next message waiting for `chat` gets its turn.
+fn Demo.next_queued(mut d: Demo, chat: obt_model.ChatRef) {
     let next: Option<str> = .None
-    let kept: Vec<Waiting> = []
-    for w in std.mem.replace(mut d.queue, []) {
-        if next is .None && w.agent_id == agent_id {
-            next = .Some(w.text.clone())
-        } else {
-            kept.push(Waiting { agent_id: w.agent_id.clone(), text: w.text.clone(), id: w.id.clone() })
-        }
+    let kept: Vec<Queued> = []
+    for q in move std.mem.replace(mut d.queue, []) {
+        if next is .None && q.chat == chat { next = .Some(q.text.clone()) } else { kept.push(move q) }
     }
     d.queue = move kept
-    if next is .Some(text) {
-        d.publish_queue(agent_id)
-        d.start(agent_id.clone(), text.clone())
-        let page = d.page(agent_id, "")
-        d.later(20, "", .PageLoaded(move page))
+    let .Some(text) = next else { return }
+    d.publish_queue(chat)
+    d.seq += 1
+    d.write(chat, message("sent-${d.seq}", .User, text, d.stamp()))
+    d.later(20, "", .Page(chat.clone(), ""))
+    d.later(30, "", .Run(chat.clone(), move text))
+}
+
+fn Demo.publish_queue(mut d: Demo, chat: obt_model.ChatRef) {
+    let items: Vec<obt_model.QueueItem> = []
+    for q in d.queue {
+        if q.chat == chat { items.push(obt_model.QueueItem { id: q.id.clone(), text: q.text.clone(), status: "queued", error: "" }) }
+    }
+    d.tell(150, .Queue(chat.clone(), move items))
+}
+
+/// Stops the turn of `chat` and takes back what it was asking.
+fn Demo.interrupt(mut d: Demo, chat: obt_model.ChatRef) {
+    let .Some(s) = d.here() else { return }
+    if !chat.is_agent() {
+        for i in 0..d.sites[s].jobs.len() {
+            if d.sites[s].jobs[i].channel_id == chat.owner_id { d.stop_task(s, d.sites[s].jobs[i].task.id.clone()) }
+        }
+        return
+    }
+    d.cancel(turn_key(chat))
+    for i in 0..d.sites[s].asks.len() {
+        if d.sites[s].asks[i].chat == chat { d.later(50, "", .Resolve(d.sites[s].asks[i].id.clone())) }
+    }
+    // A thread can be running without a turn the demo plays.
+    let running = d.turn_at(chat).is_some()
+    if !running && d.side_at(s, chat) is .Some(i) && d.sites[s].sides[i].thread.state == .Running { running = true }
+    if !running && chat.is_main() && d.agent_at(s, chat.owner_id) is .Some(a) { running = d.sites[s].agents[a].busy }
+    if running { d.later(150, turn_key(chat), .Finish(chat.clone(), "interrupted")) }
+}
+
+// ---- questions and approvals ----
+
+fn Demo.send_ask(mut d: Demo, s: u64, i: u64) {
+    if d.sites[s].asks[i].prompt is .Some(p) { d.send_out(d.sites[s].id, .PromptAsked(p.clone())) }
+    if d.sites[s].asks[i].approval is .Some(a) { d.send_out(d.sites[s].id, .ApprovalAsked(a.clone())) }
+}
+
+/// A new request, or one that arrives again because the network learned its thread.
+fn Demo.asked(mut d: Demo, server: str, live: bool, move asked: Asked) {
+    let .Some(s) = d.site(server) else { return }
+    d.drop_ask(s, asked.id)
+    d.sites[s].asks.push(move asked)
+    if live { d.send_ask(s, d.sites[s].asks.len() - 1) }
+}
+
+/// The conversation the request was in, when it was still waiting.
+fn Demo.drop_ask(mut d: Demo, s: u64, id: str) -> Option<obt_model.ChatRef> {
+    let chat: Option<obt_model.ChatRef> = .None
+    let kept: Vec<Asked> = []
+    for a in move std.mem.replace(mut d.sites[s].asks, []) {
+        if a.id == id { chat = .Some(a.chat.clone()) } else { kept.push(move a) }
+    }
+    d.sites[s].asks = move kept
+    chat
+}
+
+fn Demo.resolve(mut d: Demo, server: str, live: bool, id: str) {
+    let .Some(s) = d.site(server) else { return }
+    if d.drop_ask(s, id) is .Some(chat) {
+        if live { d.send_out(server, .InputResolved(chat.clone(), id.clone())) }
     }
 }
 
-fn Demo.interrupt(mut d: Demo, agent_id: str) {
-    if !d.is_busy(agent_id) { return }
-    let i: u64 = 0
-    while i < d.plan.len() {
-        if d.plan[i].turn == agent_id {
-            let _ = d.plan.remove(i) catch { std.NotFound { .. } => break }
-        } else {
-            i += 1
+/// The user answered: the request goes away and the agent goes on with `text`.
+fn Demo.answered(mut d: Demo, id: str, text: str) {
+    let .Some(s) = d.here() else { return }
+    let asker = ""
+    for a in d.sites[s].asks {
+        if a.id != id { continue }
+        if a.approval is .Some(p) { asker = p.agent_id.clone() }
+        if a.prompt is .Some(q) { asker = q.agent_id.clone() }
+    }
+    let .Some(chat) = d.drop_ask(s, id) else { return }
+    d.tell(50, .InputResolved(chat.clone(), id.clone()))
+    if !chat.is_agent() {
+        d.answered_in_channel(s, chat, asker, text)
+    } else if !chat.is_unknown() {
+        d.reply(chat, ["carrying on"], 400, text, "completed")
+    }
+}
+
+// ---- commands ----
+
+fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
+    match move command {
+        .RequestCode(email) => d.tell(500, .CodeSent("$email (demo: any code works, 000000 is refused)")),
+        .VerifyCode(email, code) => {
+            if code == "000000" {
+                d.tell(400, .Failure("Wrong code. Try again."))
+            } else {
+                d.plan_at(300, "", "", .Emit(.LoggedIn(move email)))
+                d.plan_at(400, "", "", .Emit(.Servers(d.servers())))
+            }
+        },
+        .Logout => d.plan_at(100, "", "", .Emit(.LoggedOut)),
+        .SelectServer(id, epoch) => {
+            d.cancel(CONNECT)
+            d.server_id = id.clone()
+            d.epoch = epoch
+            d.open = obt_model.ChatRef.main("")
+            d.connect(if id == "home" { 14_000 } else { 500 })
+        },
+        .Reconnect => d.connect(if d.server_id == "home" { 6000 } else { 400 }),
+        .RefreshAgents => d.later(100, "", .Welcome(.Agents)),
+        .OpenChat(chat) => {
+            d.open = chat.clone()
+            let wait: u64 = if d.server_id == "home" { 5000 } else { 150 }
+            d.later(wait, "", .Page(chat.clone(), ""))
+            d.publish_queue(chat)
+        },
+        .LoadOlder(chat, cursor) => {
+            if d.older_fails {
+                d.older_fails = false
+                d.tell(1200, .OlderFailed(chat.clone(), "the host did not answer in time"))
+            } else {
+                let wait: u64 = if d.server_id == "home" { 5000 } else { 700 }
+                d.later(wait, "", .Page(chat.clone(), move cursor))
+            }
+        },
+        .Send(chat, text, client_id) => d.send(chat, text, client_id),
+        .Interrupt(chat) => d.interrupt(chat),
+        .StopTask(_, task) => {
+            if d.here() is .Some(s) { d.stop_task(s, task) }
+        },
+        .CancelQueued(chat, item) => {
+            let kept: Vec<Queued> = []
+            for q in move std.mem.replace(mut d.queue, []) {
+                if q.id != item { kept.push(move q) }
+            }
+            d.queue = move kept
+            d.publish_queue(chat)
+        },
+        .MarkRead(chat, _) => {
+            if d.set_unread(chat, 0) { d.send_list(chat) }
+        },
+        .MarkAllRead(chats) => {
+            for c in chats {
+                let _ = d.set_unread(c, 0)
+            }
+            if d.here() is .Some(s) {
+                d.send_agents(s)
+                d.send_channels(s)
+            }
+        },
+        .AnswerPrompt(id, answers) => {
+            let text = "Thanks. You answered:\n\n"
+            for a in answers {
+                // A secret is never echoed back.
+                let shown = if a.question_id == "password" { "(hidden)" } else { std.text.join(a.values, ", ") }
+                text.push("- **${a.question_id}**: $shown\n")
+            }
+            d.answered(id, text)
+        },
+        .AnswerApproval(id, approved) => d.answered(id, if approved { "Approved. I ran it and it finished without errors." } else { "Denied. I left everything as it was." }),
+        .LoadThreads(owner) => {
+            if d.here() is .Some(s) { d.send_threads(s, owner) }
+        },
+        .LoadArchived(owner, _, before) => {
+            if d.here() is .Some(s) { d.send_archive(s, owner, before) }
+        },
+        .StartThread(owner, text, client_id) => d.start_thread(owner, text, client_id),
+        .RenameThread(chat, title) => d.rename_thread(chat, title),
+        .ArchiveThread(chat) => d.archive_thread(chat),
+        .RestoreThread(chat) => d.restore_thread(chat),
+        .CreateFolder(name, parent) => d.create_folder(name, parent),
+        .RenameFolder(id, name) => d.rename_folder(id, name),
+        .DeleteFolder(id) => d.delete_folder(id),
+        .MoveFolder(id, parent, before) => d.move_folder(id, parent, before),
+        .PlaceChat(chat, folder, before) => d.place_chat(chat, folder, before),
+        .SetPins(pins) => {
+            if d.here() is .Some(s) {
+                d.sites[s].pins = pins.clone()
+                d.tell(200, .Pins(move pins))
+            }
+        },
+        // The demo keeps nothing between runs.
+        .SaveState(_) => {},
+        .Quit => {},
+    }
+}
+
+fn Demo.send(mut d: Demo, chat: obt_model.ChatRef, text: str, client_id: str) {
+    let command = text.trim()
+    if command == "/notsent" {
+        d.tell(600, .SendFailed(client_id.clone(), "the host refused it"))
+        return
+    }
+    d.tell(200, .Sent(client_id.clone()))
+    if !chat.is_agent() {
+        d.send_to_channel(chat, text)
+        return
+    }
+    // Messages and commands that make the agent work wait for the turn; the others act at once.
+    let works = !command.starts_with("/") || command == "/slow" || command == "/stream" || command == "/queue" || command == "/failturn"
+    if works && d.turn_at(chat).is_some() {
+        d.queue.push(Queued { chat: chat.clone(), text: text.clone(), id: client_id.clone() })
+        d.publish_queue(chat)
+        return
+    }
+    d.write(chat, message("sent-$client_id", .User, text, d.stamp()))
+    d.run_command(chat, text)
+}
+
+// ---- threads ----
+
+fn Demo.start_thread(mut d: Demo, owner: obt_model.ChatRef, text: str, client_id: str) {
+    let .Some(s) = d.here() else { return }
+    d.seq += 1
+    let id = "new-${d.seq}"
+    let chat = obt_model.ChatRef { kind: owner.kind, owner_id: owner.owner_id.clone(), thread_id: id.clone() }
+    let first = text.trim()
+    let end = std.num.min<u64>(first.len(), 32)
+    let thread = obt_model.Thread {
+        id: id.clone(),
+        host_thread_id: "th-$id",
+        title: first[0..first.floor_char_boundary(end)].clone(),
+        state: .Idle,
+        outcome: .None,
+        hold: "",
+        turn_id: "",
+        updated_at: d.stamp(),
+        unread: 0,
+    }
+    d.sites[s].sides.insert(0, Side { owner: owner.clone(), thread: thread.clone(), archived: false }) catch { std.NotFound { .. } => assert false }
+    d.open = chat.clone()
+    d.tell(200, .ThreadStarted(client_id.clone(), chat.clone(), move thread))
+    d.tell(250, .Sent(client_id.clone()))
+    d.write(chat, message("sent-$client_id", .User, text, d.stamp()))
+    if chat.is_agent() {
+        d.later(300, "", .Run(chat.clone(), text.clone()))
+    } else {
+        d.later(600, "", .Say(chat.clone(), signed(message("thread-${d.seq}", .Agent, "I will take this one in the thread.", d.stamp()), "copy-sonnet", d.agent_name("copy-sonnet"))))
+    }
+    // The host names the thread after a moment.
+    d.sites[s].sides[0].thread.title = "About: ${d.sites[s].sides[0].thread.title}"
+    d.later(3000, "", .Threads(owner.clone()))
+}
+
+fn Demo.rename_thread(mut d: Demo, chat: obt_model.ChatRef, title: str) {
+    let .Some(s) = d.here() else { return }
+    let .Some(i) = d.side_at(s, chat) else { return }
+    if title.trim() == "deny" {
+        d.tell(400, .ThreadFailed(chat.clone(), "The name is already taken."))
+        return
+    }
+    d.sites[s].sides[i].thread.title = title.clone()
+    d.tell(200, .Threads(chat.root(), d.threads_of(s, chat.root())))
+}
+
+fn Demo.archive_thread(mut d: Demo, chat: obt_model.ChatRef) {
+    let .Some(s) = d.here() else { return }
+    let .Some(i) = d.side_at(s, chat) else { return }
+    let state = d.sites[s].sides[i].thread.state
+    if state == .Running || state == .Queued {
+        d.tell(200, .ThreadFailed(chat.clone(), "Stop the thread first."))
+        return
+    }
+    let _ = d.set_unread(chat, 0)
+    d.sites[s].sides[i].archived = true
+    d.sites[s].sides[i].thread.state = .Archived
+    d.send_threads(s, chat.root())
+    d.send_archive(s, chat.root(), "")
+}
+
+fn Demo.restore_thread(mut d: Demo, chat: obt_model.ChatRef) {
+    let .Some(s) = d.here() else { return }
+    let .Some(i) = d.side_at(s, chat) else { return }
+    d.sites[s].sides[i].archived = false
+    d.sites[s].sides[i].thread.state = .Idle
+    d.send_threads(s, chat.root())
+    d.send_archive(s, chat.root(), "")
+}
+
+// ---- folders ----
+
+/// The folder that refuses every change.
+const LOCKED: str = "f-legal"
+const NO_RIGHTS: str = "you cannot change folders on this server"
+
+fn Demo.refuse(mut d: Demo, chat: obt_model.ChatRef, what: str, reason: str) {
+    d.tell(500, .Refused(chat.clone(), what.clone(), reason.clone()))
+}
+
+fn Demo.send_layout(mut d: Demo, s: u64) {
+    d.tell(200, .Folders(d.sites[s].layout.clone()))
+}
+
+fn Demo.create_folder(mut d: Demo, name: str, parent: str) {
+    let .Some(s) = d.here() else { return }
+    let nowhere = obt_model.ChatRef.main("")
+    if !d.sites[s].features.edit_folders || parent == LOCKED {
+        d.refuse(nowhere, "create-folder", NO_RIGHTS)
+        return
+    }
+    for f in d.sites[s].layout.folders {
+        if f.name.lower() == name.lower() {
+            d.refuse(nowhere, "create-folder", "a folder with this name exists")
+            return
         }
     }
-    d.later(150, agent_id, .TurnCompleted(obt_model.ChatRef.main(agent_id), "interrupted"))
+    d.seq += 1
+    d.sites[s].layout.folders.push(obt_model.Folder { id: "f-new-${d.seq}", name: name.clone(), parent_id: parent.clone() })
+    if parent.is_empty() { d.sites[s].layout.unfiled_at += 1 }
+    d.send_layout(s)
 }
 
-fn Demo.publish_queue(mut d: Demo, agent_id: str) {
-    let items: Vec<obt_model.QueueItem> = []
-    for w in d.queue {
-        if w.agent_id == agent_id { items.push(obt_model.QueueItem { id: w.id.clone(), text: w.text.clone(), status: "queued", error: "" }) }
+fn Demo.rename_folder(mut d: Demo, id: str, name: str) {
+    let .Some(s) = d.here() else { return }
+    if !d.sites[s].features.edit_folders || id == LOCKED {
+        d.refuse(obt_model.ChatRef.main(""), "rename-folder", NO_RIGHTS)
+        return
     }
-    d.later(250, "", .Queue(obt_model.ChatRef.main(agent_id), move items))
-}
-
-fn choice(label: str, description: str) -> obt_model.Choice {
-    obt_model.Choice { label: label.clone(), description: description.clone() }
-}
-
-priv fn question(id: str, header: str, text: str, secret: bool, multi: bool, move choices: Vec<obt_model.Choice>) -> obt_model.Question {
-    obt_model.Question { id: id.clone(), header: header.clone(), text: text.clone(), detail: "", secret, multi, choices }
-}
-
-fn questions(agent_id: str) -> obt_model.Prompt {
-    obt_model.Prompt {
-        request_id: "\"ask-1\"",
-        chat: obt_model.ChatRef.main(agent_id),
-        agent_id: agent_id.clone(),
-        questions: [
-            question("target", "Release", "Where should the build go?", false, false, [choice("staging", "safe to break"), choice("production", "live users")]),
-            question("checks", "Checks", "Which checks should run first?", false, true, [choice("unit", ""), choice("lint", ""), choice("end to end", "slow")]),
-            question("password", "Secret", "Password for the package registry", true, false, []),
-        ],
+    for i in 0..d.sites[s].layout.folders.len() {
+        if d.sites[s].layout.folders[i].id == id { d.sites[s].layout.folders[i].name = name.clone() }
     }
+    d.send_layout(s)
+}
+
+fn Demo.delete_folder(mut d: Demo, id: str) {
+    let .Some(s) = d.here() else { return }
+    if !d.sites[s].features.edit_folders || id == LOCKED {
+        d.refuse(obt_model.ChatRef.main(""), "delete-folder", NO_RIGHTS)
+        return
+    }
+    let parent = ""
+    let folders: Vec<obt_model.Folder> = []
+    for f in d.sites[s].layout.folders {
+        if f.id == id { parent = f.parent_id.clone() } else { folders.push(f.clone()) }
+    }
+    for i in 0..folders.len() {
+        if folders[i].parent_id == id { folders[i].parent_id = parent.clone() }
+    }
+    d.sites[s].layout.folders = move folders
+    let placed: Vec<obt_model.Placement> = []
+    for p in d.sites[s].layout.placed {
+        if p.folder_id != id {
+            placed.push(p.clone())
+        } else if !parent.is_empty() {
+            placed.push(obt_model.Placement { chat_id: p.chat_id.clone(), folder_id: parent.clone() })
+        }
+    }
+    d.sites[s].layout.placed = move placed
+    d.send_layout(s)
+}
+
+fn Demo.move_folder(mut d: Demo, id: str, parent: str, before: str) {
+    let .Some(s) = d.here() else { return }
+    if !d.sites[s].features.edit_folders || id == LOCKED || parent == LOCKED {
+        d.refuse(obt_model.ChatRef.main(""), "move-folder", NO_RIGHTS)
+        return
+    }
+    let moved: Option<obt_model.Folder> = .None
+    let folders: Vec<obt_model.Folder> = []
+    for f in d.sites[s].layout.folders {
+        if f.id == id { moved = .Some(f.clone()) } else { folders.push(f.clone()) }
+    }
+    let .Some(folder) = moved else { return }
+    folder.parent_id = parent.clone()
+    let at = folders.len()
+    for i in 0..folders.len() {
+        if folders[i].id == before { at = i }
+    }
+    folders.insert(at, move folder) catch { std.NotFound { .. } => assert false }
+    d.sites[s].layout.folders = move folders
+    d.send_layout(s)
+}
+
+fn Demo.place_chat(mut d: Demo, chat: obt_model.ChatRef, folder: str, before: str) {
+    let .Some(s) = d.here() else { return }
+    if !d.sites[s].features.edit_folders || folder == LOCKED {
+        d.refuse(chat, "place", NO_RIGHTS)
+        return
+    }
+    let placed: Vec<obt_model.Placement> = []
+    for p in d.sites[s].layout.placed {
+        if p.chat_id != chat.owner_id { placed.push(p.clone()) }
+    }
+    if !folder.is_empty() { placed.push(obt_model.Placement { chat_id: chat.owner_id.clone(), folder_id: folder.clone() }) }
+    d.sites[s].layout.placed = move placed
+    let order: Vec<str> = []
+    for id in d.sites[s].layout.order {
+        if id == before { order.push(chat.owner_id.clone()) }
+        if id != chat.owner_id { order.push(id.clone()) }
+    }
+    if before.is_empty() { order.push(chat.owner_id.clone()) }
+    d.sites[s].layout.order = move order
+    d.send_layout(s)
 }

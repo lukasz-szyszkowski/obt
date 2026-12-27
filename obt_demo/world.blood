@@ -1,0 +1,417 @@
+namespace obt_demo
+
+// The made-up servers: who is on them, how they are filed and what was said before the demo began.
+// Every name and text here is invented.
+
+/// Release Pipeline Helper has this many messages in its main chat.
+const HISTORY: u64 = 2000
+const ARCHIVED: u64 = 45
+const MINUTE: u64 = 60_000
+const HOUR: u64 = 60
+const DAY: u64 = 1440
+
+/// A side thread and whose it is.
+struct Side {
+    owner: obt_model.ChatRef
+    thread: obt_model.Thread
+    archived: bool
+}
+
+/// A task of a channel.
+struct Job {
+    channel_id: str
+    task: obt_model.ChannelTask
+}
+
+/// A question or approval that nobody has answered. It is sent again after every connect.
+struct Asked {
+    id: str
+    chat: obt_model.ChatRef
+    prompt: Option<obt_model.Prompt>
+    approval: Option<obt_model.Approval>
+}
+
+struct Site {
+    id: str
+    name: str
+    features: obt_model.Features
+    agents: Vec<obt_model.Agent>
+    channels: Vec<obt_model.Channel>
+    jobs: Vec<Job>
+    sides: Vec<Side>
+    layout: obt_model.FolderLayout
+    pins: obt_model.PinSet
+    asks: Vec<Asked>
+    // The things that happen on their own have been set going.
+    started: bool
+}
+
+/// The moment `minutes` before the demo began, in the host's format.
+fn ago(base: std.time.Timestamp, minutes: u64) -> str {
+    at_offset_ms(base, 0 - (minutes * MINUTE).to_i64())
+}
+
+fn at_offset_ms(base: std.time.Timestamp, ms: i64) -> str {
+    let at = try std.time.add(base, std.time.millis(ms))
+    match at {
+        .Ok(t) => std.time.format_rfc3339(t),
+        .Err(_) => std.time.format_rfc3339(base),
+    }
+}
+
+fn all_features(on: bool) -> obt_model.Features {
+    obt_model.Features { threads: on, rename: on, archived: on, thread_reads: on, older_pages: true, channels: on, folders: on, pins: on, edit_folders: on, channel_threads: on }
+}
+
+priv fn agent(base: std.time.Timestamp, id: str, name: str, title: str, unread: u64, minutes: u64, preview: str) -> obt_model.Agent {
+    let model = if name.ends_with("Flash") { "flash-3" } else { "sonnet-5" }
+    obt_model.Agent {
+        id: id.clone(),
+        name: name.clone(),
+        title: title.clone(),
+        model,
+        preview: preview.clone(),
+        updated_at: ago(base, minutes),
+        busy: false,
+        unread,
+        thread_unread: 0,
+    }
+}
+
+priv fn team(base: std.time.Timestamp) -> Vec<obt_model.Agent> {
+    [
+        agent(base, "release", "Release Pipeline Helper Sonnet", "builds and ships", 0, 2, "The release is ready to go."),
+        agent(base, "daily", "Daily Planning Assistant Sonnet", "plans the week", 0, 40, "Your plan for Monday is ready."),
+        agent(base, "spec-sonnet", "Product Spec Writer Sonnet", "writes specs", 4, 3 * HOUR, "Draft is ready. Two open questions."),
+        agent(base, "spec-flash", "Product Spec Writer Flash", "writes specs", 1, 3 * DAY, "Done."),
+        agent(base, "spec-review", "Product Spec Reviewer Sonnet", "reviews specs", 14, 5 * HOUR, "I found 6 gaps in section 3."),
+        agent(base, "interview", "Customer Interview Notes Flash", "keeps call notes", 2, 5 * DAY, "Notes from 4 calls are in the file."),
+        agent(base, "release-flash", "Release Pipeline Helper Flash", "quick build checks", 3, 2 * DAY, "The nightly build passed."),
+        agent(base, "invoice", "Invoice Reconciliation Checker Flash", "matches payments", 0, 9, "Which month do you mean?"),
+        agent(base, "logs", "Server Log Watcher Flash", "reads the logs", 6, 4 * DAY, "Three new warnings in the proxy log."),
+        agent(base, "backup-sonnet", "Nightly Backup Verifier Sonnet", "restores backups to test them", 2, 7 * HOUR, "Last restore matched the source."),
+        agent(base, "backup-flash", "Nightly Backup Verifier Flash", "restores backups to test them", 5, 6 * DAY, "Backup 18 is smaller than usual."),
+        agent(base, "price-sonnet", "Competitor Price Research Sonnet", "tracks prices", 3, 8 * DAY, "The table has 14 products now."),
+        agent(base, "price-flash", "Competitor Price Research Flash", "tracks prices", 1, 9 * DAY, "No price changed this week."),
+        agent(base, "copy-sonnet", "Launch Copy Helper Sonnet", "writes launch copy", 0, 6, "First draft in a minute."),
+        agent(base, "copy-flash", "Launch Copy Helper Flash", "writes short copy", 7, 3 * DAY, "Ten subject lines, shortest first."),
+        agent(base, "banner", "Launch Banner Maker Sonnet", "draws banners", 2, 11 * DAY, "Three sizes are in the folder."),
+        agent(base, "market", "Market Scout Research Flash", "watches the market", 0, 8, "Both start at 12 EUR."),
+        agent(base, "polish", "Translator Polish Documents Sonnet", "translates into Polish", 0, 2 * DAY, "The manual is translated."),
+        agent(base, "german", "Translator German Documents Sonnet", "translates into German", 1, 12 * DAY, "Two terms need your choice."),
+        agent(base, "meeting", "Meeting Notes Summarizer Flash", "sums up meetings", 1, 25, "Summary of the planning call is ready."),
+        agent(base, "travel", "Travel Booking Planner Flash", "plans trips", 0, 30 * DAY, ""),
+        agent(base, "books", "Household Bookkeeping Assistant Sonnet", "keeps the books", 9, 13 * DAY, "March is closed."),
+    ]
+}
+
+priv fn channel(base: std.time.Timestamp, id: str, name: str, lead: str, move members: Vec<str>, unread: u64, minutes: u64, author: str, preview: str) -> obt_model.Channel {
+    obt_model.Channel {
+        id: id.clone(),
+        parent_id: "",
+        name: name.clone(),
+        title: "",
+        lead_agent_id: lead.clone(),
+        member_ids: members,
+        archived: false,
+        unread,
+        active_tasks: 0,
+        open_tasks: 0,
+        preview_author: author.clone(),
+        preview: preview.clone(),
+        updated_at: ago(base, minutes),
+        stopped_agent_ids: [],
+    }
+}
+
+priv fn channels(base: std.time.Timestamp) -> Vec<obt_model.Channel> {
+    let pricing = channel(base, "pricing", "Pricing page", "spec-sonnet", ["spec-sonnet", "price-sonnet", "copy-flash"], 3, 4 * DAY, "Market Scout Research Flash", "Both start at 12 EUR.")
+    pricing.stopped_agent_ids = ["copy-flash"]
+    let banner = channel(base, "launch-banner", "Banner sizes", "banner", ["banner", "copy-sonnet"], 2, 2 * HOUR, "Launch Banner Maker Sonnet", "The wide one needs a shorter line.")
+    banner.parent_id = "launch"
+    let yearly = channel(base, "pricing-yearly", "Yearly plan copy", "spec-sonnet", ["spec-sonnet"], 0, 6 * DAY, "Product Spec Writer Sonnet", "Two variants below.")
+    yearly.parent_id = "pricing"
+    [
+        channel(base, "launch", "Launch room", "copy-flash", ["copy-sonnet", "copy-flash", "market", "banner", "release"], 3, 5, "Launch Copy Helper Sonnet", "First draft in a minute."),
+        move pricing,
+        channel(base, "incident", "Incident review", "", ["logs", "backup-sonnet", "release-flash"], 1, 2 * DAY, "Server Log Watcher Flash", "The proxy restarted twice."),
+        move banner,
+        move yearly,
+    ]
+}
+
+priv fn folder(id: str, name: str, parent_id: str) -> obt_model.Folder {
+    obt_model.Folder { id: id.clone(), name: name.clone(), parent_id: parent_id.clone() }
+}
+
+priv fn put_in(mut placed: Vec<obt_model.Placement>, folder_id: str, move chats: Vec<str>) {
+    for c in chats { placed.push(obt_model.Placement { chat_id: c.clone(), folder_id: folder_id.clone() }) }
+}
+
+priv fn layout() -> obt_model.FolderLayout {
+    let placed: Vec<obt_model.Placement> = []
+    put_in(mut placed, "f-product", ["pricing", "spec-sonnet", "spec-flash", "spec-review", "interview"])
+    put_in(mut placed, "f-ops", ["incident", "release", "release-flash", "invoice", "logs"])
+    put_in(mut placed, "f-backups", ["backup-sonnet", "backup-flash"])
+    put_in(mut placed, "f-research", ["price-sonnet", "price-flash", "copy-sonnet", "copy-flash", "banner", "market"])
+    let order: Vec<str> = []
+    for p in placed { order.push(p.chat_id.clone()) }
+    for id in ["polish", "german", "meeting", "travel", "books"] { order.push(id.clone()) }
+    obt_model.FolderLayout {
+        folders: [
+            folder("f-product", "Product", ""),
+            folder("f-ops", "Operations", ""),
+            folder("f-backups", "Backups", "f-ops"),
+            folder("f-research", "Research", ""),
+            // Empty, and nothing may be put into it.
+            folder("f-legal", "Legal (read only)", ""),
+        ],
+        unfiled_at: 4,
+        placed,
+        order,
+    }
+}
+
+priv fn side(base: std.time.Timestamp, owner: obt_model.ChatRef, id: str, title: str, state: obt_model.ThreadState, outcome: obt_model.Outcome, unread: u64, minutes: u64) -> Side {
+    Side {
+        owner: owner.clone(),
+        thread: obt_model.Thread {
+            id: id.clone(),
+            host_thread_id: "th-$id",
+            title: title.clone(),
+            state,
+            outcome,
+            hold: "",
+            turn_id: "",
+            updated_at: ago(base, minutes),
+            unread,
+        },
+        archived: state == .Archived,
+    }
+}
+
+priv fn sides(base: std.time.Timestamp) -> Vec<Side> {
+    let release = obt_model.ChatRef.main("release")
+    let spec = obt_model.ChatRef.main("spec-sonnet")
+    let price = obt_model.ChatRef.main("price-sonnet")
+    let queued = side(base, release, "deps", "Dependency audit", .Queued, .None, 0, 20)
+    queued.thread.hold = "task-limit"
+    let waiting = side(base, price, "yearly", "Yearly discounts", .Queued, .None, 0, 50)
+    waiting.thread.hold = "usage-limit"
+    let out: Vec<Side> = [
+        side(base, release, "flaky", "Fix flaky deploy", .Running, .None, 0, 2),
+        side(base, release, "changelog", "Changelog 0.4", .Running, .None, 0, 4),
+        side(base, release, "rollback", "Rollback plan", .Idle, .Completed, 3, 3 * HOUR),
+        move queued,
+        side(base, release, "load", "Load test results", .Idle, .Failed, 0, 6 * HOUR),
+        side(base, release, "hotfix", "Old hotfix notes", .Idle, .Interrupted, 0, 3 * DAY),
+        side(base, release, "smoke", "Nightly smoke tests", .Idle, .Completed, 2, 5 * DAY),
+        side(base, spec, "import", "Import from spreadsheet", .Idle, .Completed, 0, 2 * DAY),
+        side(base, spec, "roles", "Roles and permissions", .Idle, .Completed, 1, 8 * DAY),
+        move waiting,
+        side(base, obt_model.ChatRef.channel("launch"), "launch-banner", "Banner sizes", .Idle, .Completed, 2, 2 * HOUR),
+        side(base, obt_model.ChatRef.channel("pricing"), "pricing-yearly", "Yearly plan copy", .Idle, .Completed, 0, 6 * DAY),
+    ]
+    for i in 0..ARCHIVED {
+        out.push(side(base, release, "old-$i", "Release ${ARCHIVED - i} checklist", .Archived, .Completed, 0, (i + 8) * DAY))
+    }
+    out
+}
+
+/// The server with everything on it.
+fn big_site(base: std.time.Timestamp) -> Site {
+    let site = Site {
+        id: "vps",
+        name: "vps-frankfurt",
+        features: all_features(true),
+        agents: team(base),
+        channels: channels(base),
+        jobs: [],
+        sides: sides(base),
+        layout: layout(),
+        pins: obt_model.PinSet {
+            top: [obt_model.ChatRef.main("daily"), obt_model.ChatRef.channel("launch")],
+            in_folder: [obt_model.ChatRef.main("spec-sonnet")],
+        },
+        asks: [],
+        started: false,
+    }
+    // Threads count apart from the main chat.
+    for i in 0..site.agents.len() {
+        let owner = obt_model.ChatRef.main(site.agents[i].id)
+        let unread: u64 = 0
+        for s in site.sides {
+            if s.owner == owner && !s.archived { unread += s.thread.unread }
+        }
+        site.agents[i].thread_unread = unread
+    }
+    seed_jobs(base, mut site)
+    site
+}
+
+/// An older host, far away: no threads, channels or folders.
+fn small_site(base: std.time.Timestamp) -> Site {
+    Site {
+        id: "home",
+        name: "home (slow)",
+        features: all_features(false),
+        agents: [
+            agent(base, "home-main", "Home Network Assistant Sonnet", "looks after the router", 1, 90, "The guest network is back."),
+            agent(base, "home-quick", "Home Network Assistant Flash", "quick checks", 0, 2 * DAY, "All devices answer."),
+            agent(base, "home-garden", "Garden Watering Planner Sonnet", "waters the plants", 1, 4 * DAY, "Rain expected on Friday."),
+        ],
+        channels: [],
+        jobs: [],
+        sides: [],
+        layout: obt_model.FolderLayout { folders: [], unfiled_at: 0, placed: [], order: [] },
+        pins: obt_model.PinSet { top: [], in_folder: [] },
+        asks: [],
+        started: false,
+    }
+}
+
+fn job(channel_id: str, id: str, agent_id: str, state: obt_model.TaskState, requested_at: str, instruction: str, error: str) -> Job {
+    Job {
+        channel_id: channel_id.clone(),
+        task: obt_model.ChannelTask {
+            id: id.clone(),
+            parent_id: "",
+            agent_id: agent_id.clone(),
+            state,
+            starting: false,
+            request_message_id: "",
+            requested_at: requested_at.clone(),
+            instruction: instruction.clone(),
+            error: error.clone(),
+        },
+    }
+}
+
+/// What was left over in the channels before the demo began.
+priv fn seed_jobs(base: std.time.Timestamp, mut site: Site) {
+    site.jobs.push(job("pricing", "p-queued", "price-sonnet", .Queued, ago(base, 3), "Compare the yearly prices.", ""))
+    site.jobs.push(job("pricing", "p-stopped", "copy-flash", .Cancelled, ago(base, 4 * DAY), "Write the price table.", ""))
+    site.jobs.push(job("incident", "i-failed", "logs", .Failed, ago(base, 2 * DAY), "Find out why the proxy restarted.", "usage limit reached"))
+}
+
+// ---- conversations ----
+
+fn message(id: str, author: obt_model.Author, text: str, created_at: str) -> obt_model.Message {
+    obt_model.Message { id: id.clone(), sequence: 0, turn_id: "", author, sender_id: "", sender: "", text: text.clone(), created_at: created_at.clone(), status: .Completed, item_type: "", extra: "" }
+}
+
+/// The message as one an agent wrote in a channel.
+fn signed(move m: obt_model.Message, agent_id: str, name: str) -> obt_model.Message {
+    m.author = .Agent
+    m.sender_id = agent_id.clone()
+    m.sender = name.clone()
+    m
+}
+
+priv fn old_message(base: std.time.Timestamp, i: u64) -> obt_model.Message {
+    // One every seven minutes, so the history spans more than a week.
+    let at = ago(base, (HISTORY - i) * 7 + 60)
+    let id = "release-$i"
+    if i % 90 == 44 { return message(id, .System, "The host restarted. Work continues where it stopped.", at) }
+    if i % 70 == 33 { return signed(message(id, .Agent, "The build machine is back under 80% disk.", at), "logs", "Server Log Watcher Flash") }
+    if i % 2 == 0 {
+        return message(id, .User, if i % 8 == 0 {
+            "Before you do anything: read the notes from last week, check which services changed since then and tell me what could break."
+        } else {
+            "Run check number ${i / 2 + 1}, please."
+        }, at)
+    }
+    let text = match i % 16 {
+        1 => "## Results\n\nAll **${i % 97 + 3}** tests passed. Details in `report-$i.txt`.",
+        3 => "Steps taken:\n\n1. fetched the sources\n2. built the project\n3. ran the tests\n   - unit\n   - end to end",
+        5 => "```\n$ make test\nok   parser    0.41s\nok   storage   1.02s\nok   api       2.87s\n```",
+        7 => "| Module | Time | Result |\n|---|--:|---|\n| parser | 0.41 | ok |\n| storage | 1.02 | ok |\n| api | 2.87 | ok |",
+        9 => "> The migration must finish before the health check starts.\n\nThat is the rule I followed. See [the runbook](https://example.com/runbook).",
+        11 => "```diff\n--- a/deploy/health.sh\n+++ b/deploy/health.sh\n@@ -4,2 +4,3 @@\n+wait_for_migration 60\n curl -fsS localhost:8080/health\n```",
+        13 => "Accents (café, naïve, Zürich), wide characters 漢字 and emoji 🎉 render as they should.\n\n- [x] release notes\n- [ ] tag the build",
+        _ => "Done. This answer is long enough to wrap in a narrow window, and it mentions **bold** words, some *emphasis* and ~~old text~~ along the way, so there is something to select.",
+    }
+    let m = message(id, .Assistant, text, at)
+    if i % 48 == 9 { m.extra = "image: chart.png" }
+    if i % 160 == 77 { m.status = .Failed }
+    if i % 160 == 101 { m.status = .Interrupted }
+    m
+}
+
+priv fn talk_of(base: std.time.Timestamp, key: str, minutes: u64, move lines: Vec<(bool, str)>) -> Vec<obt_model.Message> {
+    let out: Vec<obt_model.Message> = []
+    let n = lines.len()
+    for i in 0..n {
+        let (mine, text) = lines[i]
+        out.push(message("$key-$i", if mine { .User } else { .Assistant }, text, ago(base, minutes + (n - i) * 2)))
+    }
+    out
+}
+
+priv fn channel_talk(base: std.time.Timestamp, channel_id: str) -> Vec<obt_model.Message> {
+    let out: Vec<obt_model.Message> = []
+    if channel_id == "launch" {
+        let other = message("launch-1", .User, "Please keep the headline under eight words.", ago(base, DAY + 30))
+        other.sender_id = "member-robin"
+        other.sender = "Robin Vale"
+        out.push(move other)
+        out.push(message("launch-2", .System, "→ Launch Copy Helper Sonnet", ago(base, DAY + 29)))
+        out.push(signed(message("launch-3", .Agent, "Headline options:\n\n1. **Ship it from the terminal**\n2. Your agents, one window", ago(base, DAY + 25)), "copy-sonnet", "Launch Copy Helper Sonnet"))
+    } else if channel_id == "pricing" {
+        out.push(message("pricing-1", .User, "@Market Scout Research Flash what do the two competitors charge?", ago(base, 4 * DAY + 5)))
+        out.push(signed(message("pricing-2", .Agent, "| Product | Monthly | Yearly |\n|---|--:|--:|\n| A | 12 EUR | 120 EUR |\n| B | 12 EUR | hidden |", ago(base, 4 * DAY)), "market", "Market Scout Research Flash"))
+    } else if channel_id == "incident" {
+        out.push(message("incident-1", .User, "Why did the proxy restart last night?", ago(base, 2 * DAY + 10)))
+        out.push(signed(message("incident-2", .Agent, "The proxy restarted twice between 02:00 and 03:00.", ago(base, 2 * DAY)), "logs", "Server Log Watcher Flash"))
+    }
+    for i in 0..out.len() { out[i].sequence = i + 1 }
+    out
+}
+
+/// What had been said in a conversation before the demo began.
+fn history(base: std.time.Timestamp, chat: obt_model.ChatRef, agents: Vec<obt_model.Agent>) -> Vec<obt_model.Message> {
+    if !chat.is_agent() && chat.is_main() { return channel_talk(base, chat.owner_id) }
+    if chat.thread_id == "flaky" {
+        return talk_of(base, "flaky", 2, [
+            (true, "Deploy fails every third run. Find out why."),
+            (false, "The health check starts before the migration ends. I moved it after the migration and added a retry."),
+            (true, "Good. Make a clean release build."),
+        ])
+    }
+    if chat.thread_id == "changelog" { return talk_of(base, "changelog", 4, [(true, "Write the changelog for 0.4 from the git log.")]) }
+    if chat.thread_id == "rollback" { return talk_of(base, "rollback", 3 * HOUR, [(true, "How do we roll back if this goes wrong?"), (false, "Three steps, none needs downtime."), (false, "1. keep the old image\n2. switch the alias\n3. run the down migration"), (false, "I wrote it into `docs/rollback.md`.")]) }
+    if chat.thread_id == "deps" { return talk_of(base, "deps", 20, [(true, "Audit the dependencies before the release.")]) }
+    if chat.thread_id == "load" {
+        let out = talk_of(base, "load", 6 * HOUR, [(true, "Run the load test against staging."), (false, "Starting with 50 users.")])
+        out[1].status = .Failed
+        return out
+    }
+    if chat.thread_id == "hotfix" {
+        let out = talk_of(base, "hotfix", 3 * DAY, [(true, "Sum up the old hotfixes."), (false, "So far I have read two of them")])
+        out[1].status = .Interrupted
+        return out
+    }
+    // A thread long enough to have older pages.
+    if chat.thread_id == "smoke" {
+        let out: Vec<obt_model.Message> = []
+        for i in 0..120u64 { out.push(message("smoke-$i", if i % 2 == 0 { .User } else { .Assistant }, if i % 2 == 0 { "Run smoke test ${i / 2 + 1}." } else { "Smoke test ${i / 2 + 1} passed." }, ago(base, 5 * DAY + 120 - i))) }
+        return out
+    }
+    if !chat.thread_id.is_empty() {
+        return talk_of(base, chat.thread_id, DAY, [(true, "Continue with this, please."), (false, "Done. The result is in the shared folder.")])
+    }
+    if chat.owner_id == "release" {
+        let out: Vec<obt_model.Message> = []
+        for i in 0..HISTORY { out.push(old_message(base, i)) }
+        // The newest message says how to reach everything else.
+        out.push(message("release-guide", .Assistant, GUIDE, ago(base, 1)))
+        return out
+    }
+    if chat.owner_id == "invoice" { return talk_of(base, "invoice", 9, [(true, "Check the invoices against the bank file."), (false, "Which month do you mean?")]) }
+    for a in agents {
+        if a.id == chat.owner_id && !a.preview.is_empty() {
+            return talk_of(base, a.id, DAY, [(true, "Where are we with this?"), (false, a.preview.clone())])
+        }
+    }
+    []
+}
