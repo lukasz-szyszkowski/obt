@@ -35,6 +35,14 @@ priv struct FakeHost {
     sources: Vec<str>
     /// What the agent list answers.
     agents: str
+    /// What the version check answers.
+    compatibility: str
+    /// Replies by path, ahead of the fixed ones.
+    answers: Map<str, str>
+    /// Paths answered with this status instead.
+    refused: Map<str, u64>
+    /// The events themselves, for what `events` leaves out.
+    raw: Vec<obt_model.Event>
 }
 
 priv fn fake_host() -> FakeHost {
@@ -51,6 +59,10 @@ priv fn fake_host() -> FakeHost {
         events: [],
         sources: [],
         agents: AGENTS_REPLY,
+        compatibility: r#"{"protocol":{"minimum":9,"maximum":9}}"#,
+        answers: Map.new(),
+        refused: Map.new(),
+        raw: [],
     }
 }
 
@@ -111,7 +123,8 @@ priv fn payload_body(json: str) -> str fails { LinkError } {
 }
 
 priv fn reply_for(h: FakeHost, path: str) -> str {
-    if path.contains("/v1/compatibility") { return r#"{"protocol":{"minimum":9,"maximum":9}}"# }
+    if h.answers.lookup(path) is .Some(body) { return body }
+    if path.contains("/v1/compatibility") { return h.compatibility.clone() }
     if path.contains("/conversation-reads") { return "{}" }
     if path.contains("&before=") {
         return r#"{"agentId":"a1","revision":1,"messages":[{"id":"m0","author":"user","text":"earlier"}]}"#
@@ -178,6 +191,10 @@ priv fn host_message(mut e: Engine, mut h: FakeHost, channel: u8, text: str) fai
             host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"response\",\"requestId\":\"${id}\",\"result\":{\"status\":404,\"body\":{}}}")?
             return
         }
+        if h.refused.lookup(path) is .Some(status) {
+            host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"response\",\"requestId\":\"${id}\",\"result\":{\"status\":${status},\"body\":{\"error\":\"refused here\"}}}")?
+            return
+        }
         respond(mut h, id, reply_for(h, path))?
     }
 }
@@ -203,6 +220,7 @@ priv fn elsewhere(chat: obt_model.ChatRef) -> str {
 
 priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
     h.sources.push("${incoming.server_id} ${incoming.epoch}")
+    h.raw.push(incoming.event.clone())
     let line = match incoming.event {
         .NeedEmail => "NeedEmail",
         .CodeSent(_) => "CodeSent",
@@ -388,6 +406,7 @@ priv fn forget_seen(mut h: FakeHost) {
     h.ids = []
     h.events = []
     h.sources = []
+    h.raw = []
 }
 
 test "sign-in reaches Online and loads the agents" {

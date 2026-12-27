@@ -1,45 +1,692 @@
 namespace obt_net
 
-// Side threads of agents, called tasks by the host (PROTOCOL-THREADS.md). Not served yet: every
-// command is answered with a refusal. engine.blood calls the functions below and nothing else.
+// Side threads of agents, called tasks by the host (PROTOCOL-THREADS.md). Task lists are kept for
+// the agents that showed up, history only for the thread on screen.
 
 const NO_THREADS: str = "this server has no threads"
+const NO_ARCHIVE: str = "this server cannot list archived threads"
+const NOT_A_THREAD: str = "this thread is not ready yet"
+const THREAD_STARTING: str = "a new thread of this agent is still starting; send again in a moment"
+const UNSURE_THREAD: str = "it is unknown whether the thread was created; check the thread list before sending again"
+const THREAD_TITLE_LIMIT: u64 = 120
+/// The host cuts the text of a queued message, so a long one is compared by its beginning.
+const QUEUED_TEXT_CUT: u64 = 400
+
+struct ThreadTask {
+    thread: obt_model.Thread
+    by_user: bool
+    queued: Vec<obt_model.QueueItem>
+}
+
+/// `Unsure`: the reply never came, so the task list has to be read. `start` itself is not sent
+/// again: not every host is known to recognise a repeated one, which would make a second thread.
+@derive(Copy, Eq)
+enum ThreadFate { OnItsWay, Unsure, Looking }
+
+/// The first message of a new thread, until it is known whether the thread exists.
+struct ThreadStart {
+    agent_id: str
+    text: str
+    client_id: str
+    since_ms: u64
+    /// Task ids of the agent before the message left; none while its list is not read.
+    before: Option<Vec<str>>
+    fate: ThreadFate
+    /// New tasks still to be read while looking for the message.
+    candidates: Vec<str>
+}
 
 /// What this part remembers of the selected server.
-@derive(Copy)
-pub struct ThreadsState {}
+pub struct ThreadsState {
+    /// By agent id.
+    tasks: Map<str, Vec<ThreadTask>>
+    /// Unread messages by agent id, then task id.
+    counts: Map<str, Map<str, u64>>
+    /// The thread on screen; a main chat when there is none.
+    open: obt_model.ChatRef
+    loaded: bool
+    loading: bool
+    dirty: bool
+    revision: u64
+    /// What `threads_tick` asks for; agents.
+    wanted_lists: Set<str>
+    wanted_counts: Set<str>
+    /// Agents whose counts are on the way.
+    counting: Set<str>
+    starting: Vec<ThreadStart>
+    /// Agents whose archive was shown, to read it again after a change.
+    archives: Set<str>
+    /// The host does not announce these routes; a refusal is the only sign it lacks them.
+    no_unread_route: bool
+    no_archive: bool
+    due_ms: u64
+}
 
 pub fn ThreadsState.new() -> ThreadsState {
-    ThreadsState {}
+    ThreadsState {
+        tasks: Map.new(),
+        counts: Map.new(),
+        open: obt_model.ChatRef.main(""),
+        loaded: false,
+        loading: false,
+        dirty: false,
+        revision: 0,
+        wanted_lists: Set.new(),
+        wanted_counts: Set.new(),
+        counting: Set.new(),
+        starting: [],
+        archives: Set.new(),
+        no_unread_route: false,
+        no_archive: false,
+        due_ms: NEVER,
+    }
+}
+
+// ---- host JSON ----
+
+fn decode_thread_task(c: std.json.Cursor) -> ThreadTask fails { std.json.Bad, LinkError } {
+    let state = text_or(c, "state")?
+    let outcome = text_or(c, "outcome")?
+    let queued: Vec<obt_model.QueueItem> = []
+    for item_json in items(c, "queuedMessages")? {
+        let item = std.json.Cursor.new(item_json)
+        queued.push(obt_model.QueueItem { id: text_or(item, "deliveryId")?, text: text_or(item, "text")?, status: "queued", error: "" })
+    }
+    ThreadTask {
+        thread: obt_model.Thread {
+            id: text_or(c, "id")?,
+            host_thread_id: text_or(c, "threadId")?,
+            title: text_or(c, "title")?,
+            state: if state == "running" { obt_model.ThreadState.Running }
+                else if state == "queued" { obt_model.ThreadState.Queued }
+                else if state == "closed" { obt_model.ThreadState.Archived }
+                else { obt_model.ThreadState.Idle },
+            outcome: if outcome == "completed" { obt_model.Outcome.Completed }
+                else if outcome == "failed" { obt_model.Outcome.Failed }
+                else if outcome == "interrupted" { obt_model.Outcome.Interrupted }
+                else { obt_model.Outcome.None },
+            hold: text_or(c, "hold")?,
+            turn_id: text_or(c, "activeTurnId")?,
+            updated_at: text_or(c, "updatedAt")?,
+            unread: 0,
+        },
+        by_user: text_or(c, "origin")? != "agent",
+        queued,
+    }
+}
+
+fn decode_thread_tasks(c: std.json.Cursor) -> Vec<ThreadTask> fails { std.json.Bad, LinkError } {
+    let out: Vec<ThreadTask> = []
+    for item_json in items(c, "tasks")? { out.push(decode_thread_task(std.json.Cursor.new(item_json))?) }
+    out
+}
+
+/// `taskId -> unread count` of a list of read states.
+fn decode_thread_counts(c: std.json.Cursor) -> Map<str, u64> fails { std.json.Bad, LinkError } {
+    let out: Map<str, u64> = Map.new()
+    for item_json in items(c, "reads")? {
+        let item = std.json.Cursor.new(item_json)
+        out.insert(text_or(item, "taskId")?, item.u64_or("unreadCount", 0)?)
+    }
+    out
+}
+
+fn thread_task_body(agent: str, task: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", agent)
+    w.field_str("taskId", task)
+    w.end_object()
+    w.finish()
+}
+
+fn thread_rename_body(agent: str, task: str, title: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", agent)
+    w.field_str("taskId", task)
+    w.field_str("title", title)
+    w.end_object()
+    w.finish()
+}
+
+fn thread_older_body(agent: str, task: str, before: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", agent)
+    w.field_str("taskId", task)
+    w.field_str("beforeMessageId", before)
+    w.field_u64("limit", 50)
+    w.end_object()
+    w.finish()
+}
+
+fn thread_start_body(agent: str, text: str, client_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", agent)
+    w.field_str("text", text)
+    w.field_str("clientMessageId", client_id)
+    w.end_object()
+    w.finish()
+}
+
+fn thread_send_body(message: Outgoing) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", message.agent_id)
+    w.field_str("taskId", message.task_id)
+    w.field_str("text", message.text)
+    w.field_str("clientMessageId", message.client_id)
+    w.end_object()
+    w.finish()
+}
+
+fn thread_archive_body(agent: str, updated_at: str, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", agent)
+    if updated_at.is_empty() {
+        w.field_null("before")
+    } else {
+        w.key("before")
+        w.begin_object()
+        w.field_str("updatedAt", updated_at)
+        w.field_str("threadId", thread_id)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---- small things ----
+
+fn side_thread_chat(agent: str, task: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: agent.clone(), thread_id: task.clone() }
+}
+
+/// A thread the host knows by its task id.
+fn is_side_thread(chat: obt_model.ChatRef) -> bool {
+    !chat.is_main() && !chat.is_draft() && !chat.is_unknown()
+}
+
+/// The two ids of a request, as one `Want` key.
+fn thread_key(first: str, second: str) -> str {
+    "$first\n$second"
+}
+
+fn thread_key_parts(key: str) -> (str, str) {
+    let at = key.find("\n") ?? key.len()
+    let rest = if at < key.len() { key[at + 1..key.len()].clone() } else { "" }
+    (key[0..at].clone(), rest)
+}
+
+/// The title as the host takes it; "" when it cannot be one. The limit counts UTF-16 units.
+fn thread_title(title: str) -> str {
+    let plain = ""
+    for c in title.chars() {
+        std.text.push_scalar(mut plain, if c < 32 || (c >= 127 && c < 160) { 32u32 } else { c })
+    }
+    let out = plain.trim().clone()
+    let units: u64 = 0
+    for c in out.chars() { units += if c > 65535 { 2u64 } else { 1u64 } }
+    if units > THREAD_TITLE_LIMIT { "" } else { out }
+}
+
+fn find_thread_task(tasks: Vec<ThreadTask>, id: str) -> Option<u64> {
+    for i in 0..tasks.len() {
+        if tasks[i].thread.id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn thread_task_ids(tasks: Vec<ThreadTask>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..tasks.len() { out.push(tasks[i].thread.id.clone()) }
+    out
+}
+
+fn same_thread_queue(a: Vec<obt_model.QueueItem>, b: Vec<obt_model.QueueItem>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id { return false }
+    }
+    true
+}
+
+fn Engine.thread_tasks(e: Engine, agent: str) -> Vec<ThreadTask> {
+    e.threads.tasks.get(agent) ?? []
+}
+
+fn Engine.thread_agents(e: Engine) -> Vec<str> {
+    let out: Vec<str> = []
+    for (agent, _) in e.threads.tasks.entries() { out.push(agent.clone()) }
+    out
+}
+
+/// Unread messages of all side threads of an agent.
+fn Engine.thread_unread(e: Engine, agent: str) -> u64 {
+    let counts: Map<str, u64> = e.threads.counts.get(agent) ?? Map.new()
+    let sum: u64 = 0
+    for (_, count) in counts.entries() { sum += count }
+    sum
+}
+
+fn Engine.thread_of_task(e: Engine, agent: str, task: ThreadTask) -> obt_model.Thread {
+    let counts: Map<str, u64> = e.threads.counts.get(agent) ?? Map.new()
+    let thread = task.thread.clone()
+    thread.unread = counts.get(thread.id) ?? 0u64
+    thread
+}
+
+/// The open threads of an agent, in the host's order: newest first.
+fn Engine.emit_side_threads(mut e: Engine, agent: str) {
+    if !e.threads.tasks.contains(agent) { return }
+    let out: Vec<obt_model.Thread> = []
+    for task in e.thread_tasks(agent) {
+        if task.thread.state == obt_model.ThreadState.Archived { continue }
+        out.push(e.thread_of_task(agent, task))
+    }
+    e.emit(obt_model.Event.Threads(obt_model.ChatRef.main(agent), out))
+}
+
+fn Engine.threads_wake(mut e: Engine, at: u64) {
+    if at < e.threads.due_ms { e.threads.due_ms = at }
+}
+
+// ---- contract with engine.blood ----
+
+fn thread_capabilities(compatibility: str) -> Set<str> fails { std.json.Bad, LinkError } {
+    let out: Set<str> = Set.new()
+    for name_json in items(std.json.Cursor.new(compatibility), "capabilities")? {
+        out.insert(std.json.Cursor.new(name_json).as_str()?)
+    }
+    out
 }
 
 /// Adds what the host can do, judged by its compatibility answer.
 fn Engine.threads_features(e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
-    features
+    let served: Set<str> = try { thread_capabilities(compatibility)? } catch {
+        std.json.Bad { .. } => Set.new(),
+        LinkError { .. } => Set.new(),
+    }
+    let out = features
+    out.threads = served.contains("agent-tasks-v1")
+    out.rename = out.threads && served.contains("agent-threads-v1")
+    out.thread_reads = out.threads && served.contains("agent-thread-reads-v1")
+    out.older_pages = out.threads && served.contains("agent-thread-pages-v1")
+    // Never announced to a protocol 9 client: offered until the host refuses it.
+    out.archived = out.threads && !e.threads.no_archive
+    out
 }
 
-/// The connection is ready: ask for what has to be known from the start.
-fn Engine.threads_online(mut e: Engine) fails { LinkError } {
+/// The connection is ready, or events were lost: everything held is read again.
+fn Engine.threads_online(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    // Lost events may be reported before the version check; it calls this again.
+    if e.features.threads && e.phase == Phase.Online {
+        for agent in e.thread_agents() { e.threads.wanted_lists.insert(agent.clone()) }
+        if e.features.thread_reads {
+            if e.threads.no_unread_route {
+                for agent in e.thread_agents() { e.threads.wanted_counts.insert(agent.clone()) }
+            } else {
+                e.request(Want.Threads { op: "unread", key: "" }, Verb.Post, "/v1/agent-threads/unread", "{}")?
+            }
+        }
+        e.fetch_side_thread()?
+        e.threads.due_ms = 0
+        e.threads_tick(now_ms())?
+    }
     e.flush_team()?
 }
 
 /// The connection dropped: replies of requests in flight never come.
-fn Engine.threads_offline(mut e: Engine) {}
+fn Engine.threads_offline(mut e: Engine) {
+    e.threads.loaded = false
+    e.threads.loading = false
+    e.threads.dirty = false
+    e.threads.revision = 0
+    e.threads.counting = Set.new()
+    for i in 0..e.threads.starting.len() { e.threads.starting[i].fate = ThreadFate.Unsure }
+    e.threads.due_ms = NEVER
+}
 
 /// Another server is selected, or the user signed out.
-fn Engine.threads_forget(mut e: Engine) {}
+fn Engine.threads_forget(mut e: Engine) {
+    for i in 0..e.threads.starting.len() {
+        e.emit(obt_model.Event.SendFailed(e.threads.starting[i].client_id.clone(), UNSURE_THREAD))
+    }
+    e.threads = ThreadsState.new()
+}
 
 /// When `threads_tick` has something to do, in milliseconds; NEVER while it has not.
 fn Engine.threads_due(e: Engine) -> u64 {
-    NEVER
+    e.threads.due_ms
 }
 
-fn Engine.threads_tick(mut e: Engine, now: u64) fails { LinkError } {
+fn Engine.threads_tick(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    if now < e.threads.due_ms { return }
+    e.threads.due_ms = NEVER
+    if !e.features.threads { return }
+    let lists = std.mem.replace(mut e.threads.wanted_lists, Set.new())
+    for agent in lists.items_view() { e.list_side_threads(agent)? }
+    let counts = std.mem.replace(mut e.threads.wanted_counts, Set.new())
+    for agent in counts.items_view() {
+        if e.threads.counting.contains(agent) {
+            // Asked again once the reply on the way has arrived.
+            e.threads.wanted_counts.insert(agent.clone())
+        } else {
+            e.threads.counting.insert(agent.clone())
+            e.request(Want.Threads { op: "reads", key: agent.clone() }, Verb.Post, "/v1/agent-threads/reads", one_field("agentId", agent))?
+        }
+    }
+    for i in 0..e.threads.starting.len() {
+        if e.threads.starting[i].fate != ThreadFate.Unsure { continue }
+        e.threads.starting[i].fate = ThreadFate.Looking
+        let agent = e.threads.starting[i].agent_id.clone()
+        let key = e.threads.starting[i].client_id.clone()
+        e.request(Want.Threads { op: "check", key }, Verb.Post, "/v1/agent-tasks/list", one_field("agentId", agent))?
+    }
     e.flush_team()?
 }
 
+/// When a first message is given up, also while offline.
+fn Engine.threads_expiry(e: Engine) -> u64 {
+    let at = NEVER
+    for i in 0..e.threads.starting.len() { at = std.num.min<u64>(at, e.threads.starting[i].since_ms + SEND_GIVE_UP_MS) }
+    at
+}
+
+fn Engine.threads_expire(mut e: Engine, now: u64) {
+    let i: u64 = 0
+    while i < e.threads.starting.len() {
+        if now >= e.threads.starting[i].since_ms + SEND_GIVE_UP_MS { e.fail_thread_start(i, UNSURE_THREAD) } else { i += 1 }
+    }
+}
+
 /// A command of the interface that `route_of` gave to this file.
-fn Engine.threads_command(mut e: Engine, command: obt_model.Command) {
+fn Engine.threads_command(mut e: Engine, command: obt_model.Command) needs { std.sys.Clock, std.sys.Random } {
+    if !e.features.threads {
+        e.refuse_without_threads(command)
+        return
+    }
+    match command {
+        .OpenChat(chat) => e.open_side_thread(chat),
+        .LoadOlder(chat, cursor) => {
+            if is_side_thread(chat) && e.features.older_pages && e.phase == Phase.Online {
+                let want = Want.Threads { op: "older", key: thread_key(chat.owner_id, chat.thread_id) }
+                e.user_request(want, Verb.Post, "/v1/agent-threads/read-older", thread_older_body(chat.owner_id, chat.thread_id, cursor))
+            } else {
+                e.emit(obt_model.Event.OlderFailed(chat.clone(), "older messages cannot be loaded now"))
+            }
+        },
+        .Send(chat, text, client_id) => e.send_to_thread(chat, text, client_id),
+        .StartThread(owner, text, client_id) => e.start_side_thread(owner.owner_id, text, client_id),
+        .Interrupt(chat) => {
+            if is_side_thread(chat) {
+                let want = Want.Threads { op: "stop", key: thread_key(chat.owner_id, chat.thread_id) }
+                e.user_request(want, Verb.Post, "/v1/agent-tasks/stop", thread_task_body(chat.owner_id, chat.thread_id))
+            }
+        },
+        .CancelQueued(chat, delivery) => {
+            let path = "/v1/agents/${path_part(chat.owner_id)}/queue/cancel"
+            let want = Want.Threads { op: "cancel", key: thread_key(chat.owner_id, chat.thread_id) }
+            e.user_request(want, Verb.Post, path, one_field("deliveryId", delivery))
+        },
+        .MarkRead(chat, message_id) => e.mark_thread_read(chat, message_id),
+        .LoadThreads(owner) => {
+            if e.phase == Phase.Online {
+                let want = Want.Threads { op: "list", key: owner.owner_id.clone() }
+                e.user_request(want, Verb.Post, "/v1/agent-tasks/list", one_field("agentId", owner.owner_id))
+            } else {
+                // Read once the connection is back.
+                e.threads.wanted_lists.insert(owner.owner_id.clone())
+                e.emit_side_threads(owner.owner_id)
+            }
+        },
+        .LoadArchived(owner, updated_at, thread_id) => {
+            if e.features.archived {
+                e.threads.archives.insert(owner.owner_id.clone())
+                let op = if updated_at.is_empty() { "archive" } else { "archive-older" }
+                let want = Want.Threads { op, key: owner.owner_id.clone() }
+                e.user_request(want, Verb.Post, "/v1/agent-threads/list-archived", thread_archive_body(owner.owner_id, updated_at, thread_id))
+            } else {
+                e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads: [], has_more: false, older: !updated_at.is_empty() }))
+                e.emit(obt_model.Event.Failure(NO_ARCHIVE))
+            }
+        },
+        .RenameThread(chat, title) => {
+            let name = thread_title(title)
+            if !e.features.rename {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), "this server cannot rename threads"))
+            } else if !is_side_thread(chat) {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), NOT_A_THREAD))
+            } else if name.is_empty() {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), "a title has 1 to $THREAD_TITLE_LIMIT characters"))
+            } else {
+                let want = Want.Threads { op: "rename", key: thread_key(chat.owner_id, chat.thread_id) }
+                e.user_request(want, Verb.Post, "/v1/agent-threads/rename", thread_rename_body(chat.owner_id, chat.thread_id, name))
+            }
+        },
+        .ArchiveThread(chat) => {
+            let tasks = e.thread_tasks(chat.owner_id)
+            let running = if find_thread_task(tasks, chat.thread_id) is .Some(i) { tasks[i].thread.state == obt_model.ThreadState.Running } else { false }
+            if !is_side_thread(chat) {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), NOT_A_THREAD))
+            } else if running {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), "stop the thread first"))
+            } else {
+                let want = Want.Threads { op: "close", key: thread_key(chat.owner_id, chat.thread_id) }
+                e.user_request(want, Verb.Post, "/v1/agent-tasks/close", thread_task_body(chat.owner_id, chat.thread_id))
+            }
+        },
+        .RestoreThread(chat) => {
+            if is_side_thread(chat) {
+                let want = Want.Threads { op: "reopen", key: thread_key(chat.owner_id, chat.thread_id) }
+                e.user_request(want, Verb.Post, "/v1/agent-tasks/reopen", thread_task_body(chat.owner_id, chat.thread_id))
+            } else {
+                e.emit(obt_model.Event.ThreadFailed(chat.clone(), NOT_A_THREAD))
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The reply to `Want.Threads`.
+fn Engine.threads_answer(mut e: Engine, op: str, key: str, body: str) needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let json = std.json.Cursor.new(body)
+    // A reply that is not JSON is a broken frame like any other.
+    let _ = json.kind()?
+    match op {
+        "list" => e.apply_thread_tasks(key, decode_thread_tasks(json)?, false)?,
+        "base" => {
+            let agent = e.thread_start_agent(key)
+            let tasks = decode_thread_tasks(json)?
+            if e.find_thread_start(key) is .Some(i) { e.threads.starting[i].before = .Some(thread_task_ids(tasks)) }
+            if !agent.is_empty() { e.apply_thread_tasks(agent, tasks, false)? }
+        },
+        "start" => e.thread_start_answered(key, decode_thread_task(json)?),
+        "check" => e.thread_check_answered(key, decode_thread_tasks(json)?)?,
+        "probe" => e.thread_probe_answered(key, body)?,
+        "read" => e.thread_read_answered(key, body)?,
+        "older" => {
+            let (agent, task) = thread_key_parts(key)
+            let conversation = utf8(json.field("conversation")?.raw()?)?
+            let page = decode_page(conversation, true, e.names(), std.time.wall_ns() / 1000000)?
+            page.chat = side_thread_chat(agent, task)
+            page.older_cursor = if json.bool_or("hasOlder", false)? && page.messages.len() > 0 { page.messages[0].id.clone() } else { "" }
+            e.emit(obt_model.Event.PageLoaded(move page))
+        },
+        "unread" => {
+            let counts: Map<str, Map<str, u64>> = Map.new()
+            for agent_json in items(json, "agents")? {
+                let agent = std.json.Cursor.new(agent_json)
+                counts.insert(agent_id_of(agent)?, decode_thread_counts(agent)?)
+            }
+            e.threads.counts = move counts
+            e.emit_agents()
+            for agent in e.thread_agents() { e.emit_side_threads(agent) }
+        },
+        "reads" => {
+            let _ = e.threads.counting.remove(key)
+            e.threads.counts.insert(key.clone(), decode_thread_counts(json)?)
+            e.emit_agents()
+            e.emit_side_threads(key)
+            if e.threads.wanted_counts.contains(key) { e.threads_wake(0) }
+        },
+        "archive" | "archive-older" => {
+            let threads: Vec<obt_model.Thread> = []
+            for task in decode_thread_tasks(json)? { threads.push(task.thread.clone()) }
+            e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage {
+                owner: obt_model.ChatRef.main(key),
+                threads,
+                has_more: json.bool_or("hasMore", false)?,
+                older: op == "archive-older",
+            }))
+        },
+        "close" | "reopen" => {
+            let (agent, _) = thread_key_parts(key)
+            // The new list comes as an event; an archive already shown does not.
+            if e.features.archived && e.threads.archives.contains(agent) {
+                e.request(Want.Threads { op: "archive", key: agent.clone() }, Verb.Post, "/v1/agent-threads/list-archived", thread_archive_body(agent, "", ""))?
+            }
+        },
+        // "rename", "stop", "cancel" and "mark": the events that follow say what changed.
+        _ => (),
+    }
+    e.flush_team()?
+}
+
+/// No usable reply: the connection lives, but the request timed out or was not answered properly.
+fn Engine.threads_failed(mut e: Engine, op: str, key: str, why: str) {
+    e.threads_refused(op, key, 0, why)
+}
+
+/// `status` is the host's HTTP status, 0 when there is none.
+fn Engine.threads_refused(mut e: Engine, op: str, key: str, status: u64, why: str) {
+    let missing = status == 400 || status == 404
+    match op {
+        "base" => (),
+        "start" => {
+            let Some(i) = e.find_thread_start(key) else { return }
+            // A 4xx says nothing was created; anything else leaves it open.
+            if status >= 400 && status < 500 {
+                e.fail_thread_start(i, why)
+            } else {
+                e.threads.starting[i].fate = ThreadFate.Unsure
+                e.threads_wake(0)
+            }
+        },
+        "check" => {
+            if e.find_thread_start(key) is .Some(i) { e.fail_thread_start(i, UNSURE_THREAD) }
+        },
+        "probe" => {
+            let (client_id, _) = thread_key_parts(key)
+            if e.find_thread_start(client_id) is .Some(i) { e.fail_thread_start(i, UNSURE_THREAD) }
+        },
+        "read" => {
+            let (agent, task) = thread_key_parts(key)
+            if e.threads.open == side_thread_chat(agent, task) {
+                e.threads.loading = false
+                e.emit(obt_model.Event.Failure(why.clone()))
+            }
+        },
+        "older" => {
+            let (agent, task) = thread_key_parts(key)
+            e.emit(obt_model.Event.OlderFailed(side_thread_chat(agent, task), why.clone()))
+        },
+        "reads" => { let _ = e.threads.counting.remove(key) },
+        "unread" => {
+            if missing {
+                e.threads.no_unread_route = true
+                for agent in e.thread_agents() { e.threads.wanted_counts.insert(agent.clone()) }
+                e.threads_wake(0)
+            }
+        },
+        "archive" | "archive-older" => {
+            if missing {
+                e.threads.no_archive = true
+                e.features.archived = false
+                e.emit(obt_model.Event.Supports(e.features))
+                e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: obt_model.ChatRef.main(key), threads: [], has_more: false, older: op == "archive-older" }))
+                e.emit(obt_model.Event.Failure(NO_ARCHIVE))
+            } else {
+                e.emit(obt_model.Event.Failure(why.clone()))
+            }
+        },
+        "rename" | "close" | "reopen" => {
+            let (agent, task) = thread_key_parts(key)
+            e.emit(obt_model.Event.ThreadFailed(side_thread_chat(agent, task), why.clone()))
+        },
+        _ => e.emit(obt_model.Event.Failure(why.clone())),
+    }
+}
+
+/// A host event the engine does not read itself.
+fn Engine.threads_event(mut e: Engine, kind: str, payload: str) needs { std.sys.Clock } fails { LinkError } {
+    if !e.features.threads { return }
+    let readable = try {
+        let json = std.json.Cursor.new(payload)
+        match kind {
+            "agent-tasks-changed" => {
+                let snapshot = json.field("snapshot")?
+                e.apply_thread_tasks(agent_id_of(snapshot)?, decode_thread_tasks(snapshot)?, true)?
+            },
+            "agent-task-conversation" => e.thread_snapshot(json)?,
+            "agent-task-conversation-delta" => e.thread_delta(json)?,
+            "agent-task-step" => e.thread_step(json)?,
+            "agent-thread-reads-changed" => {
+                if e.features.thread_reads {
+                    e.threads.wanted_counts.insert(agent_id_of(json)?)
+                    e.threads_wake(now_ms() + AGENTS_DEBOUNCE_MS)
+                }
+            },
+            _ => (),
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+        LinkError { why } => fail LinkError { why },
+    }
+    // An event this client cannot read is skipped, like an unknown one.
+    if readable { e.flush_team()? }
+}
+
+/// The chat of a request that names a host thread this file knows; otherwise `chat` itself.
+fn Engine.thread_chat(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
+    if chat.is_agent() && chat.is_unknown() {
+        for task in e.thread_tasks(chat.owner_id) {
+            if chat == obt_model.ChatRef.unknown(chat.root(), task.thread.host_thread_id) {
+                return side_thread_chat(chat.owner_id, task.thread.id)
+            }
+        }
+    }
+    chat.clone()
+}
+
+/// A request named a thread nobody listed: the agent's list will tell which one it is.
+fn Engine.threads_unknown(mut e: Engine, agent: str) {
+    e.threads.wanted_lists.insert(agent.clone())
+    if e.features.threads { e.threads_wake(0) }
+}
+
+/// No side thread is on screen any more.
+fn Engine.threads_left(mut e: Engine) {
+    e.threads.open = obt_model.ChatRef.main("")
+    e.threads.loaded = false
+    e.threads.loading = false
+    e.threads.dirty = false
+    e.threads.revision = 0
+}
+
+/// Shows the running steps of a side thread when it is the one on screen.
+fn Engine.threads_steps(mut e: Engine, agent: str, host_thread_id: str, lines: Vec<obt_model.Step>) {
+    let chat = e.thread_chat(obt_model.ChatRef.unknown(obt_model.ChatRef.main(agent), host_thread_id))
+    if chat == e.threads.open { e.emit(obt_model.Event.TurnSteps(move chat, lines.clone())) }
+}
+
+// ---- commands ----
+
+fn Engine.refuse_without_threads(mut e: Engine, command: obt_model.Command) {
     match command {
         .LoadOlder(chat, _) => e.emit(obt_model.Event.OlderFailed(chat.clone(), NO_THREADS)),
         .Send(_, _, client_id) => e.emit(obt_model.Event.SendFailed(client_id.clone(), NO_THREADS)),
@@ -57,23 +704,345 @@ fn Engine.threads_command(mut e: Engine, command: obt_model.Command) {
     }
 }
 
-/// The reply to `Want.Threads`.
-fn Engine.threads_answer(mut e: Engine, op: str, key: str, body: str) fails { LinkError, std.json.Bad } {
-    // A reply that is not JSON is a broken frame like any other.
-    let _ = std.json.Cursor.new(body).kind()?
-    e.flush_team()?
+fn Engine.list_side_threads(mut e: Engine, agent: str) needs { std.sys.Clock } fails { LinkError } {
+    e.request(Want.Threads { op: "list", key: agent.clone() }, Verb.Post, "/v1/agent-tasks/list", one_field("agentId", agent))?
 }
 
-fn Engine.threads_failed(mut e: Engine, op: str, key: str, why: str) {
-    e.emit(obt_model.Event.Failure(why.clone()))
+fn Engine.open_side_thread(mut e: Engine, chat: obt_model.ChatRef) needs { std.sys.Clock, std.sys.Random } {
+    if !is_side_thread(chat) { return }
+    e.threads.open = chat.clone()
+    let tasks = e.thread_tasks(chat.owner_id)
+    if find_thread_task(tasks, chat.thread_id) is .Some(i) { e.emit(obt_model.Event.Queue(chat.clone(), tasks[i].queued.clone())) }
+    if e.phase != Phase.Online { return }
+    try {
+        e.fetch_side_thread()?
+        e.flush_team()?
+    } catch { LinkError { why } => e.lost(why) }
 }
 
-/// A host event the engine does not read itself.
-fn Engine.threads_event(mut e: Engine, kind: str, payload: str) fails { LinkError } {
-    e.flush_team()?
+/// Latest page of the thread on screen; while one is loading only marks it for a refetch.
+fn Engine.fetch_side_thread(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if e.threads.open.is_main() { return }
+    if e.threads.loading {
+        e.threads.dirty = true
+        return
+    }
+    e.threads.loading = true
+    e.threads.dirty = false
+    let agent = e.threads.open.owner_id.clone()
+    let task = e.threads.open.thread_id.clone()
+    let want = Want.Threads { op: "read", key: thread_key(agent, task) }
+    e.request(want, Verb.Post, "/v1/agent-tasks/read", thread_task_body(agent, task))?
 }
 
-/// The chat of a request that names a host thread this file knows; otherwise `chat` itself.
-fn Engine.thread_chat(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
-    chat.clone()
+fn Engine.send_to_thread(mut e: Engine, chat: obt_model.ChatRef, text: str, client_id: str) needs { std.sys.Clock, std.sys.Random } {
+    if e.phase != Phase.Online {
+        e.emit(obt_model.Event.SendFailed(client_id.clone(), "not connected to the server"))
+    } else if !is_side_thread(chat) {
+        e.emit(obt_model.Event.SendFailed(client_id.clone(), NOT_A_THREAD))
+    } else {
+        let message = Outgoing { agent_id: chat.owner_id.clone(), task_id: chat.thread_id.clone(), text: text.clone(), client_id: client_id.clone(), since_ms: now_ms() }
+        e.outbox.push(message.clone())
+        try {
+            e.send_now(message)?
+            e.flush_team()?
+        } catch { LinkError { why } => e.lost(why) }
+    }
+}
+
+fn Engine.mark_thread_read(mut e: Engine, chat: obt_model.ChatRef, message_id: str) needs { std.sys.Clock, std.sys.Random } {
+    if !e.features.thread_reads || !is_side_thread(chat) || e.phase != Phase.Online { return }
+    let counts: Map<str, u64> = e.threads.counts.get(chat.owner_id) ?? Map.new()
+    counts.insert(chat.thread_id.clone(), 0u64)
+    e.threads.counts.insert(chat.owner_id.clone(), move counts)
+    e.emit_agents()
+    e.emit_side_threads(chat.owner_id)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", chat.owner_id)
+    w.field_str("taskId", chat.thread_id)
+    w.field_str("throughMessageId", message_id)
+    w.end_object()
+    let want = Want.Threads { op: "mark", key: thread_key(chat.owner_id, chat.thread_id) }
+    e.user_request(want, Verb.Post, "/v1/agent-threads/read", w.finish())
+}
+
+// ---- new thread ----
+
+fn Engine.find_thread_start(e: Engine, client_id: str) -> Option<u64> {
+    for i in 0..e.threads.starting.len() {
+        if e.threads.starting[i].client_id == client_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Engine.thread_start_agent(e: Engine, client_id: str) -> str {
+    if e.find_thread_start(client_id) is .Some(i) { e.threads.starting[i].agent_id.clone() } else { "" }
+}
+
+/// One at a time for each agent: a second Enter before the thread exists must not make another one,
+/// and the interface only learns the thread's id from the reply.
+fn Engine.start_side_thread(mut e: Engine, agent: str, text: str, client_id: str) needs { std.sys.Clock, std.sys.Random } {
+    if e.phase != Phase.Online {
+        e.emit(obt_model.Event.SendFailed(client_id.clone(), "not connected to the server"))
+        return
+    }
+    for i in 0..e.threads.starting.len() {
+        if e.threads.starting[i].client_id == client_id { return }
+        if e.threads.starting[i].agent_id == agent {
+            e.emit(obt_model.Event.SendFailed(client_id.clone(), THREAD_STARTING))
+            return
+        }
+    }
+    let before: Option<Vec<str>> = if e.threads.tasks.contains(agent) { .Some(thread_task_ids(e.thread_tasks(agent))) } else { .None }
+    let listed = before.is_some()
+    e.threads.starting.push(ThreadStart {
+        agent_id: agent.clone(),
+        text: text.clone(),
+        client_id: client_id.clone(),
+        since_ms: now_ms(),
+        before,
+        fate: ThreadFate.OnItsWay,
+        candidates: [],
+    })
+    try {
+        // Sent first, so that its reply describes the threads without the new one.
+        if !listed {
+            e.request(Want.Threads { op: "base", key: client_id.clone() }, Verb.Post, "/v1/agent-tasks/list", one_field("agentId", agent))?
+        }
+        e.request(Want.Threads { op: "start", key: client_id.clone() }, Verb.Post, "/v1/agent-tasks/start", thread_start_body(agent, text, client_id))?
+        e.flush_team()?
+    } catch { LinkError { why } => e.lost(why) }
+}
+
+fn Engine.fail_thread_start(mut e: Engine, i: u64, why: str) {
+    let start = e.threads.starting.remove(i) ?? return
+    e.emit(obt_model.Event.SendFailed(start.client_id.clone(), why.clone()))
+}
+
+/// Lists a task that a reply brought, unless an event already told more about it.
+fn Engine.keep_thread_task(mut e: Engine, agent: str, task: ThreadTask) {
+    let tasks = e.thread_tasks(agent)
+    if find_thread_task(tasks, task.thread.id).is_none() {
+        let listed: Vec<ThreadTask> = [task.clone()]
+        for old in tasks { listed.push(old.clone()) }
+        e.threads.tasks.insert(agent.clone(), move listed)
+    }
+    e.emit_side_threads(agent)
+}
+
+/// The thread of a first message exists.
+fn Engine.side_thread_created(mut e: Engine, i: u64, task: ThreadTask) {
+    let start = e.threads.starting.remove(i) ?? return
+    e.keep_thread_task(start.agent_id, task)
+    // An event may have told more about the thread than the reply.
+    let tasks = e.thread_tasks(start.agent_id)
+    let at = find_thread_task(tasks, task.thread.id) ?? 0u64
+    let chat = side_thread_chat(start.agent_id, task.thread.id)
+    e.emit(obt_model.Event.ThreadStarted(start.client_id.clone(), move chat, e.thread_of_task(start.agent_id, tasks[at])))
+    e.emit(obt_model.Event.Sent(start.client_id.clone()))
+    e.place_asks()
+}
+
+fn Engine.thread_start_answered(mut e: Engine, client_id: str, task: ThreadTask) {
+    if e.find_thread_start(client_id) is .Some(i) { e.side_thread_created(i, task) }
+}
+
+/// The list read after a lost reply: the thread may be among the new ones.
+fn Engine.thread_check_answered(mut e: Engine, client_id: str, tasks: Vec<ThreadTask>)
+    needs { std.sys.Clock } fails { LinkError } {
+    let Some(i) = e.find_thread_start(client_id) else { return }
+    let agent = e.threads.starting[i].agent_id.clone()
+    let before = e.threads.starting[i].before.clone()
+    let text = e.threads.starting[i].text.trim().clone()
+    e.apply_thread_tasks(agent, tasks, false)?
+    // Without the list from before there is no telling a new thread from an old one.
+    let Some(known) = before else {
+        e.fail_thread_start(i, UNSURE_THREAD)
+        return
+    }
+    let candidates: Vec<str> = []
+    for task in tasks {
+        if !task.by_user || known.contains(task.thread.id) { continue }
+        for item in task.queued {
+            let queued = item.text.trim()
+            if queued == text || (queued.len() >= QUEUED_TEXT_CUT && text.starts_with(queued)) {
+                e.side_thread_created(i, task)
+                return
+            }
+        }
+        candidates.push(task.thread.id.clone())
+    }
+    e.threads.starting[i].candidates = move candidates
+    e.thread_probe_next(i)?
+}
+
+/// Reads the next new thread, looking for the message in it.
+fn Engine.thread_probe_next(mut e: Engine, i: u64) needs { std.sys.Clock } fails { LinkError } {
+    let left = e.threads.starting[i].candidates.len()
+    if left == 0 {
+        e.fail_thread_start(i, UNSURE_THREAD)
+        return
+    }
+    let next = e.threads.starting[i].candidates[left - 1].clone()
+    e.threads.starting[i].candidates.truncate(left - 1)
+    let agent = e.threads.starting[i].agent_id.clone()
+    let key = thread_key(e.threads.starting[i].client_id, next)
+    e.request(Want.Threads { op: "probe", key }, Verb.Post, "/v1/agent-tasks/read", thread_task_body(agent, next))?
+}
+
+fn Engine.thread_probe_answered(mut e: Engine, key: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let (client_id, task_id) = thread_key_parts(key)
+    let Some(i) = e.find_thread_start(client_id) else { return }
+    let page = decode_page(body, false, e.names(), 0)?
+    let found = false
+    for message in page.messages {
+        if message.author == obt_model.Author.User {
+            found = message.text.trim() == e.threads.starting[i].text.trim()
+            break
+        }
+    }
+    let tasks = e.thread_tasks(e.threads.starting[i].agent_id)
+    if found && find_thread_task(tasks, task_id) is .Some(t) {
+        e.side_thread_created(i, tasks[t])
+    } else {
+        e.thread_probe_next(i)?
+    }
+}
+
+// ---- lists ----
+
+/// Whether what an event says about the task has to wait: it may be the thread the interface still
+/// shows as a draft, which it learns about from `ThreadStarted`.
+fn Engine.thread_unannounced(e: Engine, agent: str, task: str) -> bool {
+    for i in 0..e.threads.starting.len() {
+        if e.threads.starting[i].agent_id != agent { continue }
+        if e.threads.starting[i].before is .Some(known) && known.contains(task) { continue }
+        return true
+    }
+    false
+}
+
+/// Takes a new list of an agent: turns that started or ended, queues, unread counts and the
+/// requests that can now be placed.
+fn Engine.apply_thread_tasks(mut e: Engine, agent: str, tasks: Vec<ThreadTask>, from_event: bool)
+    needs { std.sys.Clock } fails { LinkError } {
+    let held = e.threads.tasks.contains(agent)
+    let old = e.thread_tasks(agent)
+    e.threads.tasks.insert(agent.clone(), tasks.clone())
+    let changed = !held || old.len() != tasks.len()
+    let ended = false
+    for task in tasks {
+        let chat = side_thread_chat(agent, task.thread.id)
+        let quiet = e.thread_unannounced(agent, task.thread.id)
+        let Some(i) = find_thread_task(old, task.thread.id) else {
+            changed = true
+            // A turn of a thread seen for the first time is not announced: its start was not seen.
+            if task.queued.len() > 0 && !quiet { e.emit(obt_model.Event.Queue(move chat, task.queued.clone())) }
+            continue
+        }
+        let was = old[i].thread.clone()
+        if was.state != task.thread.state || was.outcome != task.thread.outcome || was.updated_at != task.thread.updated_at { changed = true }
+        if was.turn_id != task.thread.turn_id {
+            if !was.turn_id.is_empty() {
+                let _ = e.steps.remove(was.turn_id)
+                let status = match task.thread.outcome {
+                    .Failed => "failed",
+                    .Interrupted => "interrupted",
+                    _ => "completed",
+                }
+                if !quiet { e.emit(obt_model.Event.TurnCompleted(chat.clone(), status)) }
+                if chat == e.threads.open { ended = true }
+            }
+            if !task.thread.turn_id.is_empty() && !quiet {
+                e.emit(obt_model.Event.TurnStarted(chat.clone(), task.thread.turn_id.clone()))
+            }
+        }
+        if !quiet && !same_thread_queue(old[i].queued, task.queued) { e.emit(obt_model.Event.Queue(move chat, task.queued.clone())) }
+    }
+    e.emit_side_threads(agent)
+    e.place_asks()
+    // The host announces read marks only; new messages show as a change of the list.
+    if e.features.thread_reads && changed && (held || from_event || e.threads.no_unread_route) {
+        e.threads.wanted_counts.insert(agent.clone())
+        e.threads_wake(now_ms() + AGENTS_DEBOUNCE_MS)
+    }
+    // An event too big for the host to send is dropped without a word.
+    if ended { e.fetch_side_thread()? }
+}
+
+// ---- history ----
+
+/// Shows the latest part of the thread on screen, unless newer content is already there.
+fn Engine.show_side_page(mut e: Engine, move page: obt_model.Page) {
+    if e.threads.loaded && page.revision != 0 && page.revision < e.threads.revision { return }
+    e.threads.loaded = true
+    e.threads.revision = page.revision
+    // The reply does not say whether there is more: the first request for older messages does.
+    page.older_cursor = if e.features.older_pages && page.messages.len() > 0 { page.messages[0].id.clone() } else { "" }
+    let turn = page.active_turn_id.clone()
+    e.emit(obt_model.Event.PageLoaded(move page))
+    let lines = e.steps.get(turn) ?? []
+    if lines.len() > 0 { e.emit(obt_model.Event.TurnSteps(e.threads.open.clone(), lines)) }
+}
+
+fn Engine.thread_read_answered(mut e: Engine, key: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let (agent, task) = thread_key_parts(key)
+    let chat = side_thread_chat(agent, task)
+    // Another chat is on screen by now.
+    if e.threads.open != chat { return }
+    e.threads.loading = false
+    let page = decode_page(body, false, e.names(), std.time.wall_ns() / 1000000)?
+    page.chat = move chat
+    e.show_side_page(move page)
+    if e.threads.dirty { e.fetch_side_thread()? }
+}
+
+fn Engine.thread_on_screen(e: Engine, agent: str, task: str) -> bool {
+    e.threads.open == side_thread_chat(agent, task)
+}
+
+fn Engine.thread_snapshot(mut e: Engine, json: std.json.Cursor) needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let task = text_or(json, "taskId")?
+    let snapshot = json.field("snapshot")?
+    let agent = agent_id_of(snapshot)?
+    if !e.thread_on_screen(agent, task) { return }
+    let page = decode_page(utf8(snapshot.raw()?)?, false, e.names(), std.time.wall_ns() / 1000000)?
+    page.chat = e.threads.open.clone()
+    e.show_side_page(move page)
+}
+
+/// Only what continues the history already shown; the host sends the text of every thread.
+fn Engine.thread_delta(mut e: Engine, json: std.json.Cursor) fails { std.json.Bad } {
+    if !e.threads.loaded || !e.thread_on_screen(agent_id_of(json)?, text_or(json, "taskId")?) { return }
+    let revision = json.u64_or("revision", 0)?
+    if revision != 0 {
+        if revision <= e.threads.revision { return }
+        e.threads.revision = revision
+    }
+    e.emit(obt_model.Event.TextDelta(obt_model.Delta {
+        chat: e.threads.open.clone(),
+        turn_id: text_or(json, "turnId")?,
+        message_id: text_or(json, "messageId")?,
+        text: text_or(json, "delta")?,
+        created_at: text_or(json, "createdAt")?,
+        revision,
+        item_type: text_or(json, "itemType")?,
+    }))
+}
+
+/// Steps are kept for every running turn, so that opening its thread shows them.
+fn Engine.thread_step(mut e: Engine, json: std.json.Cursor) fails { std.json.Bad } {
+    let turn = text_or(json, "turnId")?
+    let detail = text_or(json, "detail")?
+    if turn.is_empty() || detail.trim().is_empty() { return }
+    let step = obt_model.Step { call_id: text_or(json, "callId")?, detail: detail.clone(), error: text_or(json, "error")? }
+    let lines = e.steps.get(turn) ?? []
+    let added = add_step(mut lines, step)
+    if added { e.steps.insert(turn.clone(), lines.clone()) }
+    if !e.thread_on_screen(agent_id_of(json)?, text_or(json, "taskId")?) { return }
+    if added { e.emit(obt_model.Event.TurnSteps(e.threads.open.clone(), lines)) }
+    e.emit(obt_model.Event.TurnProgress(e.threads.open.clone(), detail))
 }

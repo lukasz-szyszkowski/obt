@@ -38,7 +38,7 @@ pub enum Change {
     /// `shown` is the status line, `step` the line to add to the turn's list.
     Progress { agent_id: str, turn_id: str, shown: str, step: obt_model.Step }
     /// The tool calls still running, sent when the client catches up.
-    Steps { agent_id: str, turn_id: str, steps: Vec<obt_model.Step> }
+    Steps { agent_id: str, thread_id: str, turn_id: str, steps: Vec<obt_model.Step> }
     Asked(obt_model.Prompt)
     Approve(obt_model.Approval)
     Resolved(Ref)
@@ -342,7 +342,8 @@ pub fn decode_event(payload: str) -> Change fails { std.json.Bad, LinkError } {
     }
     if kind == "turn-progress" { return decode_progress(c)? }
     if kind == "running-turn-steps" {
-        return Change.Steps { agent_id: agent_id_of(c)?, turn_id: text_or(c, "turnId")?, steps: decode_steps(c)? }
+        return Change.Steps { agent_id: agent_id_of(c)?, thread_id: text_or(c, "threadId")?, turn_id: text_or(c, "turnId")?,
+            steps: decode_steps(c)? }
     }
     if kind == "prompt" { return Change.Asked(decode_prompt(c)?) }
     if kind == "approval" { return Change.Approve(decode_approval(c.field("approval")?)?) }
