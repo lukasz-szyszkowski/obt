@@ -178,19 +178,23 @@ priv fn App.list_first_visit(mut app: App, height: u64) {
 }
 
 fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
+    // The list may be off screen, so what was asked of another server is forgotten here too.
+    app.list_follow_server()
     if !app.features.threads || app.link != .Online { return }
+    let wanted: Vec<obt_model.ChatRef> = []
     for r in rows {
-        if r.kind != .Chat { continue }
-        if r.act is .OpenChat(chat) {
-            // Besides what is open: unread threads whose age decides whether they are news.
-            let unread = chat.is_agent() && app.agent_index(chat.owner_id) is .Some(a) && app.agents[a].thread_unread > 0
-            if !r.open && !unread { continue }
-            if !chat.is_agent() && !app.features.channel_threads { continue }
-            let key = chat.owner_key()
-            if app.threads.contains(key) || app.side.asked.contains(key) { continue }
-            app.side.asked.push(move key)
-            app.emit(.LoadThreads(chat.root()))
-        }
+        if r.kind != .Chat || !r.open { continue }
+        if r.act is .OpenChat(chat) && (chat.is_agent() || app.features.channel_threads) { wanted.push(chat.root()) }
+    }
+    // Unread threads too, also in closed folders: their age decides whether they are news.
+    for a in app.agents {
+        if a.thread_unread > 0 { wanted.push(obt_model.ChatRef.main(a.id)) }
+    }
+    for chat in wanted {
+        let key = chat.owner_key()
+        if app.threads.contains(key) || app.side.asked.contains(key) { continue }
+        app.side.asked.push(move key)
+        app.emit(.LoadThreads(chat.clone()))
     }
 }
 

@@ -423,3 +423,38 @@ test "Ctrl+N denies at once with a fresh press, a held one denies nothing more" 
     let _ = ctrl(mut app, 'y')
     assert app.take_commands().len() == 0
 }
+
+test "unread threads are asked for again after a change of server, with the list off screen too" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = two_servers()
+    let busy = agent("a2", "Release Bot")
+    busy.thread_unread = 3
+    let agents: Vec<obt_model.Agent> = [agent("a1", "Tester"), busy]
+    app.apply(.Agents(agents.clone()))
+    app.features.threads = true
+    let _ = draw(mut t, mut app)
+    assert has(sent_commands(mut app), "threads a2")
+    app.apply(.Threads(on("a2"), [tree_thread_of("t1", "Import table", .Idle, 3)]))
+    app.choose_server(1)
+    let _ = draw(mut t, mut app)
+    app.choose_server(0)
+    let _ = draw(mut t, mut app)
+    let _ = sent_commands(mut app)
+    app.apply(.Online("home"))
+    app.features.threads = true
+    app.apply(.Agents(agents.clone()))
+    assert app.current == on("a1")
+    let _ = draw(mut t, mut app)
+    assert has(sent_commands(mut app), "threads a2")
+    let _ = draw(mut t, mut app)
+    assert !has(sent_commands(mut app), "threads a2")
+
+    // A closed folder hides the chat, not what its threads have to say.
+    app.apply(.Threads(on("a2"), []))
+    app.threads = Map.new()
+    app.side.asked.clear()
+    app.apply(.Folders(obt_model.FolderLayout { folders: [tree_folder_of("f1", "Work", "")], unfiled_at: 1, placed: [tree_put("a2", "f1")], order: [] }))
+    app.side.collapsed = ["f1"]
+    let _ = draw(mut t, mut app)
+    assert has(sent_commands(mut app), "threads a2")
+}
