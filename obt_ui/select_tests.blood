@@ -8,3 +8,197 @@ test "with nothing selected Ctrl+C asks to quit and Esc still interrupts" {
     assert has(sent_commands(mut app), "interrupt a1")
     assert ctrl(mut app, 'c') == .Redraw && app.armed_quit
 }
+
+/// The cell where `needle` first starts on the screen.
+priv fn spot(screen: str, needle: str) -> (u32, u32) {
+    let row: u32 = 0
+    for l in screen.lines() {
+        if l.contains(needle) {
+            let at = l.find(needle) ?? 0
+            return (ui.tokens.str_width_with(l[0..at], .Unicode).to_u32(), row)
+        }
+        row += 1
+    }
+    assert false
+    (0, 0)
+}
+
+priv fn hand(mut app: App, kind: u8, at: (u32, u32)) -> tui.Action {
+    app.on_event(terminal.Event.Mouse { kind, button: 0, col: at.0, row: at.1, mods: 0 }, b"")
+}
+
+/// Drags from one cell to another and returns what was copied.
+priv fn drag(mut app: App, from: (u32, u32), to: (u32, u32)) -> str {
+    app.set_now(app.now_ms + 1000)
+    let _ = hand(mut app, terminal.MOUSE_PRESS, from)
+    let _ = hand(mut app, terminal.MOUSE_DRAG, to)
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, to)
+    app.take_copy() ?? ""
+}
+
+/// Clicks `times` times in a row and returns what the last release copied.
+priv fn repeat_click(mut app: App, at: (u32, u32), times: u64) -> str {
+    app.set_now(app.now_ms + 1000)
+    for _ in 0..times {
+        app.set_now(app.now_ms + 100)
+        let _ = hand(mut app, terminal.MOUSE_PRESS, at)
+        let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
+    }
+    app.take_copy() ?? ""
+}
+
+const ASKED: str = "show me the plan please, with a fairly long sentence that has to wrap on this narrow screen for sure yes"
+const PLAN: str = "Here is **the plan** for the release, a paragraph long enough that the program has to wrap it onto a second row.\n\n- first item\n- second 漢字 🎉 item\n\n```sh\nmake build\n\tmake test\n```\n\n| Name | Value |\n|---|---|\n| one | 1 |\n\n> quoted line\n\nsee [docs](https://example.test/docs)"
+
+priv fn talked(mut t: tui.TestApp<u8>) -> (App, str) {
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, ASKED), msg("m2", .Assistant, PLAN)], "", false))
+    let screen = draw(mut t, mut app)
+    (app, screen)
+}
+
+test "a copied selection has no frames, markers, indents or wrap breaks" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, screen) = talked(mut t)
+    // The paragraph really is wrapped on this screen.
+    assert row_of(screen, "second row.") > row_of(screen, "Here is the plan")
+    let start = spot(screen, "show me")
+    let end = spot(screen, "example.test/docs)")
+    let text = drag(mut app, start, (99, end.1))
+    let want = ASKED.clone()
+    want.push("\n\nHere is the plan for the release, a paragraph long enough that the program has to wrap it onto a second row.")
+    want.push("\n\nfirst item\nsecond 漢字 🎉 item\n\nmake build\n    make test\n\nName\tValue\none\t1\n\nquoted line\n\nsee docs (https://example.test/docs)")
+    assert text == want
+    assert app.notice.starts_with("Copied ")
+    // Backwards gives the same.
+    assert drag(mut app, (98, end.1), start) == want
+    // Starting on the frame and the markers takes only the text.
+    assert drag(mut app, (start.0 - 2, start.1), (99, end.1)) == want
+}
+
+test "a wide character or emoji is taken whole from either of its cells" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, screen) = talked(mut t)
+    let wide = spot(screen, "漢字")
+    assert drag(mut app, (wide.0 + 1, wide.1), (wide.0 + 2, wide.1)) == "漢字"
+    let party = spot(screen, "🎉")
+    assert drag(mut app, (party.0 + 1, party.1), (party.0 + 3, party.1)) == "🎉 i"
+}
+
+test "a double click takes a word, a triple click the whole line as written" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, screen) = talked(mut t)
+    assert repeat_click(mut app, spot(screen, "lease, a"), 2) == "release"
+    assert repeat_click(mut app, spot(screen, "example.test"), 2) == "https://example.test/docs"
+    assert repeat_click(mut app, spot(screen, "Value"), 2) == "Value"
+    // The wrapped second row belongs to the same line.
+    assert repeat_click(mut app, spot(screen, "second row."), 3) == "Here is the plan for the release, a paragraph long enough that the program has to wrap it onto a second row."
+    assert repeat_click(mut app, spot(screen, "one "), 3) == "one\t1"
+    assert repeat_click(mut app, spot(screen, "make build"), 3) == "make build"
+}
+
+test "a single click selects nothing, and on a link it copies the address" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, screen) = talked(mut t)
+    assert repeat_click(mut app, spot(screen, "release"), 1) == ""
+    assert !app.select_copy()
+    assert repeat_click(mut app, spot(screen, "docs"), 1) == "https://example.test/docs"
+    assert app.notice == "Link copied"
+}
+
+test "the selection goes with Esc and typing, and Ctrl+C copies it" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, screen) = talked(mut t)
+    app.apply(.TurnStarted(on("a1"), "t1"))
+    let from = spot(screen, "first item")
+    let to = (from.0 + 4, from.1)
+    assert drag(mut app, from, to) == "first"
+
+    press(mut app, terminal.KEY_ESCAPE)
+    // The first Esc only drops the selection.
+    assert !has(sent_commands(mut app), "interrupt") && !app.select_copy()
+
+    assert drag(mut app, from, to) == "first"
+    press(mut app, 'x')
+    assert !app.select_copy()
+
+    assert drag(mut app, from, to) == "first"
+    assert ctrl(mut app, 'c') == .Redraw && !app.armed_quit
+    assert app.take_copy() is .Some(text) && text == "first"
+    assert !app.select_copy()
+}
+
+test "dragging past an edge scrolls and copies more than one screen" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", numbered(0, 60), "", false))
+    let screen = draw(mut t, mut app)
+    let from = (20u32, 18u32)
+    app.set_now(1000)
+    let _ = hand(mut app, terminal.MOUSE_PRESS, from)
+    let _ = hand(mut app, terminal.MOUSE_DRAG, (2, 0))
+    let last = draw(mut t, mut app)
+    for _ in 0..40u64 {
+        app.set_now(app.now_ms + 100)
+        last = draw(mut t, mut app)
+    }
+    assert last != screen && last.contains("scrolled up")
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (2, 0))
+    let text = app.take_copy() ?? ""
+    let lines: u64 = 0
+    for _ in text.lines() { lines += 1 }
+    assert lines > 24
+}
+
+test "code blocks are copied as written, tabs kept" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let (app, _screen) = talked(mut t)
+    let _ = app.perform(.CopyCode)
+    assert app.take_copy() is .Some(code) && code == "make build\n\tmake test"
+    let _ = app.perform(.CopyBlock("m2", 0))
+    assert app.take_copy() is .Some(again) && again == "make build\n\tmake test"
+    app.apply(page("a2", [msg("n1", .Assistant, "no code here")], "", false))
+    let _ = app.perform(.OpenChat(on("a2")))
+    let _ = app.perform(.CopyCode)
+    assert app.take_copy().is_none() && app.notice == "No code block to copy."
+}
+
+/// Drags over the whole conversation of a screen 100 columns wide.
+priv fn drag_all(mut t: tui.TestApp<u8>, mut app: App) -> str {
+    let _ = draw(mut t, mut app)
+    drag(mut app, (28, 0), (98, app.view_h.to_u32() - 1))
+}
+
+test "lines wrapped by the program come back as one" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let word = "a-word-with-no-space-at-all-"
+    for _ in 0..4u64 { word.push("and-it-goes-on-and-on-") }
+    let code = "cargo run"
+    for i in 0..20u64 { code.push(" --flag$i") }
+    let quote = "quoted"
+    for i in 0..25u64 { quote.push(" q$i") }
+    let cell = "cell"
+    for i in 0..30u64 { cell.push(" c$i") }
+    for text in [word.clone(), "```\n$code\n```", "> $quote", "- $quote", "| Name | Value |\n|---|---|\n| $cell | 1 |"] {
+        let app = online()
+        app.apply(page("a1", [msg("m1", .Assistant, text)], "", false))
+        let screen = draw(mut t, mut app)
+        // It did take more than one row.
+        let rows: u64 = 0
+        for l in screen.lines() {
+            if l.contains("and-it") || l.contains("--flag") || l.contains(" q") || l.contains(" c") { rows += 1 }
+        }
+        assert rows > 1
+        let got = drag_all(mut t, mut app)
+        let want = if text.starts_with("```") {
+            code.clone()
+        } else if text.starts_with("|") {
+            "Name\tValue\n$cell\t1"
+        } else if text.starts_with(">") || text.starts_with("-") {
+            quote.clone()
+        } else {
+            word.clone()
+        }
+        assert got == want
+    }
+}

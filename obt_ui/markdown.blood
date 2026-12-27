@@ -73,6 +73,9 @@ pub fn markdown(mut out: Vec<Line>, text: str, width: u64, wm: ui.tokens.WidthMe
                 .Rule => {
                     md_gap(mut m)
                     md_flow(mut m, Flow.of("────────", St { ink: .Dim }))
+                    // A rule is drawing, not text.
+                    let drawn = m.out.len() - 1
+                    for k in 0..m.out[drawn].spans.len() { m.out[drawn].spans[k].deco = true }
                     m.gap_due = true
                 },
                 .Code { info: _, text: at } => {
@@ -121,6 +124,29 @@ pub fn markdown(mut out: Vec<Line>, text: str, width: u64, wm: ui.tokens.WidthMe
     out.append_move(std.mem.replace(mut m.out, []))
 }
 
+/// The text of every code block in `text`, in order, with its tabs.
+pub fn code_blocks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    md.parse_events(text, md.Flavor.Gfm) { batch, _ =>
+        for i in 0..batch.events.len() {
+            if batch.events[i] is .Code { text: at, .. } {
+                out.push(clean_code(std.text.from_utf8_lossy(at.slice(batch.text))))
+            }
+        }
+    }
+    out
+}
+
+/// Like `clean`, but tabs stay: they matter in a Makefile.
+priv fn clean_code(code: str) -> str {
+    let end = code.len()
+    while end > 0 && code.byte(end - 1) == '\n' { end -= 1 }
+    let body = code[0..end].clone()
+    let parts: Vec<str> = []
+    for part in body.split("\t") { parts.push(clean(part)) }
+    std.text.join(parts, "\t")
+}
+
 priv fn md_pop(mut m: Md) {
     if m.frames.len() > 0 { m.frames.truncate(m.frames.len() - 1) }
 }
@@ -147,19 +173,19 @@ priv fn md_prefix(mut m: Md, mut first: Vec<Span>, mut rest: Vec<Span>) {
     let bar = St { ink: .Dim }
     for i in 0..m.frames.len() {
         if m.frames[i].quote {
-            first.push(span("│ ", bar))
-            rest.push(span("│ ", bar))
+            first.push(deco_span("│ ", bar))
+            rest.push(deco_span("│ ", bar))
             continue
         }
         let pad = ""
         for _ in 0..ui.tokens.str_width_with(m.frames[i].marker, m.wm) { pad.push(" ") }
         if m.frames[i].used {
-            first.push(span(pad, St {}))
+            first.push(deco_span(pad, St {}))
         } else {
-            first.push(span(m.frames[i].marker, St { ink: .Dim }))
+            first.push(deco_span(m.frames[i].marker, St { ink: .Dim }))
             m.frames[i].used = true
         }
-        rest.push(span(pad, St {}))
+        rest.push(deco_span(pad, St {}))
     }
 }
 
@@ -171,7 +197,7 @@ priv fn md_gap(mut m: Md) {
     if text.trim().is_empty() || text.trim() == "│" { return }
     let l = blank()
     for f in m.frames {
-        if f.quote { l.add("│ ", St { ink: .Dim }) }
+        if f.quote { l.frame("│ ", St { ink: .Dim }) }
     }
     m.out.push(move l)
 }
@@ -188,7 +214,7 @@ priv fn md_code(mut m: Md, code: str) {
     let first: Vec<Span> = []
     let rest: Vec<Span> = []
     md_prefix(mut m, mut first, mut rest)
-    rest.push(span("  ", St {}))
+    rest.push(deco_span("  ", St {}))
     let body = code.replace("\t", "    ")
     let end = body.len()
     while end > 0 && body.byte(end - 1) == '\n' { end -= 1 }
@@ -222,8 +248,12 @@ priv fn inl_style(s: Inl) -> St {
 priv fn inl_text(mut s: Inl, text: str, st: St) {
     // Markdown entities can decode to control characters, so clean once more.
     let safe = clean_line(text)
-    if s.linking { s.label.push(safe) }
-    s.flow.add(safe, st)
+    let hit: Option<Act> = .None
+    if s.linking {
+        s.label.push(safe)
+        if !s.url.is_empty() { hit = .Some(.CopyText(s.url.clone())) }
+    }
+    s.flow.add_hit(safe, st, move hit)
 }
 
 priv fn md_event(mut s: Inl, ev: md.Inline) {
@@ -239,7 +269,9 @@ priv fn md_event(mut s: Inl, ev: md.Inline) {
             let st = inl_style(s)
             st.ink = .Link
             st.underline = true
-            inl_text(mut s, std.text.from_utf8_lossy(text), st)
+            let address = clean_line(std.text.from_utf8_lossy(text))
+            if s.linking { s.label.push(address) }
+            s.flow.add_hit(address, st, .Some(.CopyText(address.clone())))
         },
         .Open { tag } => {
             match tag {
@@ -267,7 +299,7 @@ priv fn md_event(mut s: Inl, ev: md.Inline) {
             s.linking = false
             s.url = ""
             if !url.is_empty() && url != label && url != "mailto:$label" {
-                s.flow.add(" ($url)", St { ink: .Dim })
+                s.flow.add_hit(" ($url)", St { ink: .Dim }, .Some(.CopyText(url.clone())))
             }
         },
         .Image { .. } => inl_text(mut s, "[image: ", St { ink: .Dim }),
@@ -356,8 +388,9 @@ priv fn md_table(mut m: Md, move head: Vec<Flow>, move rows: Vec<Vec<Flow>>, rig
         if k > 0 { rule.push("─┼─") }
         for _ in 0..widths[k] { rule.push("─") }
     }
-    let l = Line { spans: rest.clone() }
-    l.add(rule, St { ink: .Dim })
+    // All drawing and joined to the line above, so a copy passes over it.
+    let l = Line { spans: rest.clone(), joined: true }
+    l.frame(rule, St { ink: .Dim })
     m.out.push(move l)
     for row in rows { md_row(mut m.out, row, widths, right, m.wm, rest) }
 }
@@ -372,19 +405,23 @@ priv fn md_row(mut out: Vec<Line>, cells: Vec<Flow>, widths: Vec<u64>, right: Ve
         parts.push(move lines)
     }
     for r in 0..height {
-        let l = Line { spans: prefix.clone() }
+        let l = Line { spans: prefix.clone(), joined: r > 0 }
         for k in 0..cells.len() {
-            if k > 0 { l.add(" │ ", St { ink: .Dim }) }
+            if k > 0 { l.frame(" │ ", St { ink: .Dim }) }
             let used: u64 = if r < parts[k].len() { parts[k][r].cols(wm) } else { 0 }
             let pad = ""
             if used < widths[k] {
                 for _ in 0..(widths[k] - used) { pad.push(" ") }
             }
-            if right[k] { l.add(pad, St {}) }
+            if right[k] { l.frame(pad, St {}) }
             if r < parts[k].len() {
-                for s in parts[k][r].spans { l.spans.push(s.clone()) }
+                for s in parts[k][r].spans {
+                    let part = s.clone()
+                    part.cell = k + 1
+                    l.spans.push(move part)
+                }
             }
-            if !right[k] && k + 1 < cells.len() { l.add(pad, St {}) }
+            if !right[k] && k + 1 < cells.len() { l.frame(pad, St {}) }
         }
         out.push(move l)
     }

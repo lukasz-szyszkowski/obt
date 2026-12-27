@@ -1,6 +1,9 @@
 namespace obt_ui
 
-// Text to the clipboard.
+// Text to the clipboard: tmux's buffer inside tmux, OSC 52 elsewhere.
+
+// How long tmux may take before the text goes to the terminal instead.
+const TMUX_NS: u64 = 2_000_000_000
 
 pub struct Clipboard {
     // Text the terminal loop still has to hand over.
@@ -15,13 +18,35 @@ pub fn App.copy_text(mut app: App, text: str) {
     if text.is_empty() { return }
     let n: u64 = 0
     for _ in text.chars() { n += 1 }
-    app.notice = "Copied $n characters"
+    app.notice = if n == 1 { "Copied 1 character" } else { "Copied $n characters" }
     app.clip.pending = .Some(text.clone())
+}
+
+/// The last code block of the newest reply that has one.
+priv fn App.last_code(app: App) -> Option<str> {
+    let .Some(c) = app.chat_index(app.current) else { return .None }
+    let i = app.chats[c].entries.len()
+    while i > 0 {
+        i -= 1
+        if !(app.chats[c].entries[i].msg.author is .Assistant | .Agent) { continue }
+        let blocks = code_blocks(app.chats[c].entries[i].msg.text)
+        if blocks.len() > 0 { return .Some(blocks[blocks.len() - 1].clone()) }
+    }
+    .None
+}
+
+priv fn App.code_of(app: App, message_id: str, n: u64) -> Option<str> {
+    let .Some(c) = app.chat_index(app.current) else { return .None }
+    let .Some(i) = app.chats[c].find(message_id) else { return .None }
+    code_blocks(app.chats[c].entries[i].msg.text).get_cloned(n)
 }
 
 pub fn App.copy_act(mut app: App, act: Act) -> tui.Action {
     match act {
-        .CopyText(text) => app.copy_text(text),
+        .CopyText(text) => {
+            app.copy_text(text)
+            if text.starts_with("https://") || text.starts_with("http://") || text.starts_with("mailto:") { app.notice = "Link copied" }
+        },
         .CopyReply => {
             if app.chat_index(app.current) is .Some(c) {
                 let i = app.chats[c].entries.len()
@@ -34,6 +59,12 @@ pub fn App.copy_act(mut app: App, act: Act) -> tui.Action {
                 }
             }
         },
+        .CopyCode => {
+            if app.last_code() is .Some(code) { app.copy_text(code) } else { app.notice = "No code block to copy." }
+        },
+        .CopyBlock(message_id, n) => {
+            if app.code_of(message_id, n) is .Some(code) { app.copy_text(code) }
+        },
         _ => {},
     }
     .Redraw
@@ -44,6 +75,50 @@ pub fn App.take_copy(mut app: App) -> Option<str> {
 }
 
 /// Bytes that put `text` on the clipboard when written to the terminal (OSC 52); "" when too long.
+/// In tmux both forms go out: plain for `set-clipboard on`, wrapped for `allow-passthrough`.
 pub fn clipboard_export(text: str, mux: terminal.Mux) -> str {
-    terminal.clip_seq_for(text, mux)
+    let out = terminal.clip_seq_for(text, mux)
+    if mux is .Tmux {
+        let both = terminal.clip_seq_for(text, .None)
+        both.push(out)
+        return both
+    }
+    out
+}
+
+/// Hands `text` over after a copy and returns what still has to be written to the terminal:
+/// nothing when tmux took it.
+pub fn clipboard_hand_over(text: str, mux: terminal.Mux) -> str needs { std.sys.Process } {
+    if mux is .Tmux && clipboard_pipe(tmux_load(), text).is_some() { return "" }
+    clipboard_export(text, mux)
+}
+
+/// Fills the tmux buffer from standard input and, where the terminal can, the clipboard (`-w`).
+priv fn tmux_load() -> std.sys.Command {
+    let cmd = std.sys.command("tmux")
+    std.sys.arg(mut cmd, "load-buffer")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "-")
+    cmd
+}
+
+/// Runs `cmd` with `text` on its standard input. The text comes from the conversation, so it never
+/// becomes an argument and no shell sees it. Returns what the command printed; None when it failed.
+priv fn clipboard_pipe(move cmd: std.sys.Command, text: str) -> Option<str> needs { std.sys.Process } {
+    std.sys.timeout(mut cmd, TMUX_NS)
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let written = true
+        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(text).view_of()) catch {
+            std.sys.IoError { .. } => { written = false },
+        }
+        if !written {
+            std.sys.PipeChild.abort(move child)
+            return .None
+        }
+        let out = std.sys.PipeChild.close(move child)?
+        if out.status == .Code(0) { .Some(out.stdout.clone()) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
 }

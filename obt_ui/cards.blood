@@ -2,10 +2,15 @@ namespace obt_ui
 
 // Approvals and questions: what is waiting in each conversation, how it is drawn and answered.
 
-// An approval accepts an answer this long after it appears. Longer than the usual delay before a
-// held key starts to repeat, and repeats closer together than REPEAT_MS never count.
+// A key answers an approval this long after the whole of it went on screen, or after the card
+// last scrolled or changed.
 const ARM_MS: u64 = 1000
-const REPEAT_MS: u64 = 150
+// A press this soon after the previous one may be a held key repeating, so it does not count.
+// Longer than the usual delay before the repeat starts: a press made too early and held must not
+// pass once ARM_MS is over.
+const HELD_MS: u64 = 1100
+// The least time between the click that asks to confirm and the one that confirms.
+const CONFIRM_MS: u64 = 400
 
 pub struct PromptState {
     pub prompt: obt_model.Prompt
@@ -25,18 +30,20 @@ pub struct Ask {
     pub query: PromptState
     // Wall clock of its arrival, in milliseconds.
     pub since_ms: u64
+    // A new number for every card: a click or key meant for one never reaches another.
+    pub serial: u64
 }
 
 pub fn Ask.approval(move permit: obt_model.Approval) -> Ask {
     let id = permit.request_id.clone()
     let none = obt_model.Prompt { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", questions: [] }
-    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none), since_ms: 0 }
+    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none), since_ms: 0, serial: 0 }
 }
 
 pub fn Ask.question(move prompt: obt_model.Prompt) -> Ask {
     let id = prompt.request_id.clone()
     let none = obt_model.Approval { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", kind: "", command: "", cwd: "", reason: "", detail: "" }
-    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt), since_ms: 0 }
+    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt), since_ms: 0, serial: 0 }
 }
 
 /// Id of the agent that asks.
@@ -54,24 +61,49 @@ pub struct ChatCards {
     // Whether keys go to the question or to the message box.
     pub focus: bool
     pub scroll: u64
+    // Line of the question last scrolled into view.
+    priv target: u64
 }
 
 pub fn ChatCards.new() -> ChatCards {
-    ChatCards { asks: [], focus: false, scroll: 0 }
+    ChatCards { asks: [], focus: false, scroll: 0, target: 0 }
 }
 
-/// What protects an approval from a key that was not meant for it.
+/// What protects an approval from an answer that was not meant for it, and how far the card on
+/// screen can scroll.
 pub struct Cards {
-    // The approval last drawn and when it first appeared: only that one can be answered.
-    pub shown_ask: str
-    pub shown_ms: u64
-    pub decide_ms: u64
-    // Lines PgUp/PgDn move an approval panel that does not fit; 0 when it fits.
+    // The last number given to a card.
+    priv serial: u64
+    // The approval drawn last, and whether it was in the last frame.
+    priv shown: u64
+    priv visible: bool
+    priv drawing: bool
+    // Since when it can be answered by a key once ARM_MS passes.
+    priv since_ms: u64
+    // Terminal size and width it was wrapped for.
+    priv size: (u64, u64, u64)
+    // Text of each line of its body, and whether that line has been on screen whole.
+    priv body: Vec<str>
+    priv seen: Vec<bool>
+    // What the button said, and that a frame which looked whole turned out not to be.
+    priv said_all: bool
+    priv hidden: bool
+    priv confirm_ms: Option<u64>
+    priv key_ms: Option<u64>
+    // First line drawn and the furthest the card can scroll.
+    priv from: u64
+    priv most: u64
+    // Lines PgUp/PgDn move a card that does not fit; 0 when it fits.
     pub step: u64
 }
 
 pub fn Cards.new() -> Cards {
-    Cards { shown_ask: "", shown_ms: 0, decide_ms: 0, step: 0 }
+    Cards { serial: 0, shown: 0, visible: false, drawing: false, since_ms: 0, size: (0, 0, 0), body: [], seen: [], said_all: false, hidden: false, confirm_ms: .None, key_ms: .None, from: 0, most: 0, step: 0 }
+}
+
+priv fn App.next_serial(mut app: App) -> u64 {
+    app.cards.serial += 1
+    app.cards.serial
 }
 
 // ---- the list of requests ----
@@ -154,8 +186,14 @@ pub fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
     let first = app.chats[c].cards.asks.len() == 0
     let ask = Ask.question(move shown)
     ask.since_ms = app.wall_ms
+    ask.serial = app.next_serial()
     app.chats[c].cards.asks.push(move ask)
     if first { app.chats[c].cards.focus = app.composer_empty(c) }
+}
+
+/// Whether two requests ask for the same thing.
+priv fn same_permit(a: obt_model.Approval, b: obt_model.Approval) -> bool {
+    a.kind == b.kind && a.command == b.command && a.cwd == b.cwd && a.reason == b.reason && a.detail == b.detail && a.agent_id == b.agent_id
 }
 
 pub fn App.approval_asked(mut app: App, move approval: obt_model.Approval) {
@@ -163,12 +201,24 @@ pub fn App.approval_asked(mut app: App, move approval: obt_model.Approval) {
     let id = approval.request_id.clone()
     let held = app.find_ask(chat, id)
     let since = app.wall_ms
+    let serial: u64 = 0
     if held is .Some(from) {
+        for i in 0..app.chats[from].cards.asks.len() {
+            if app.chats[from].cards.asks[i].request_id != id { continue }
+            if same_permit(app.chats[from].cards.asks[i].permit, approval) { serial = app.chats[from].cards.asks[i].serial }
+            // Sent again: it keeps its place, so the card on screen is not swapped.
+            if app.chats[from].chat == chat {
+                if serial == 0 { app.chats[from].cards.asks[i].serial = app.next_serial() }
+                app.chats[from].cards.asks[i].permit = move approval
+                return
+            }
+        }
         if app.take_ask(from, id) is .Some(old) { since = old.since_ms }
     }
     let c = app.chat_at(chat)
     let ask = Ask.approval(move approval)
     ask.since_ms = since
+    ask.serial = if serial == 0 { app.next_serial() } else { serial }
     app.chats[c].cards.asks.push(move ask)
 }
 
@@ -214,77 +264,269 @@ pub fn App.card_focused(app: App, c: u64) -> bool {
 
 /// The card of chat `c`, at most `room` lines.
 pub fn App.card_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
-    let rows = if app.chats[c].cards.asks[0].is_permit { app.permit_rows(c, width, room) } else { app.query_rows(c, width, room) }
-    if app.chats[c].chat.is_unknown() && rows.len() > 0 { rows[0].add("  (another thread)", dim()) }
+    if app.chats[c].cards.asks[0].is_permit { app.permit_rows(c, width, room) } else { app.query_rows(c, width, room) }
+}
+
+/// Who asks, in a channel; "" in the conversation of one agent, where the screen says it.
+priv fn App.asker_label(app: App, c: u64) -> str {
+    if app.chats[c].chat.is_agent() { return "" }
+    if app.agent_index(app.chats[c].cards.asks[0].asker()) is .Some(a) { app.agents[a].name.clone() } else { "unknown agent" }
+}
+
+/// "! Approval · Release Bot · 1 of 2". The name gives way first, the count never.
+priv fn App.card_head(app: App, c: u64, mark: str, st: St, count: bool, width: u64) -> Line {
+    let waiting = app.chats[c].cards.asks.len()
+    let tail = if count || waiting > 1 { " · 1 of $waiting" } else { "" }
+    if app.chats[c].chat.is_unknown() { tail.push("  (another thread)") }
+    let head = line(mark, st)
+    let name = app.asker_label(c)
+    let used = head.cols(app.wm) + ui.tokens.str_width_with(tail, app.wm) + 3
+    if !name.is_empty() && width > used + 1 { head.add(" · ${app.cut(name, width - used)}", st) }
+    head.add(tail, dim())
+    head
+}
+
+/// Head, the lines of `body` that fit from `from`, and the buttons; in a box when `boxed`.
+/// `note` says what is out of view.
+priv fn App.framed(app: App, move head: Line, body: Vec<Line>, from: u64, visible: u64, move foot: Line, note: str, width: u64, boxed: bool, edge: St) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let end = std.num.min<u64>(body.len(), from + visible)
+    if !boxed {
+        if !note.is_empty() && head.cols(app.wm) + ui.tokens.str_width_with(note, app.wm) + 2 <= width { head.add("  $note", St { ink: .Warn }) }
+        out.push(move head)
+        for i in from..end {
+            let row = Line { spans: [deco_span("  ", St {})] }
+            for s in body[i].spans { row.spans.push(s.clone()) }
+            out.push(move row)
+        }
+        out.push(move foot)
+        return grounded(move out)
+    }
+    let inner = width - 4
+    let top = Line { spans: [deco_span("╭─ ", edge)] }
+    for s in head.spans { top.spans.push(s.clone()) }
+    let used = top.cols(app.wm)
+    if width > used + 2 { top.frame(" ${rule(width - used - 2)}╮", edge) }
+    out.push(move top)
+    let inside: Vec<Line> = []
+    for i in from..end { inside.push(body[i].clone()) }
+    // A blank line above the buttons where nothing has to give way for it.
+    if body.len() < visible { inside.push(blank()) }
+    inside.push(move foot)
+    for l in move inside {
+        let row = Line { spans: [deco_span("│ ", edge)] }
+        for s in l.spans { row.spans.push(s.clone()) }
+        let cols = l.cols(app.wm)
+        if inner > cols { row.frame(spaces(inner - cols), St {}) }
+        row.frame(" │", edge)
+        out.push(move row)
+    }
+    let bottom = Line { spans: [deco_span("╰", edge)] }
+    let noted = ui.tokens.str_width_with(note, app.wm)
+    if note.is_empty() || noted + 5 > width {
+        bottom.frame("${rule(width - 2)}╯", edge)
+    } else {
+        bottom.frame("─ ", edge)
+        bottom.frame(note, St { ink: .Warn })
+        bottom.frame(" ${rule(width - noted - 5)}╯", edge)
+    }
+    out.push(move bottom)
+    grounded(move out)
+}
+
+priv fn grounded(move rows: Vec<Line>) -> Vec<Line> {
+    for i in 0..rows.len() {
+        for k in 0..rows[i].spans.len() {
+            if rows[i].spans[k].st.ground == .Base { rows[i].spans[k].st.ground = .Card }
+        }
+    }
     rows
 }
 
-/// Header and footer stay; the middle scrolls from `from`.
-priv fn frame_rows(move head: Line, body: Vec<Line>, move foot: Line, room: u64, from: u64) -> Vec<Line> {
-    let out: Vec<Line> = [head]
-    let inner = if room > 2 { room - 2 } else { 0 }
-    for i in from..body.len() {
-        if i >= from + inner { break }
-        out.push(body[i].clone())
-    }
-    out.push(move foot)
-    out
+/// Small windows lose the box, and the lines it takes.
+priv fn App.card_boxed(app: App, width: u64, room: u64) -> bool {
+    app.layout.rows >= 20 && room >= 5 && width >= 30
 }
 
-priv fn App.permit_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
+/// Everything the user is allowing, wrapped to `width`.
+priv fn App.permit_body(app: App, c: u64, width: u64, boxed: bool) -> Vec<Line> {
     let body: Vec<Line> = []
     let kind = clean_line(app.chats[c].cards.asks[0].permit.kind)
-    app.wrapped(mut body, kind, dim(), width, "  ")
+    let title = match kind {
+        "command" => "Run a command",
+        "file-change" => "Change files",
+        "permissions" => "Grant permissions",
+        "" => "Allow an action",
+        _ => kind.clone(),
+    }
+    let cwd = reveal(app.chats[c].cards.asks[0].permit.cwd)
+    if !cwd.is_empty() { title.push(" in $cwd") }
+    app.wrapped(mut body, title, St {}, width, "")
     let command = reveal(app.chats[c].cards.asks[0].permit.command)
     if !command.is_empty() {
         let code: Vec<Line> = []
-        hard_wrap(mut code, command, St { ink: .Code, bold: true }, width, app.wm, [span("    ", St {})])
-        if code.len() > 0 { code[0].spans[0] = span("  $ ", dim()) }
+        // Without a box the columns are too few to indent the command twice.
+        let indent = if boxed { "  " } else { "" }
+        hard_wrap(mut code, command, St { ink: .Code, bold: true }, width, app.wm, [span("$indent  ", St {})])
+        if code.len() > 0 { code[0].spans[0] = deco_span("$indent$$ ", dim()) }
         body.append_move(move code)
     }
-    let cwd = reveal(app.chats[c].cards.asks[0].permit.cwd)
-    if !cwd.is_empty() { app.wrapped(mut body, "directory: $cwd", St {}, width, "  ") }
     let reason = clean(app.chats[c].cards.asks[0].permit.reason)
-    if !reason.is_empty() { app.wrapped(mut body, "reason: $reason", St {}, width, "  ") }
-    app.wrapped(mut body, clean(app.chats[c].cards.asks[0].permit.detail), dim(), width, "  ")
-
-    let head = line("! Approval required", St { ink: .Warn, bold: true })
-    let waiting = app.chats[c].cards.asks.len()
-    if waiting > 1 { head.add("  (1 of $waiting)", dim()) }
-    let inner = if room > 2 { room - 2 } else { 0 }
-    let max_from = if body.len() > inner { body.len() - inner } else { 0 }
-    if app.chats[c].cards.scroll > max_from { app.chats[c].cards.scroll = max_from }
-    let from = app.chats[c].cards.scroll
-    // Never step over lines a small panel has not shown.
-    if max_from > 0 { app.cards.step = if inner >= 3 { 3 } else { 1 } }
-    if app.chats[c].cards.asks[0].request_id != app.cards.shown_ask {
-        app.cards.shown_ask = app.chats[c].cards.asks[0].request_id.clone()
-        app.cards.shown_ms = app.now_ms
-    }
-    let foot = line("  Ctrl+Y allow   Ctrl+N deny", St { bold: true })
-    if max_from > 0 {
-        let left = max_from - from
-        foot.add(if left > 0 { "  · PgDn: $left more" } else { "  · PgUp: back" }, St { ink: .Warn })
-    }
-    frame_rows(move head, body, move foot, room, from)
+    if !reason.is_empty() { app.wrapped(mut body, "Reason: $reason", St {}, width, "") }
+    app.wrapped(mut body, reveal(app.chats[c].cards.asks[0].permit.detail), dim(), width, "")
+    body
 }
 
+priv fn App.permit_buttons(app: App, serial: u64, all: bool, width: u64) -> Line {
+    let allow = if all { "[ Allow once  Ctrl+Y ]" } else { "[ Scroll to read all  Ctrl+Y ]" }
+    let deny = "[ Deny  Ctrl+N ]"
+    if ui.tokens.str_width_with(allow, app.wm) + 2 + ui.tokens.str_width_with(deny, app.wm) > width {
+        allow = if all { "[ Allow once ]" } else { "[ Scroll to read all ]" }
+        deny = "[ Deny ]"
+    }
+    let wide = ui.tokens.str_width_with(allow, app.wm)
+    let room = width.saturating_sub(wide + ui.tokens.str_width_with(deny, app.wm))
+    let shown = allow.clone()
+    if all && app.cards.confirm_ms.is_some() {
+        // As wide as the button it replaces, so the second click lands on it.
+        let left = (wide - 11) / 2
+        shown = "[${spaces(left)}Confirm${spaces(wide - 9 - left)}]"
+    }
+    let foot = blank()
+    foot.spans.push(Span { text: move shown, st: St { ink: .Warn, bold: true }, hit: .Some(.Allow), card: serial })
+    foot.frame(spaces(std.num.min<u64>(room, 3)), St {})
+    foot.spans.push(Span { text: deny.clone(), st: St { bold: true }, hit: .Some(.Deny), card: serial })
+    foot
+}
+
+priv fn App.permit_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
+    let serial = app.chats[c].cards.asks[0].serial
+    let size = (app.layout.cols, app.layout.rows, width)
+    let changed = app.cards.shown != serial || app.cards.size.0 != size.0 || app.cards.size.1 != size.1 || app.cards.size.2 != size.2
+    if changed {
+        app.cards.shown = serial
+        app.cards.size = size
+        app.cards.seen = []
+        app.cards.hidden = false
+    }
+    let boxed = app.card_boxed(width, room)
+    let inner = width.saturating_sub(if boxed { 4 } else { 2 })
+    let body = app.permit_body(c, inner, boxed)
+    let texts: Vec<str> = []
+    for i in 0..body.len() {
+        for k in 0..body[i].spans.len() {
+            body[i].spans[k].card = serial
+            body[i].spans[k].row = i + 1
+        }
+        texts.push(body[i].plain())
+    }
+    if app.cards.seen.len() != texts.len() {
+        app.cards.seen = []
+        // There is nothing to read on an empty line.
+        for t in texts { app.cards.seen.push(t.trim().is_empty()) }
+    }
+    app.cards.body = move texts
+
+    let lines = if boxed { room - 3 } else { room.saturating_sub(2) }
+    let visible = if lines == 0 { 1 } else { lines }
+    let most = body.len().saturating_sub(visible)
+    if app.chats[c].cards.scroll > most { app.chats[c].cards.scroll = most }
+    let from = app.chats[c].cards.scroll
+    if changed || !app.cards.visible || from != app.cards.from {
+        app.cards.since_ms = app.now_ms
+        app.cards.confirm_ms = .None
+    }
+    app.cards.from = from
+    app.cards.most = most
+    app.cards.step = if most == 0 { 0 } else if visible > 1 { visible - 1 } else { 1 }
+    app.cards.drawing = true
+
+    let all = for i in 0..body.len() {
+        if !app.cards.seen[i] && (i < from || i >= from + visible) { break false }
+    } else {
+        !app.cards.hidden
+    }
+    app.cards.said_all = all
+    let note = if from < most {
+        "↓ ${most - from} more · PgDn"
+    } else if most > 0 {
+        "↑ PgUp"
+    } else {
+        ""
+    }
+    let head = app.card_head(c, "! Approval", St { ink: .Warn, bold: true }, true, if boxed { width - 6 } else { width })
+    let foot = app.permit_buttons(serial, all, if boxed { width - 4 } else { width })
+    app.framed(move head, body, from, visible, move foot, note, width, boxed, St { ink: .Warn })
+}
+
+priv fn App.all_seen(app: App) -> bool {
+    for x in app.cards.seen {
+        if !x { return false }
+    }
+    true
+}
+
+/// Called with every finished frame: notes which lines of the approval really are on screen, after
+/// windows were laid over it and what did not fit was cut off.
+pub fn App.card_frame(mut app: App, screen: Vec<Line>) {
+    let drawn = app.cards.drawing
+    app.cards.drawing = false
+    app.cards.visible = drawn
+    if !drawn {
+        app.cards.confirm_ms = .None
+        return
+    }
+    let n = app.cards.body.len()
+    let found: Vec<str> = []
+    for _ in 0..n { found.push("") }
+    for y in 0..screen.len() {
+        let x: u64 = 0
+        for s in screen[y].spans {
+            let w = ui.tokens.str_width_with(s.text, app.wm)
+            x += w
+            if s.card == app.cards.shown && s.row > 0 && s.row <= n && x <= app.layout.cols { found[s.row - 1].push(s.text) }
+        }
+    }
+    for i in 0..n {
+        if !app.cards.seen[i] && found[i] == app.cards.body[i] {
+            app.cards.seen[i] = true
+            app.cards.since_ms = app.now_ms
+        }
+    }
+    // The button was drawn before this was known: draw once more when it said the wrong thing.
+    let all = app.all_seen()
+    if all != app.cards.said_all {
+        app.cards.hidden = !all
+        app.redraw_at(std.num.max<u64>(app.now_ms, 1))
+    } else if all {
+        app.cards.hidden = false
+    }
+}
+
+/// The text of the question card, the choices clickable.
 priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
     let focused = app.chats[c].cards.focus
+    let serial = app.chats[c].cards.asks[0].serial
     let at = app.chats[c].cards.asks[0].query.at
     let total = app.chats[c].cards.asks[0].query.prompt.questions.len()
     let multi = app.chats[c].cards.asks[0].query.prompt.questions[at].multi
     let secret = app.chats[c].cards.asks[0].query.prompt.questions[at].secret
     let n = app.chats[c].cards.asks[0].query.prompt.questions[at].choices.len()
     let cursor = app.chats[c].cards.asks[0].query.cursor
+    let boxed = app.card_boxed(width, room)
+    let inner = width.saturating_sub(if boxed { 4 } else { 2 })
 
-    let header = app.chats[c].cards.asks[0].query.prompt.questions[at].header.clone()
-    let head = line(app.cut(if header.is_empty() { "? Question" } else { "? $header" }, if width > 10 { width - 8 } else { 4 }), St { ink: .Accent, bold: true })
-    if total > 1 { head.add("  (${at + 1}/$total)", dim()) }
+    let head_room = if boxed { width - 6 } else { width }
+    let head = app.card_head(c, "? Question", St { ink: .Accent, bold: true }, false, head_room)
+    let step = if total > 1 { "  (${at + 1}/$total)" } else { "" }
+    let title = app.chats[c].cards.asks[0].query.prompt.questions[at].header.clone()
+    let used = head.cols(app.wm) + step.len() + 3
+    if !title.is_empty() && head_room > used + 3 { head.add(" · ${app.cut(title, head_room - used)}", St { ink: .Accent, bold: true }) }
+    head.add(step, dim())
 
     let body: Vec<Line> = []
-    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].text, St { bold: true }, width, "  ")
-    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].detail, dim(), width, "  ")
+    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].text, St { bold: true }, inner, "")
+    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].detail, dim(), inner, "")
     // The line that has to stay on screen.
     let target: u64 = 0
     for i in 0..n {
@@ -295,7 +537,9 @@ priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line>
         let flow = Flow.of("${i + 1}. $mark$label", St { bold: on })
         if !about.is_empty() { flow.add(" · $about", dim()) }
         if on { target = body.len() }
-        wrap(mut body, flow, width, app.wm, [span(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })], [span("     ", St {})])
+        let first = body.len()
+        wrap(mut body, flow, inner, app.wm, [span(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })], [span("     ", St {})])
+        for row in first..body.len() { clickable(mut body[row], .Choose(i)) }
     }
     let own = app.chats[c].cards.asks[0].query.custom.text()
     let caret = app.chats[c].cards.asks[0].query.custom.caret()
@@ -303,27 +547,66 @@ priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line>
     if n > 0 {
         let l = line(if in_field { "❯ " } else { "  " }, St { ink: .Accent, bold: true })
         l.add("${n + 1}. Your own answer", St { bold: in_field })
+        clickable(mut l, .Choose(n))
         if in_field { target = body.len() + 1 }
         body.push(move l)
     }
     if in_field || !own.is_empty() {
         if n == 0 { target = body.len() }
-        body.push(field_line(app, own, caret, secret, in_field && focused, width, "  › "))
+        let l = field_line(app, own, caret, secret, in_field && focused, inner, "  › ")
+        clickable(mut l, .Choose(n))
+        body.push(move l)
+    }
+    for i in 0..body.len() {
+        for k in 0..body[i].spans.len() { body[i].spans[k].card = serial }
     }
 
-    let hint = if !focused {
-        "  Tab: answer the question"
-    } else if n == 0 {
-        "  Enter confirm · Tab to message"
-    } else if multi {
-        "  Space toggle · Enter confirm · Tab to message"
-    } else {
-        "  ↑↓ or digit · Enter confirm · Tab to message"
+    let foot = blank()
+    foot.spans.push(Span { text: "[ Send ]", st: St { bold: true }, hit: .Some(.SendAnswer), card: serial })
+    if at > 0 {
+        foot.frame(" ", St {})
+        foot.spans.push(Span { text: "[ Back ]", st: St {}, hit: .Some(.Redo), card: serial })
     }
-    let foot = app.one(hint, dim(), width)
-    let inner = if room > 2 { room - 2 } else { 0 }
-    let from: u64 = if target + 1 > inner { target + 1 - inner } else { 0 }
-    frame_rows(move head, body, move foot, room, from)
+    let hint = if !focused {
+        "Tab: answer the question"
+    } else if n == 0 {
+        "Enter confirm · Tab to message"
+    } else if multi {
+        "Space toggle · Enter confirm · Tab to message"
+    } else {
+        "↑↓ or digit · Enter confirm · Tab to message"
+    }
+    let taken = foot.cols(app.wm) + 2
+    let foot_room = if boxed { width - 4 } else { width }
+    // Only whole parts of the hint: no half words in a narrow window.
+    let shown = ""
+    for part in hint.split(" · ") {
+        let longer = if shown.is_empty() { part.clone() } else { "$shown · $part" }
+        if taken + ui.tokens.str_width_with(longer, app.wm) > foot_room { break }
+        shown = move longer
+    }
+    if !shown.is_empty() { foot.frame("  $shown", dim()) }
+
+    let lines = if boxed { room - 3 } else { room.saturating_sub(2) }
+    let visible = if lines == 0 { 1 } else { lines }
+    let most = body.len().saturating_sub(visible)
+    // A moved selection is brought into view; scrolling by hand is left alone.
+    if target != app.chats[c].cards.target {
+        app.chats[c].cards.target = target
+        if target < app.chats[c].cards.scroll { app.chats[c].cards.scroll = target }
+        if target >= app.chats[c].cards.scroll + visible { app.chats[c].cards.scroll = target + 1 - visible }
+    }
+    if app.chats[c].cards.scroll > most { app.chats[c].cards.scroll = most }
+    let from = app.chats[c].cards.scroll
+    app.cards.most = most
+    app.cards.step = if most == 0 || !focused { 0 } else if visible > 1 { visible - 1 } else { 1 }
+    let note = if from < most { "↓ ${most - from} more" } else { "" }
+    let edge = if focused { St { ink: .Accent } } else { St { ink: .Rule } }
+    app.framed(move head, body, from, visible, move foot, note, width, boxed, edge)
+}
+
+priv fn clickable(mut l: Line, act: Act) {
+    for k in 0..l.spans.len() { l.spans[k].hit = .Some(act.clone()) }
 }
 
 // ---- answering ----
@@ -340,7 +623,35 @@ pub fn App.card_input(mut app: App, c: u64, input: Input) -> bool {
             }
             true
         },
-        .Wheel(_) => false,
+        .Wheel(dy) => {
+            let by = std.num.min<u64>(if dy < 0 { (0 - dy).to_u64() } else { dy.to_u64() }, std.num.max<u64>(app.cards.step, 1))
+            app.card_scroll(c, dy < 0, by)
+            true
+        },
+    }
+}
+
+/// Scrolls the card; an approval then has to be on screen anew before it can be answered.
+priv fn App.card_scroll_to(mut app: App, c: u64, to: u64) {
+    let at = std.num.min<u64>(to, app.cards.most)
+    if at == app.chats[c].cards.scroll { return }
+    app.chats[c].cards.scroll = at
+    app.cards.since_ms = app.now_ms
+    app.cards.confirm_ms = .None
+}
+
+priv fn App.card_scroll(mut app: App, c: u64, up: bool, by: u64) {
+    let at = app.chats[c].cards.scroll
+    app.card_scroll_to(c, if up { at.saturating_sub(by) } else { at + by })
+}
+
+/// Moves to the first line of the approval that has not been on screen.
+priv fn App.read_on(mut app: App, c: u64) {
+    for i in 0..app.cards.seen.len() {
+        if !app.cards.seen[i] {
+            app.card_scroll_to(c, i)
+            return
+        }
     }
 }
 
@@ -348,17 +659,13 @@ priv fn App.card_key(mut app: App, c: u64, k: Key) -> bool {
     if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
         let step = app.cards.step
         if step == 0 { return false }
-        if k.code == terminal.KEY_PAGE_DOWN {
-            app.chats[c].cards.scroll += step
-        } else {
-            app.chats[c].cards.scroll = app.chats[c].cards.scroll.saturating_sub(step)
-        }
+        app.card_scroll(c, k.code == terminal.KEY_PAGE_UP, step)
         return true
     }
     if app.chats[c].cards.asks[0].is_permit {
         // Allow and deny have their own keys, which plain typing cannot produce.
         if !(k.ctrl('y') || k.ctrl('n')) { return false }
-        app.decide(c, k.ctrl('y'))
+        app.decide(c, k.ctrl('y'), true)
         return true
     }
     if k.plain(terminal.KEY_TAB) {
@@ -368,30 +675,47 @@ priv fn App.card_key(mut app: App, c: u64, k: Key) -> bool {
     app.chats[c].cards.focus && app.query_key(c, k)
 }
 
-priv fn App.decide(mut app: App, c: u64, allow: bool) {
-    let repeated = app.now_ms < app.cards.decide_ms + REPEAT_MS
-    app.cards.decide_ms = app.now_ms
-    // A key pressed before the request could be read must not answer it.
-    if repeated || app.chats[c].cards.asks[0].request_id != app.cards.shown_ask || app.now_ms < app.cards.shown_ms + ARM_MS {
+/// Answers the approval of chat `c` if nothing speaks against it: one fresh key press once the
+/// whole of it has been on screen for ARM_MS, or a second click CONFIRM_MS after the first.
+/// Denying by click acts at once.
+priv fn App.decide(mut app: App, c: u64, allow: bool, by_key: bool) {
+    let fresh = true
+    if by_key {
+        if app.cards.key_ms is .Some(at) && app.now_ms < at + HELD_MS { fresh = false }
+        app.cards.key_ms = .Some(app.now_ms)
+    }
+    if !app.cards.visible || app.chats[c].cards.asks[0].serial != app.cards.shown { return }
+    if allow && !app.all_seen() {
+        app.read_on(c)
         return
+    }
+    if by_key {
+        if !fresh || app.now_ms < app.cards.since_ms + ARM_MS { return }
+    } else if allow {
+        let sure = app.cards.confirm_ms is .Some(at) && app.now_ms >= at + CONFIRM_MS
+        if !sure {
+            app.cards.confirm_ms = .Some(app.now_ms)
+            return
+        }
     }
     let id = app.chats[c].cards.asks[0].request_id.clone()
     app.emit(.AnswerApproval(id.clone(), allow))
     let _ = app.take_ask(c, id)
 }
 
-/// Answering by action, with the same protection as the keys.
+/// Answering by a click: allowing takes two.
 pub fn App.card_act(mut app: App, act: Act) -> tui.Action {
     let .Some(c) = app.card_chat() else { return .None }
     let permit = app.chats[c].cards.asks[0].is_permit
     match act {
-        .Allow => { if permit { app.decide(c, true) } },
-        .Deny => { if permit { app.decide(c, false) } },
+        .Allow => { if permit { app.decide(c, true, false) } },
+        .Deny => { if permit { app.decide(c, false, false) } },
         .Choose(i) => {
             if !permit {
                 let at = app.chats[c].cards.asks[0].query.at
                 let n = app.chats[c].cards.asks[0].query.prompt.questions[at].choices.len()
                 if i <= n {
+                    app.chats[c].cards.focus = true
                     app.chats[c].cards.asks[0].query.cursor = .Some(i)
                     if app.chats[c].cards.asks[0].query.prompt.questions[at].multi && i < n {
                         toggle(mut app.chats[c].cards.asks[0].query, i)
@@ -410,9 +734,16 @@ pub fn App.card_act(mut app: App, act: Act) -> tui.Action {
     .Redraw
 }
 
-/// Something else happened: a started confirmation does not survive it. One key confirms so far,
-/// so there is nothing to drop.
-pub fn App.card_disarm(mut app: App) {}
+/// Something else happened: a started confirmation does not survive it.
+pub fn App.card_disarm(mut app: App) {
+    app.cards.confirm_ms = .None
+}
+
+/// The window changed size: the approval has to be drawn again before it can be answered.
+pub fn App.card_restart(mut app: App) {
+    app.cards.confirm_ms = .None
+    app.cards.visible = false
+}
 
 /// Whether keys go to the text field of the current question.
 pub fn typing(q: PromptState) -> bool {

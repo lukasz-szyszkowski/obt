@@ -3,6 +3,13 @@ namespace obt_ui
 // What is under the pointer and what the buttons and the wheel ask for.
 
 const WHEEL_LINES: i64 = 3
+// The click that brings the terminal window forward must not press anything.
+const FOCUS_CLICK_MS: u64 = 300
+const DOUBLE_CLICK_MS: u64 = 500
+// The list is 24 to 48 columns wide and leaves 60 for the conversation and one for the rule.
+const LIST_MIN: u64 = 24
+const LIST_MAX: u64 = 48
+const LIST_REST: u64 = 61
 
 /// A mouse report of the terminal; `kind` is one of the `terminal.MOUSE_*` values.
 @derive(Copy)
@@ -17,7 +24,7 @@ pub struct MouseIn {
 @derive(Copy, Eq)
 pub enum Area { Header, List, Chat, Card, Composer, Footer, Window }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Rect {
     pub x: u64
     pub y: u64
@@ -55,16 +62,44 @@ priv struct Region {
     priv act: Option<Act>
 }
 
+/// Something under the pointer that answers to a click.
+@derive(Eq)
+priv struct Target {
+    priv rect: Rect
+    priv act: Act
+    // Which card drew it: the same button of another card is another element.
+    priv card: u64
+}
+
+priv enum Press {
+    // The left button. `chat`: it can select text; `moved`: the pointer left the cell.
+    Left { target: Option<Target>, chat: bool, col: u64, row: u64, clicks: u64, moved: bool }
+    Right { target: Target }
+    // The edge of the list, held `grab` columns right of its first one.
+    Edge { grab: u64, cols: u64 }
+}
+
 pub struct Mouse {
     // Whether the program takes the mouse from the terminal.
     pub on: bool
     // What the terminal was last told.
     priv reporting: bool
     priv regions: Vec<Region>
+    // Clickable elements of the last frame, the topmost last.
+    priv targets: Vec<Target>
+    priv pointer: Option<(u64, u64)>
+    // The element marked as under the pointer.
+    priv hover: Option<Target>
+    priv press: Option<Press>
+    priv focus_ms: Option<u64>
+    priv clicks: u64
+    priv click_col: u64
+    priv click_row: u64
+    priv click_ms: u64
 }
 
 pub fn Mouse.new() -> Mouse {
-    Mouse { on: true, reporting: true, regions: [] }
+    Mouse { on: true, reporting: true, regions: [], targets: [], pointer: .None, hover: .None, press: .None, focus_ms: .None, clicks: 0, click_col: 0, click_row: 0, click_ms: 0 }
 }
 
 /// Forgets the regions of the previous frame.
@@ -77,8 +112,68 @@ pub fn Mouse.region(mut m: Mouse, area: Area, rect: Rect, move act: Option<Act>)
     m.regions.push(Region { area, rect, act })
 }
 
+/// The conversation column of the last frame.
+pub fn Mouse.chat_rect(m: Mouse) -> Rect {
+    for r in m.regions {
+        if r.area == .Chat { return r.rect }
+    }
+    Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
 /// Takes the finished frame: the place to remember clickable spans and to mark the hovered one.
-pub fn Mouse.map(mut m: Mouse, mut screen: Vec<Line>, wm: ui.tokens.WidthMethod) {}
+pub fn Mouse.map(mut m: Mouse, mut screen: Vec<Line>, wm: ui.tokens.WidthMethod) {
+    m.targets.truncate(0)
+    for r in m.regions {
+        if r.act is .Some(act) { m.targets.push(Target { rect: r.rect, act: act.clone(), card: 0 }) }
+    }
+    let card_top: Option<u64> = .None
+    let card_end: u64 = 0
+    for y in 0..screen.len() {
+        let x: u64 = 0
+        let first = m.targets.len()
+        for s in screen[y].spans {
+            let w = ui.tokens.str_width_with(s.text, wm)
+            if s.card != 0 {
+                if card_top.is_none() { card_top = .Some(y) }
+                card_end = y + 1
+            }
+            if s.hit is .Some(act) && w > 0 {
+                // Pieces of one button or row are one element.
+                let n = m.targets.len()
+                if n > first && m.targets[n - 1].card == s.card && m.targets[n - 1].rect.x + m.targets[n - 1].rect.w == x && m.targets[n - 1].act == act {
+                    m.targets[n - 1].rect.w += w
+                } else {
+                    m.targets.push(Target { rect: Rect { x, y, w, h: 1 }, act: act.clone(), card: s.card })
+                }
+            }
+            x += w
+        }
+    }
+    if card_top is .Some(top) {
+        let chat = m.chat_rect()
+        m.region(.Card, Rect { x: chat.x, y: top, w: chat.w, h: card_end - top }, .None)
+    }
+    m.hover = m.under()
+    let .Some(found) = m.hover.clone() else { return }
+    for y in found.rect.y..found.rect.y + found.rect.h {
+        if y >= screen.len() { break }
+        let x: u64 = 0
+        for i in 0..screen[y].spans.len() {
+            if found.rect.has(x, y) { screen[y].spans[i].st.ground = .Select }
+            x += ui.tokens.str_width_with(screen[y].spans[i].text, wm)
+        }
+    }
+}
+
+priv fn Mouse.under(m: Mouse) -> Option<Target> {
+    let .Some(at) = m.pointer else { return .None }
+    let i = m.targets.len()
+    while i > 0 {
+        i -= 1
+        if m.targets[i].rect.has(at.0, at.1) { return .Some(m.targets[i].clone()) }
+    }
+    .None
+}
 
 fn Mouse.area_at(m: Mouse, col: u64, row: u64) -> Area {
     let i = m.regions.len()
@@ -93,16 +188,119 @@ pub fn Mouse.event(mut m: Mouse, ev: MouseIn, now_ms: u64) -> Gesture {
     if !m.on { return .Nothing }
     if ev.kind == terminal.MOUSE_SCROLL_UP { return .Wheel(m.area_at(ev.col, ev.row), -WHEEL_LINES) }
     if ev.kind == terminal.MOUSE_SCROLL_DOWN { return .Wheel(m.area_at(ev.col, ev.row), WHEEL_LINES) }
+    if ev.kind == terminal.MOUSE_LEAVE {
+        m.pointer = .None
+        return m.hovered()
+    }
+    m.pointer = .Some((ev.col, ev.row))
+    if ev.kind == terminal.MOUSE_MOVE { return m.hovered() }
+    if ev.kind == terminal.MOUSE_PRESS { return m.pressed(ev, now_ms) }
+    if ev.kind == terminal.MOUSE_DRAG { return m.dragged(ev) }
+    if ev.kind == terminal.MOUSE_RELEASE { return m.released(ev) }
     .Nothing
 }
 
+/// The screen changes only when the element under the pointer does.
+priv fn Mouse.hovered(mut m: Mouse) -> Gesture {
+    let found = m.under()
+    if found == m.hover { return .Nothing }
+    m.hover = move found
+    .Redraw
+}
+
+/// How far right of the list's end the pointer is, when it is on one of the two edge columns.
+priv fn Mouse.edge_at(m: Mouse, col: u64, row: u64) -> Option<u64> {
+    for r in m.regions {
+        if r.area != .List { continue }
+        let end = r.rect.x + r.rect.w
+        if col >= end && col < end + 2 && row >= r.rect.y && row < r.rect.y + r.rect.h { return .Some(col - end) }
+    }
+    .None
+}
+
+priv fn Mouse.list_cols(m: Mouse, col: u64) -> u64 {
+    let total: u64 = 0
+    for r in m.regions {
+        if r.area == .Footer { total = r.rect.w }
+    }
+    let most = std.num.clamp<u64>(total.saturating_sub(LIST_REST), LIST_MIN, LIST_MAX)
+    std.num.clamp<u64>(col, LIST_MIN, most)
+}
+
+priv fn Mouse.pressed(mut m: Mouse, ev: MouseIn, now_ms: u64) -> Gesture {
+    m.press = .None
+    if m.focus_ms is .Some(at) && now_ms < at + FOCUS_CLICK_MS { return .Nothing }
+    let area = m.area_at(ev.col, ev.row)
+    if ev.button == 2 {
+        if (area == .List || area == .Header) && m.under() is .Some(target) { m.press = .Some(.Right { target: target.clone() }) }
+        return .Nothing
+    }
+    if ev.button != 0 { return .Nothing }
+    if m.edge_at(ev.col, ev.row) is .Some(grab) {
+        m.press = .Some(.Edge { grab, cols: 0 })
+        return .Nothing
+    }
+    let again = ev.col == m.click_col && ev.row == m.click_row && m.clicks > 0 && now_ms < m.click_ms + DOUBLE_CLICK_MS
+    m.clicks = if again && m.clicks < 3 { m.clicks + 1 } else { 1 }
+    m.click_col = ev.col
+    m.click_row = ev.row
+    m.click_ms = now_ms
+    let chat = area == .Chat
+    m.press = .Some(.Left { target: m.under(), chat, col: ev.col, row: ev.row, clicks: m.clicks, moved: false })
+    if chat { .Drag { phase: .Start, col: ev.col, row: ev.row, clicks: m.clicks } } else { .Nothing }
+}
+
+priv fn Mouse.dragged(mut m: Mouse, ev: MouseIn) -> Gesture {
+    match std.mem.replace(mut m.press, .None) {
+        .Some(.Edge { grab, cols }) => {
+            let want = m.list_cols(ev.col.saturating_sub(grab))
+            m.press = .Some(.Edge { grab, cols: want })
+            if want == cols { .Nothing } else { .SideWidth { cols: want, done: false } }
+        },
+        .Some(.Left { target, chat, col, row, clicks, moved }) => {
+            let left = moved || col != ev.col || row != ev.row
+            m.press = .Some(.Left { target: target.clone(), chat, col, row, clicks, moved: left })
+            if chat && left { .Drag { phase: .Move, col: ev.col, row: ev.row, clicks } } else { .Nothing }
+        },
+        .Some(.Right { target }) => {
+            m.press = .Some(.Right { target: target.clone() })
+            .Nothing
+        },
+        .None => .Nothing,
+    }
+}
+
+/// A button acts when it is let go on the element it was pressed on.
+priv fn Mouse.released(mut m: Mouse, ev: MouseIn) -> Gesture {
+    match std.mem.replace(mut m.press, .None) {
+        .Some(.Edge { grab: _, cols }) => if cols == 0 { .Nothing } else { .SideWidth { cols, done: true } },
+        .Some(.Left { target, chat, col: _, row: _, clicks, moved }) => {
+            if ev.button != 0 { return .Nothing }
+            let end: Gesture = if chat { .Drag { phase: .End, col: ev.col, row: ev.row, clicks } } else { .Nothing }
+            // A drag or a repeated click in the conversation selects text instead.
+            if chat && (moved || clicks > 1) { return end }
+            let found = m.under()
+            if found is .Some(element) && found == target { .Click(element.act.clone()) } else { end }
+        },
+        .Some(.Right { target }) => {
+            if ev.button == 2 && m.under() is .Some(found) && found == target { .Context(found.act.clone()) } else { .Nothing }
+        },
+        .None => .Nothing,
+    }
+}
+
 /// The terminal window got the focus; the click that did it should not act.
-pub fn Mouse.focused(mut m: Mouse, now_ms: u64) {}
+pub fn Mouse.focused(mut m: Mouse, now_ms: u64) {
+    m.focus_ms = .Some(now_ms)
+}
 
 /// Sequences to write to the terminal after `on` changed.
 pub fn Mouse.switch_bytes(mut m: Mouse) -> Option<str> {
     if m.on == m.reporting { return .None }
     m.reporting = m.on
+    m.press = .None
+    m.pointer = .None
+    m.hover = .None
     let set = if m.on { "h" } else { "l" }
     .Some("\u{1b}[?1000$set\u{1b}[?1002$set\u{1b}[?1003$set\u{1b}[?1006$set")
 }

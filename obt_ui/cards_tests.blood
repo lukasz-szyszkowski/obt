@@ -63,9 +63,11 @@ test "approval needs its own key, Enter never grants it" {
         type_text(mut app, "typing")
         app.apply(approval("a1", "rm -rf build"))
         let screen = draw(mut t, mut app)
-        assert screen.contains("Approval required") && screen.contains("$ rm -rf build")
-        assert screen.contains("directory: /srv/app") && screen.contains("reason: cleanup")
-        assert screen.contains("Ctrl+Y allow")
+        assert screen.contains("! Approval · 1 of 1") && screen.contains("$ rm -rf build")
+        assert screen.contains("Run a command in /srv/app") && screen.contains("Reason: cleanup")
+        assert screen.contains("[ Allow once  Ctrl+Y ]") && screen.contains("[ Deny  Ctrl+N ]")
+        // The box needs 20 rows.
+        assert screen.contains("╭─ ! Approval") == (s.rows >= 20)
         press(mut app, terminal.KEY_ENTER)
         press(mut app, 'y')
         press(mut app, terminal.KEY_ENTER)
@@ -74,7 +76,7 @@ test "approval needs its own key, Enter never grants it" {
         read_it(mut t, mut app)
         let _ = ctrl(mut app, 'y')
         assert has(sent_commands(mut app), "approval 7 true")
-        assert !draw(mut t, mut app).contains("Approval required")
+        assert !draw(mut t, mut app).contains("! Approval")
 
         app.apply(approval("a1", "ls"))
         read_it(mut t, mut app)
@@ -103,7 +105,7 @@ test "questions and approvals of other agents only mark them in the list" {
         app.apply(approval("a2", "rm -rf /"))
         app.apply(asked("a3", [question("q1", "Hidden question", false, false, [choice("a", "")])]))
         let screen = draw(mut t, mut app)
-        assert !screen.contains("Approval required") && !screen.contains("Hidden question")
+        assert !screen.contains("! Approval") && !screen.contains("Hidden question")
         let _ = ctrl(mut app, 'y')
         assert !has(sent_commands(mut app), "approval")
         if s.cols < 90 { let _ = ctrl(mut app, 'l') }
@@ -144,7 +146,7 @@ test "one key press answers at most one approval, and holding it does not reach 
         app.set_now(app.now_ms + 30)
     }
     assert app.take_commands().len() == 0
-    app.set_now(app.now_ms + 400)
+    app.set_now(app.now_ms + 1200)
     let _ = ctrl(mut app, 'y')
     assert has(sent_commands(mut app), "approval 2 true")
 }
@@ -182,7 +184,7 @@ test "every line of a long command can be reached even in a tiny panel" {
         for i in 1..60u64 { command.push("\necho line$i;") }
         app.apply(approval("a1", command))
         let seen = draw(mut t, mut app)
-        assert seen.contains("PgDn:") && seen.contains("more")
+        assert seen.contains("↓") && seen.contains("more · PgDn")
         for _ in 0..80u64 {
             press(mut app, terminal.KEY_PAGE_DOWN)
             seen.push("\n")
@@ -230,7 +232,419 @@ test "an approval from an unlisted thread is protected and answered like any oth
     assert app.take_commands().len() == 0
     read_it(mut t, mut app)
     assert app.waiting().len() == 1
+    // By action it takes two, as by mouse.
+    let _ = app.perform(.Allow)
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 400)
     let _ = app.perform(.Allow)
     assert has(sent_commands(mut app), "approval 5 true")
-    assert !draw(mut t, mut app).contains("Approval required")
+    assert !draw(mut t, mut app).contains("! Approval")
+}
+
+/// Cell of the first occurrence of `needle` on a screen without wide characters.
+priv fn cell_of(screen: str, needle: str) -> (u32, u32) {
+    let row: u32 = 0
+    for l in screen.lines() {
+        if l.contains(needle) {
+            let at = l.find(needle) ?? 0
+            let col: u32 = 0
+            for _ in l[0..at].chars() { col += 1 }
+            return (col, row)
+        }
+        row += 1
+    }
+    assert false
+    (0, 0)
+}
+
+priv fn pointer(mut app: App, kind: u8, button: u8, at: (u32, u32)) -> tui.Action {
+    app.on_event(terminal.Event.Mouse { kind, button, col: at.0, row: at.1, mods: 0 }, b"")
+}
+
+priv fn click(mut app: App, at: (u32, u32)) {
+    let _ = pointer(mut app, terminal.MOUSE_PRESS, 0, at)
+    let _ = pointer(mut app, terminal.MOUSE_RELEASE, 0, at)
+}
+
+/// Clicks the button that reads `label` on the frame drawn now.
+priv fn click_on(mut t: tui.TestApp<u8>, mut app: App, label: str) {
+    let screen = draw(mut t, mut app)
+    click(mut app, cell_of(screen, label))
+}
+
+priv fn long_command() -> str {
+    let command = "echo start"
+    for i in 0..30u64 { command.push("\necho line$i") }
+    command.push("\necho LAST")
+    command
+}
+
+test "a key held since before the second passed never approves" {
+    // Repeat delays of 250 ms to 1 s, then a repeat every 30 ms.
+    for delay in [250u64, 500, 660, 1000] {
+        let t = tui.TestApp.new<u8>(80, 24)
+        let app = online()
+        app.apply(approval("a1", "rm -rf build"))
+        let _ = draw(mut t, mut app)
+        app.set_now(900)
+        let _ = ctrl(mut app, 'y')
+        app.set_now(900 + delay)
+        for _ in 0..80u64 {
+            let _ = ctrl(mut app, 'y')
+            let _ = draw(mut t, mut app)
+            app.set_now(app.now_ms + 30)
+        }
+        assert app.take_commands().len() == 0
+    }
+}
+
+test "a repeat reported by the terminal is not a press" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    read_it(mut t, mut app)
+    let _ = app.on_event(terminal.Event.Key { code: 'y', mods: terminal.MOD_CTRL, kind: terminal.KEY_REPEAT }, b"")
+    let _ = app.on_event(terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_REPEAT }, b"")
+    assert app.take_commands().len() == 0
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 7 true")
+}
+
+test "one fresh Ctrl+Y works exactly from the first second on" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    app.set_now(5000)
+    let _ = draw(mut t, mut app)
+    app.set_now(5999)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+
+    let other = online()
+    other.apply(approval("a1", "ls"))
+    other.set_now(5000)
+    let _ = draw(mut t, mut other)
+    other.set_now(6000)
+    let _ = ctrl(mut other, 'y')
+    assert has(sent_commands(mut other), "approval 7 true")
+}
+
+test "allowing by mouse takes two clicks at least 400 ms apart" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(approval("a1", "ls"))
+        app.set_now(10_000)
+        let screen = draw(mut t, mut app)
+        let at = cell_of(screen, "[ Allow once")
+        click(mut app, at)
+        let asked = draw(mut t, mut app)
+        assert asked.contains("Confirm") && !asked.contains("Allow once")
+        // The buttons stay where they were.
+        assert cell_of(asked, "Confirm").1 == at.1 && cell_of(asked, "[ Deny").0 == cell_of(screen, "[ Deny").0
+        // A double click, and a third one right after it, are too fast.
+        app.set_now(10_200)
+        click(mut app, at)
+        app.set_now(10_400)
+        click(mut app, at)
+        assert app.take_commands().len() == 0
+        app.set_now(10_800)
+        click(mut app, at)
+        assert has(sent_commands(mut app), "approval 7 true")
+    }
+}
+
+test "denying by mouse acts at once" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    click_on(mut t, mut app, "[ Deny")
+    assert has(sent_commands(mut app), "approval 7 false")
+}
+
+test "a swapped card starts over, also between press and release" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo old"))
+    app.set_now(1000)
+    let screen = draw(mut t, mut app)
+    let allow = cell_of(screen, "[ Allow once")
+    let deny = cell_of(screen, "[ Deny")
+    click(mut app, allow)
+    app.apply(.InputResolved(on("a1"), "1"))
+    app.apply(request("a1", "2", "rm -rf build"))
+    app.set_now(2000)
+    // Before the new card is drawn, and after.
+    click(mut app, allow)
+    assert app.take_commands().len() == 0
+    let next = draw(mut t, mut app)
+    assert next.contains("rm -rf build") && next.contains("[ Allow once") && !next.contains("Confirm")
+
+    let _ = pointer(mut app, terminal.MOUSE_PRESS, 0, deny)
+    app.apply(.InputResolved(on("a1"), "2"))
+    app.apply(request("a1", "3", "echo third"))
+    let _ = draw(mut t, mut app)
+    let _ = pointer(mut app, terminal.MOUSE_RELEASE, 0, deny)
+    assert app.take_commands().len() == 0
+}
+
+test "the same request sent again keeps its place, a changed one starts over" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo one"))
+    app.apply(request("a1", "2", "echo two"))
+    read_it(mut t, mut app)
+    app.apply(request("a1", "1", "echo one"))
+    assert draw(mut t, mut app).contains("echo one")
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 1 true")
+
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 3000)
+    app.apply(request("a1", "2", "rm -rf /"))
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+}
+
+test "a resize takes back Confirm and starts the second again" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    app.set_now(2000)
+    click_on(mut t, mut app, "[ Allow once")
+    assert draw(mut t, mut app).contains("Confirm")
+    app.set_now(9000)
+    let _ = app.on_event(terminal.Event.Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false }, b"")
+    // Not drawn at the new size yet: nothing answers it.
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    t.resize(100, 30)
+    let wide = draw(mut t, mut app)
+    assert wide.contains("[ Allow once") && !wide.contains("Confirm")
+    app.set_now(10_200)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 7 true")
+
+    // The same without the event: the size of the frame says it.
+    app.apply(approval("a1", "ls"))
+    let _ = draw(mut t, mut app)
+    app.set_now(20_000)
+    t.resize(90, 30)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+}
+
+test "a paste, a focus change and other keys take back Confirm" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    app.set_now(2000)
+    for turn in 0..3u64 {
+        click_on(mut t, mut app, "[ Allow once")
+        assert draw(mut t, mut app).contains("Confirm")
+        if turn == 0 { app.paste("text") }
+        if turn == 1 { let _ = app.on_event(terminal.Event.Focus { gained: false }, b"") }
+        if turn == 2 { press(mut app, 'x') }
+        assert draw(mut t, mut app).contains("[ Allow once")
+        app.set_now(app.now_ms + 1000)
+    }
+    assert app.take_commands().len() == 0
+}
+
+test "until the whole command was on screen the button only reads on" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        let command = long_command()
+        for i in 0..40u64 { command.push("\necho more$i") }
+        command.push("\necho END")
+        app.apply(approval("a1", command))
+        app.set_now(1000)
+        let first = draw(mut t, mut app)
+        assert first.contains("[ Scroll to read all") && first.contains("[ Deny") && !first.contains("END")
+        let seen = first.clone()
+        let steps: u64 = 0
+        while draw(mut t, mut app).contains("[ Scroll to read all") && steps < 100 {
+            // Time passes, so only the unread part holds the answer back.
+            app.set_now(app.now_ms + 5000)
+            let _ = ctrl(mut app, 'y')
+            assert app.take_commands().len() == 0
+            seen.push(draw(mut t, mut app))
+            steps += 1
+        }
+        assert seen.contains("echo more20") && seen.contains("echo END")
+        // Reading to the end scrolled, so the second starts now.
+        let _ = ctrl(mut app, 'y')
+        assert app.take_commands().len() == 0
+        app.set_now(app.now_ms + 1500)
+        let _ = draw(mut t, mut app)
+        let _ = ctrl(mut app, 'y')
+        assert has(sent_commands(mut app), "approval 7 true")
+    }
+}
+
+test "clicking Scroll to read all reads on, and never confirms" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", long_command()))
+    app.set_now(1000)
+    let steps: u64 = 0
+    while draw(mut t, mut app).contains("[ Scroll to read all") && steps < 40 {
+        click_on(mut t, mut app, "[ Scroll to read all")
+        app.set_now(app.now_ms + 1000)
+        steps += 1
+    }
+    assert steps >= 1 && app.take_commands().len() == 0
+    assert draw(mut t, mut app).contains("echo LAST")
+}
+
+test "scrolling the card starts the second again" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", long_command()))
+    for _ in 0..40u64 {
+        press(mut app, terminal.KEY_PAGE_DOWN)
+        let _ = draw(mut t, mut app)
+    }
+    app.set_now(5000)
+    press(mut app, terminal.KEY_PAGE_UP)
+    let _ = draw(mut t, mut app)
+    app.set_now(5500)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    app.set_now(7000)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 7 true")
+}
+
+test "the wheel over the card scrolls the card, not the conversation" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", numbered(0, 60), "", false))
+    app.apply(approval("a1", long_command()))
+    let screen = draw(mut t, mut app)
+    let at = cell_of(screen, "$ echo start")
+    for _ in 0..20u64 {
+        let _ = pointer(mut app, terminal.MOUSE_SCROLL_DOWN, 0, at)
+        let _ = draw(mut t, mut app)
+    }
+    let after = draw(mut t, mut app)
+    assert after.contains("echo LAST") && !after.contains("scrolled up")
+    let _ = pointer(mut app, terminal.MOUSE_SCROLL_UP, 0, at)
+    assert !draw(mut t, mut app).contains("scrolled up")
+}
+
+test "what a window covers was not shown, and a covered card answers nothing" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    read_it(mut t, mut app)
+    let _ = app.open_help()
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 5000)
+    let _ = app.perform(.Allow)
+    let _ = app.perform(.Deny)
+    assert app.take_commands().len() == 0
+    app.panel = .None
+    let _ = draw(mut t, mut app)
+    // Back on screen: the second starts again.
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+
+    // Something lies over one line of a card that otherwise fits.
+    let other = online()
+    other.apply(approval("a1", "make the whole release"))
+    let _ = draw(mut t, mut other)
+    let c = other.card_chat() ?? 0
+    other.cards.seen = []
+    other.cards.visible = false
+    for _ in 0..2u64 {
+        let rows = other.card_rows(c, 60, 12)
+        put(mut rows, 4, 2, 6, [line("menu", St {})], .Unicode)
+        other.card_frame(rows)
+        other.set_now(other.now_ms + 5000)
+        let _ = ctrl(mut other, 'y')
+        assert other.take_commands().len() == 0
+    }
+}
+
+test "in a channel the card names the agent that asks" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        let room = obt_model.ChatRef.channel("c1")
+        app.switch_to(room)
+        app.apply(.PageLoaded(obt_model.Page { chat: room.clone(), active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false, turn_age_ms: 0 }))
+        app.apply(.ApprovalAsked(obt_model.Approval { request_id: "1", chat: room.clone(), agent_id: "a2", kind: "command", command: "make notes", cwd: "/srv/project", reason: "", detail: "" }))
+        app.apply(.ApprovalAsked(obt_model.Approval { request_id: "2", chat: room.clone(), agent_id: "a3", kind: "command", command: "ls", cwd: "", reason: "", detail: "" }))
+        assert draw(mut t, mut app).contains("! Approval · Release Bot · 1 of 2")
+        app.apply(.InputResolved(room.clone(), "1"))
+        app.apply(.InputResolved(room.clone(), "2"))
+        app.apply(.PromptAsked(obt_model.Prompt { request_id: "3", chat: room.clone(), agent_id: "a3", questions: [question("q1", "Which?", false, false, [choice("a", "")])] }))
+        assert draw(mut t, mut app).contains("? Question · Chronicler · Pick")
+    }
+}
+
+test "a question is answered by clicking a choice and Send" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        type_text(mut app, "typing")
+        app.apply(asked("a1", [
+            question("q1", "Which colour?", false, false, [choice("red", "warm"), choice("green", "")]),
+            question("q2", "Which fruit?", false, true, [choice("apple", ""), choice("plum", "")]),
+        ]))
+        // Nothing is chosen yet.
+        click_on(mut t, mut app, "[ Send ]")
+        assert app.take_commands().len() == 0
+        click_on(mut t, mut app, "green")
+        click_on(mut t, mut app, "[ Send ]")
+        click_on(mut t, mut app, "apple")
+        click_on(mut t, mut app, "plum")
+        assert draw(mut t, mut app).contains("[x] apple")
+        click_on(mut t, mut app, "[ Back ]")
+        assert draw(mut t, mut app).contains("Which colour?")
+        click_on(mut t, mut app, "green")
+        click_on(mut t, mut app, "[ Send ]")
+        click_on(mut t, mut app, "plum")
+        click_on(mut t, mut app, "[ Send ]")
+        assert has(sent_commands(mut app), "answer \"r1\" q1=green q2=plum")
+    }
+}
+
+test "a long question can be read to the end" {
+    let t = tui.TestApp.new<u8>(60, 15)
+    let app = online()
+    let text = "first line"
+    for i in 0..30u64 { text.push("\nline $i") }
+    text.push("\nlast line")
+    app.apply(asked("a1", [question("q1", text, false, false, [choice("a", "")])]))
+    let seen = draw(mut t, mut app)
+    assert seen.contains("first line") && seen.contains("↓")
+    for _ in 0..40u64 {
+        press(mut app, terminal.KEY_PAGE_DOWN)
+        seen.push(draw(mut t, mut app))
+    }
+    assert seen.contains("line 29") && seen.contains("last line") && seen.contains("Your own answer")
+}
+
+test "invisible characters of a command are shown" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(approval("a1", "rm a\u{200b}b\u{e0041}c"))
+    assert draw(mut t, mut app).contains("rm a\\u{200b}b\\u{e0041}c")
+}
+
+test "the narrowest window still shows both buttons" {
+    let t = tui.TestApp.new<u8>(40, 10)
+    let app = online()
+    app.apply(approval("a1", "ls"))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("[ Allow once") && screen.contains("[ Deny")
+    app.apply(.InputResolved(on("a1"), "7"))
+    app.apply(approval("a1", long_command()))
+    let long = draw(mut t, mut app)
+    assert long.contains("[ Scroll to read all") && long.contains("[ Deny")
 }

@@ -15,3 +15,19 @@ test "the last reply can be copied" {
     let _ = app.perform(.CopyReply)
     assert app.take_copy() is .Some(text) && text == "newest"
 }
+
+test "inside tmux both forms of OSC 52 are written" {
+    let out = clipboard_export("hi", .Tmux)
+    assert out.starts_with("\u{1b}]52;c;aGk=") && out.contains("\u{1b}Ptmux;")
+}
+
+test "the clipboard program gets the text on standard input, untouched by any shell" {
+    provide { std.sys.Host } {
+        let text = "$(touch nothing) `id` \"quoted\" 'x' ; rm -rf ~\n-w --help 漢字\n"
+        assert clipboard_pipe(std.sys.command("cat"), text) is .Some(got) && got == text
+        assert clipboard_pipe(std.sys.command("false"), text).is_none()
+        assert clipboard_pipe(std.sys.command("obt-no-such-program"), text).is_none()
+        // Outside tmux nothing is run and the terminal gets the text.
+        assert clipboard_hand_over("hi", .None).contains("]52;c;aGk=")
+    }
+}
