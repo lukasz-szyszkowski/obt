@@ -4,7 +4,7 @@ A lightweight terminal client for working remotely with OpenBot agents, written 
 
 Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not affiliated with Synthetify Labs.
 
-> **Status: early MVP.** It works with a real server on macOS arm64. The Linux x86_64 build has not been run yet.
+> **Status: early MVP.** This version works with a real server on macOS arm64. An earlier version was run on Linux x86_64 without AVX2; the Linux build of this one has not been run yet. Approvals and writing in channels were tested only against a simulated host.
 
 It offers live chat with agents, channels and threads, folders and pins, history, questions and approvals, stopping work and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
@@ -16,7 +16,7 @@ Build the program (see [Building](#building)) and start it in a terminal:
 ./dist/obt-macos-arm64   # on Linux: ./dist/obt-linux-x64
 ```
 
-On first start, enter your account email address, then the code sent to it. If the account has several servers, pick one. The session is saved in `~/.config/obt` (file mode 0600) and reused on the next start.
+On first start, enter your account email address, then the code sent to it. If the account has several servers, pick one. Then choose a chat in the list: `obt` opens none by itself, and later returns to the one you left. The session is saved in `~/.config/obt` (file mode 0600) and reused on the next start.
 
 ## Keys
 
@@ -32,6 +32,8 @@ On first start, enter your account email address, then the code sent to it. If t
 | F2 | rename the thread or the selected folder |
 | Alt+Up, Alt+Down | previous, next chat |
 | Tab, Shift+Tab | next, previous area: message, question, list, conversation |
+| Up, Down or 1–9, Space, Enter | on a question: choose, mark one of several, confirm |
+| Up, Down, Enter | in the conversation: choose a message, open its steps |
 | Esc | one step back; twice stops the turn, or asks which agent to stop |
 | Ctrl+Y | allow an approval, once all of it has been on screen for a second |
 | Ctrl+N | deny an approval, at once |
@@ -49,7 +51,15 @@ On first start, enter your account email address, then the code sent to it. If t
 
 Click a row, a button or a name in the header. The right button opens the actions of a row. Drag over the conversation to select and copy, drag the edge of the list to resize it. To use the selection of the terminal, hold Shift (Option in iTerm2) or turn the mouse off in the commands.
 
-An approval takes two clicks: `Allow once`, then `Confirm`.
+An approval takes two clicks: `Allow once`, then `Confirm`. `Deny` takes one.
+
+### tmux
+
+`obt` is made to run inside tmux, but the mouse and copying have not been tested there yet.
+
+- Mouse: `set -g mouse on`.
+- Copying goes to the tmux buffer, and to the system clipboard when your terminal accepts it from tmux. Outside tmux it uses OSC 52.
+- `Ctrl+B` is left to tmux.
 
 ### Cmd+P
 
@@ -78,7 +88,7 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 | `obt_net` | sign-in, connection, protocol |
 | `obt_ui` | screens and keys |
 | `obt` | the program |
-| `obt_demo` | the same interface with made-up data, without a network: `blood run obt_demo.main` |
+| `obt_demo` | the same interface with made-up data, without a network |
 
 ## Building
 
@@ -86,7 +96,8 @@ You need Blood 0.0.25 and macOS on Apple Silicon.
 
 ```sh
 blood test
-BLOOD=blood ./build.sh
+BLOOD=blood ./build.sh        # writes dist/obt-macos-arm64 and dist/obt-linux-x64
+blood run obt_demo.main       # the demo, without an account
 ```
 
 The Linux x86_64 binary is cross-compiled. Set `LINUX_CLANG` to a script named `clang` that adds `--target=x86_64-unknown-linux-gnu`, `--sysroot` and `-fuse-ld=lld`. `build.sh` sets `BLOOD_CPU=generic`, because default Blood builds require AVX2.
