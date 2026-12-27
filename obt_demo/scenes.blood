@@ -1,0 +1,387 @@
+namespace obt_demo
+
+// What happens on its own, what the "/" commands set going, and the work in the channels.
+
+/// The hint shown at the end of the first chat and in answer to "/help".
+const GUIDE: str = "**Demo guide.** Send one of these in any chat:\n\n```text\n/help       this list\n/ask        questions, one of them secret\n/approve    a command to allow or deny\n/long       a command too long for its card\n/many       several requests in a row\n/elsewhere  requests in other chats\n/thread     a request from a side thread\n/unknown    a request from an unlisted thread\n/resolved   answered on another device\n/slow       many steps, one of them fails\n/stream     a long reply in fragments\n/burst      new messages while you scroll up\n/queue      busy agent: what you send waits\n/failturn   a turn that fails\n/notsent    a message the host refuses\n/error      an error from the host\n/drop       connection lost, then back\n/offline    offline until Ctrl+R\n/olderfail  older messages do not load\n/refuse     a refused folder change\n/readonly   folder and pin rights off or on\n/work       three agents work in # Launch room\n/noagents   the server has no agents for a while\n/noservers  the account has no servers for a while\n/expire     the session ends\n/fatal      a newer version is required\n```\n\nServers: **vps-frankfurt** has everything, **home (slow)** is an old host, **office** is offline.\n\nMoving a chat into *Legal (read only)* is refused, and so is renaming a thread to `deny`. *Travel Booking Planner Flash* has an empty chat. **# Incident review** has no lead.\n\nPgUp scrolls up to the commands, `/help` sends this guide again."
+
+const PLAIN_REPLY: str = "Here is what I found.\n\n## Summary\n\nThe suite is **green**. Accents (café, naïve), wide characters 漢字 and emoji 🎉 render as they should.\n\n- parser: `ok`\n- storage: `ok`\n\n```\nfn main() {\n    println(\"hello\")\n}\n```\n\n| Module | Tests |\n|---|--:|\n| parser | 41 |\n| storage | 102 |\n\nSend `/help` to see what else the demo can do."
+
+/// Working agents of the launch room, the order in which they start and finish.
+const LAUNCH_TASKS: [(str, str); 3] = [("w-copy", "copy-sonnet"), ("w-market", "market"), ("w-banner", "banner")]
+
+fn approval(agent_id: str, id: str, chat: obt_model.ChatRef, command: str, reason: str) -> Asked {
+    Asked {
+        id: "\"$id\"",
+        chat: chat.clone(),
+        prompt: .None,
+        approval: .Some(obt_model.Approval {
+            request_id: "\"$id\"",
+            chat: chat.clone(),
+            agent_id: agent_id.clone(),
+            kind: "command",
+            command: command.clone(),
+            cwd: "/srv/project",
+            reason: reason.clone(),
+            detail: "",
+        }),
+    }
+}
+
+fn prompt(chat: obt_model.ChatRef, agent_id: str, id: str, move questions: Vec<obt_model.Question>) -> Asked {
+    Asked {
+        id: "\"$id\"",
+        chat: chat.clone(),
+        prompt: .Some(obt_model.Prompt { request_id: "\"$id\"", chat: chat.clone(), agent_id: agent_id.clone(), questions }),
+        approval: .None,
+    }
+}
+
+priv fn choice(label: str, description: str) -> obt_model.Choice {
+    obt_model.Choice { label: label.clone(), description: description.clone() }
+}
+
+priv fn question(id: str, header: str, text: str, secret: bool, multi: bool, move choices: Vec<obt_model.Choice>) -> obt_model.Question {
+    obt_model.Question { id: id.clone(), header: header.clone(), text: text.clone(), detail: "", secret, multi, choices }
+}
+
+priv fn release_questions() -> Vec<obt_model.Question> {
+    [
+        question("target", "Release", "Where should the build go?", false, false, [choice("staging", "safe to break"), choice("production", "live users")]),
+        question("checks", "Checks", "Which checks should run first?", false, true, [choice("unit", ""), choice("lint", ""), choice("end to end", "slow")]),
+        question("note", "Note", "What should the release note say?", false, false, []),
+        question("password", "Secret", "Password for the package registry", true, false, []),
+    ]
+}
+
+priv fn month_question() -> Vec<obt_model.Question> {
+    [question("month", "Month", "Which month do you mean?", false, false, [choice("March", "closed"), choice("April", "still open")])]
+}
+
+/// Requests from several places, so that something is waiting from the start.
+fn Demo.start_scenes(mut d: Demo, s: u64) {
+    let server = d.sites[s].id.clone()
+    if server != "vps" { return }
+    let flaky = obt_model.ChatRef { kind: .Agent, owner_id: "release", thread_id: "flaky" }
+    d.plan_at(0, "", server, .Ask(approval("release", "apr-flaky", flaky, "rm -rf ./build && make release", "a clean build is needed")))
+    d.plan_at(0, "", server, .Ask(prompt(obt_model.ChatRef.main("invoice"), "invoice", "ask-invoice", month_question())))
+    d.reply(obt_model.ChatRef { kind: .Agent, owner_id: "release", thread_id: "changelog" }, ["git log --oneline", "reading the merged changes", "writing CHANGELOG.md"], 30_000, "The changelog for 0.4 is ready.", "completed")
+    d.reply(obt_model.ChatRef.main("logs"), ["tail proxy.log", "counting warnings", "comparing with last week", "reading nginx.conf"], 25_000, "No new warnings since the restart.", "completed")
+    d.launch_work(s, 0)
+    d.plan_at(20_000, "", server, .Ask(prompt(obt_model.ChatRef.main("meeting"), "meeting", "ask-meeting", [
+        question("send", "Summary", "Should I send the summary to everyone?", false, false, [choice("yes", ""), choice("only the team", "")]),
+    ])))
+    d.plan_at(12_000, "", server, .News(obt_model.ChatRef.main("price-sonnet")))
+    d.plan_at(30_000, "", server, .News(obt_model.ChatRef.main("german")))
+    d.plan_at(15_000, "", "", .Emit(.ServerChanged(obt_model.Server { id: "home", name: "home (slow)", state: .Online, unread: 5, waiting: [], seen_ms: d.wall_ms() + 15_000 })))
+}
+
+/// Carries out a message that starts with "/"; any other one gets the usual answer.
+fn Demo.run_command(mut d: Demo, chat: obt_model.ChatRef, text: str) {
+    let command = text.trim()
+    if !command.starts_with("/") {
+        d.reply(chat, ["reading the project files", "running make test"], 900, PLAIN_REPLY, "completed")
+        return
+    }
+    d.seq += 1
+    let n = d.seq
+    let asker = d.asker_in(chat)
+    let elsewhere = command == "/elsewhere" || command == "/thread" || command == "/unknown" || command == "/work"
+    if elsewhere && d.server_id != "vps" {
+        d.tell_note(chat, "Try this one on **vps-frankfurt**.")
+    } else if command == "/ask" {
+        d.later(600, "", .Ask(prompt(chat, asker, "ask-$n", release_questions())))
+    } else if command == "/approve" {
+        d.later(600, "", .Ask(approval(asker, "apr-$n", chat, "rm -rf ./build && make release", "a clean build is needed")))
+    } else if command == "/long" {
+        let script = "set -euo pipefail"
+        for i in 1..30u64 { script.push("\nssh deploy@web-$i.internal 'systemctl restart api.service && journalctl -u api --since \"5 min ago\" | grep -c ERROR'") }
+        script.push("\nrm -rf /srv/project/releases/previous")
+        d.later(600, "", .Ask(approval(asker, "apr-$n", chat, script, "restart every web server one after another, then remove the previous release to free disk space")))
+    } else if command == "/many" {
+        d.later(600, "", .Ask(approval(asker, "apr-${n}a", chat, "git push --force origin release", "the branch was rebased")))
+        d.later(700, "", .Ask(approval(asker, "apr-${n}b", chat, "docker system prune -af", "the build machine is full")))
+        d.later(800, "", .Ask(prompt(chat, asker, "ask-$n", month_question())))
+    } else if command == "/elsewhere" {
+        d.tell_note(chat, "Two requests are on their way, in other chats.")
+        d.later(1500, "", .Ask(approval("backup-sonnet", "apr-$n", obt_model.ChatRef.main("backup-sonnet"), "restore --from nightly-18 --to /tmp/check", "to verify last night's backup")))
+        d.later(2500, "", .Ask(prompt(obt_model.ChatRef.main("german"), "german", "ask-$n", [
+            question("term", "Term", "How should \"workspace\" read?", false, false, [choice("Arbeitsbereich", ""), choice("Workspace", "as in the app")]),
+        ])))
+    } else if command == "/thread" {
+        d.tell_note(chat, "The request is in the thread *Changelog 0.4* of Release Pipeline Helper Sonnet.")
+        let thread = obt_model.ChatRef { kind: .Agent, owner_id: "release", thread_id: "changelog" }
+        d.later(800, "", .Ask(approval("release", "apr-$n", thread, "git tag -a v0.4 -m 'release 0.4'", "the changelog is ready")))
+    } else if command == "/unknown" {
+        let hidden = obt_model.ChatRef.unknown(chat.root(), "th-rollback")
+        d.later(600, "", .Ask(approval(asker, "apr-$n", hidden, "make rollback-dry-run", "checking the plan")))
+        // Later the network learns which thread it is, and the card moves there.
+        let known = obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: if chat.owner_id == "release" { "rollback" } else { "" } }
+        d.later(12_000, "", .Ask(approval(asker, "apr-$n", known, "make rollback-dry-run", "checking the plan")))
+    } else if command == "/resolved" {
+        d.later(600, "", .Ask(approval(asker, "apr-$n", chat, "make deploy", "ship the fix")))
+        d.later(5000, "", .Resolve("\"apr-$n\""))
+    } else if command == "/slow" {
+        let steps: Vec<str> = []
+        for i in 1..15u64 { steps.push(if i == 9 { "make integration-test!" } else { "checking part $i of 14" }) }
+        d.reply(chat, move steps, 2200, "Part 9 failed. The other thirteen are fine.", "completed")
+    } else if command == "/stream" {
+        let long = ""
+        for i in 1..13u64 { long.push("## Part $i\n\nThe reply keeps growing so that you can scroll up while it is written, and the view must not jump.\n\n- point one of part $i\n- point two\n\n```\nstep $i: ok\n```\n\n") }
+        d.reply(chat, ["reading the whole repository"], 500, long, "completed")
+    } else if command == "/burst" {
+        d.tell_note(chat, "Scroll up now: more messages arrive in a few seconds.")
+        for i in 1..6u64 { d.later(3000 + i * 900, "", .Say(chat.clone(), message("burst-$n-$i", .Assistant, "Late message $i of 5.", d.stamp()))) }
+    } else if command == "/queue" {
+        d.reply(chat, ["building the release", "running the slow tests", "packing the files"], 8000, "Built and tested. Anything you sent meanwhile is next.", "completed")
+    } else if command == "/failturn" {
+        d.reply(chat, ["contacting the build server!"], 600, "I could not finish: the build server", "failed")
+    } else if command == "/error" {
+        d.tell(400, .Failure("The host could not finish that. Try again in a moment."))
+    } else if command == "/drop" {
+        d.go_offline(4)
+    } else if command == "/offline" {
+        d.go_offline(120)
+    } else if command == "/olderfail" {
+        d.older_fails = true
+        d.tell_note(chat, "The next older page will not arrive. Scroll to the top.")
+    } else if command == "/refuse" {
+        d.refuse(chat.root(), "place", NO_RIGHTS)
+        d.set_rights(false)
+    } else if command == "/readonly" {
+        if d.here() is .Some(s) {
+            let on = !d.sites[s].features.edit_folders
+            d.set_rights(on)
+            d.tell_note(chat, if on { "You can change folders and pins again." } else { "Folders and pins are read only now." })
+        }
+    } else if command == "/work" {
+        if d.here() is .Some(s) {
+            d.tell_note(chat, "Three agents start in **# Launch room**.")
+            d.launch_work(s, 200)
+        }
+    } else if command == "/noagents" {
+        d.tell(300, .Agents([]))
+        d.tell(300, .Channels([]))
+        d.later(8000, "", .Welcome(.Agents))
+        d.later(8010, "", .Welcome(.Channels))
+    } else if command == "/noservers" {
+        d.plan_at(300, "", "", .Emit(.Servers([])))
+        d.plan_at(8000, "", "", .Emit(.Servers(d.servers())))
+    } else if command == "/expire" {
+        d.plan_at(600, "", "", .Emit(.LoggedOut))
+    } else if command == "/fatal" {
+        d.plan_at(600, "", "", .Emit(.Fatal("A newer version of obt is required. Please update it.")))
+    } else {
+        d.tell_note(chat, GUIDE)
+    }
+}
+
+/// A short answer without a turn.
+fn Demo.tell_note(mut d: Demo, chat: obt_model.ChatRef, text: str) {
+    d.seq += 1
+    d.later(300, "", .Say(chat.clone(), message("note-${d.seq}", .Assistant, text, d.stamp())))
+}
+
+/// The agent that asks in `chat`: its own, or the lead of the channel.
+fn Demo.asker_in(d: Demo, chat: obt_model.ChatRef) -> str {
+    if chat.is_agent() { return chat.owner_id.clone() }
+    if d.here() is .Some(s) && d.channel_at(s, chat.owner_id) is .Some(c) {
+        let lead = d.sites[s].channels[c].lead_agent_id.clone()
+        if !lead.is_empty() { return lead }
+        if d.sites[s].channels[c].member_ids.len() > 0 { return d.sites[s].channels[c].member_ids[0].clone() }
+    }
+    "release"
+}
+
+fn Demo.go_offline(mut d: Demo, retry_s: u64) {
+    d.cancel(CONNECT)
+    // The message has to be accepted before the line drops.
+    d.later(600, CONNECT, .Drop(retry_s))
+    d.attempt(600 + retry_s * 1000, 500)
+}
+
+fn Demo.set_rights(mut d: Demo, on: bool) {
+    let .Some(s) = d.here() else { return }
+    d.sites[s].features.edit_folders = on
+    d.sites[s].features.pins = on
+    d.tell(600, .Supports(d.sites[s].features))
+}
+
+// ---- channels ----
+
+fn Demo.task_at(d: Demo, s: u64, id: str) -> Option<u64> {
+    for i in 0..d.sites[s].jobs.len() {
+        if d.sites[s].jobs[i].task.id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds a task, or starts an old one with this id again.
+fn Demo.put_job(mut d: Demo, s: u64, move j: Job) {
+    if d.task_at(s, j.task.id) is .Some(i) {
+        d.sites[s].jobs[i] = move j
+    } else {
+        d.sites[s].jobs.push(move j)
+    }
+}
+
+/// Counts the tasks of a channel again and sends it with them.
+fn Demo.publish_tasks(mut d: Demo, s: u64, channel_id: str, live: bool) {
+    let tasks: Vec<obt_model.ChannelTask> = []
+    let active: u64 = 0
+    let open: u64 = 0
+    for j in d.sites[s].jobs {
+        if j.channel_id != channel_id { continue }
+        tasks.push(j.task.clone())
+        let state = j.task.state
+        if state == .Running || state == .Waiting { active += 1 }
+        if state == .Running || state == .Waiting || state == .Queued { open += 1 }
+    }
+    if d.channel_at(s, channel_id) is .Some(c) {
+        d.sites[s].channels[c].active_tasks = active
+        d.sites[s].channels[c].open_tasks = open
+    }
+    if !live { return }
+    d.send_out(d.sites[s].id, .ChannelTasks(obt_model.ChatRef.channel(channel_id), move tasks))
+    d.send_out(d.sites[s].id, .Channels(d.sites[s].channels.clone()))
+}
+
+/// Three agents work in the launch room, then a fourth asks for approval.
+fn Demo.launch_work(mut d: Demo, s: u64, ms: u64) {
+    let server = d.sites[s].id.clone()
+    let room = obt_model.ChatRef.channel("launch")
+    d.seq += 1
+    let n = d.seq
+    let ask = "@Launch Copy Helper Sonnet @Market Scout Research Flash @Launch Banner Maker Sonnet Draft the launch page and check what the two competitors charge."
+    d.plan_at(ms, "", server, .Say(room.clone(), message("work-$n-ask", .User, ask, d.stamp())))
+    d.plan_at(ms, "", server, .Say(room.clone(), message("work-$n-plan", .System, "→ Launch Copy Helper Sonnet, Market Scout Research Flash, Launch Banner Maker Sonnet", d.stamp())))
+
+    let notes: [(str, str, str); 3] = [
+        ("Reading the old page", "Comparing its sections with the new features", "Writing the hero section"),
+        ("Checking two more price pages", "One hides the yearly price until checkout", "Collecting the numbers in a table"),
+        ("Trying three sizes", "The wide one needs a shorter line", "Exporting the files"),
+    ]
+    let answers: [str; 3] = [
+        "Here is the first draft.\n\n**Ship it from the terminal.** All your agents in one window, on any server you own.",
+        "Both start at **12 EUR**. One hides the yearly price until checkout.",
+        "I have three sizes. The wide one needs a shorter line.",
+    ]
+    for k in 0..3u64 {
+        let (task_id, member) = LAUNCH_TASKS[k]
+        let task = task_id.clone()
+        let agent_id = member.clone()
+        d.cancel(task)
+        d.put_job(s, job("launch", task, agent_id, .Running, d.stamp(), "Draft the launch page", ""))
+        let name = d.agent_name(agent_id)
+        let (first, second, third) = notes[k]
+        let lines = [first.clone(), second.clone(), third.clone()]
+        for i in 0..3u64 {
+            let at = ms + 2000 + k * 1500 + i * 20_000
+            d.plan_at(at, task, server, .Say(room.clone(), commentary(signed(message("work-$n-$k-$i", .Agent, lines[i], d.stamp()), agent_id, name))))
+        }
+        // The answer is written in parts, a second apart.
+        let answer = answers[k]
+        let from = ms + 70_000 + k * 35_000
+        let parts: u64 = 6
+        for p in 1..=parts {
+            let end = answer.floor_char_boundary(answer.len() * p / parts)
+            let m = signed(message("work-$n-$k-answer", .Agent, answer[0..end].clone(), d.stamp()), agent_id, name)
+            if p < parts { m.status = .Streaming }
+            d.plan_at(from + p * 1000, task, server, .Say(room.clone(), move m))
+        }
+        d.plan_at(from + parts * 1000 + 500, task, server, .TaskDone(task.clone(), .Completed))
+    }
+    d.publish_tasks(s, "launch", true)
+    // What the earlier round asked is over.
+    d.cancel("w-release")
+    for ask in d.sites[s].asks {
+        if ask.chat == room && ask.approval is .Some(a) && a.agent_id == "release" { d.plan_at(0, "", server, .Resolve(ask.id.clone())) }
+    }
+    d.plan_at(ms + 6000, "w-release", server, .TaskDone("w-release", .Waiting))
+    d.plan_at(ms + 6000, "w-release", server, .Ask(approval("release", "apr-launch-$n", room, "make release-notes", "the launch page links to them")))
+}
+
+/// An intermediate message of a turn: the interface folds these.
+fn commentary(move m: obt_model.Message) -> obt_model.Message {
+    m.item_type = "commentary"
+    m
+}
+
+/// A task changed state. "w-release" appears only when it starts to wait.
+fn Demo.task_done(mut d: Demo, server: str, live: bool, id: str, state: obt_model.TaskState) {
+    let .Some(s) = d.site(server) else { return }
+    if id == "w-release" && state == .Waiting {
+        d.put_job(s, job("launch", "w-release", "release", .Waiting, d.stamp(), "Write the release notes", ""))
+    }
+    let channel = "launch"
+    if d.task_at(s, id) is .Some(i) {
+        d.sites[s].jobs[i].task.state = state
+        channel = d.sites[s].jobs[i].channel_id.clone()
+    }
+    d.publish_tasks(s, channel, live)
+}
+
+fn Demo.stop_task(mut d: Demo, s: u64, id: str) {
+    let .Some(i) = d.task_at(s, id) else { return }
+    let state = d.sites[s].jobs[i].task.state
+    if !(state == .Running || state == .Waiting || state == .Queued) { return }
+    d.cancel(id)
+    d.sites[s].jobs[i].task.state = .Cancelled
+    let channel = d.sites[s].jobs[i].channel_id.clone()
+    let agent_id = d.sites[s].jobs[i].task.agent_id.clone()
+    if d.channel_at(s, channel) is .Some(c) { d.sites[s].channels[c].stopped_agent_ids.push(agent_id.clone()) }
+    let room = obt_model.ChatRef.channel(channel)
+    let t = d.talk(room)
+    for m in 0..d.talks[t].messages.len() {
+        if d.talks[t].messages[m].sender_id == agent_id && d.talks[t].messages[m].status == .Streaming {
+            d.talks[t].messages[m].status = .Interrupted
+        }
+    }
+    let dropped: Vec<str> = []
+    for ask in d.sites[s].asks {
+        if ask.chat == room && ask.approval is .Some(a) && a.agent_id == agent_id { dropped.push(ask.id.clone()) }
+    }
+    for ask in dropped { d.later(50, "", .Resolve(ask.clone())) }
+    d.publish_tasks(s, channel, true)
+    if d.open == room {
+        d.revision += 1
+        d.later(60, "", .Page(room, ""))
+    }
+}
+
+/// A message to a channel: the agent it names at the start, or the lead, takes it on.
+fn Demo.send_to_channel(mut d: Demo, chat: obt_model.ChatRef, text: str) {
+    let .Some(s) = d.here() else { return }
+    d.seq += 1
+    let n = d.seq
+    d.write(chat, message("sent-$n", .User, text, d.stamp()))
+    d.revision += 1
+    d.later(250, "", .Page(chat.clone(), ""))
+    if text.trim().starts_with("/") {
+        d.run_command(chat, text)
+        return
+    }
+    let .Some(c) = d.channel_at(s, chat.owner_id) else { return }
+    let agent_id = d.sites[s].channels[c].lead_agent_id.clone()
+    let trimmed = text.trim()
+    for member in d.sites[s].channels[c].member_ids {
+        let name = d.agent_name(member)
+        if trimmed.starts_with("@$name") || trimmed.starts_with("@[$name](agent:") { agent_id = member.clone() }
+    }
+    if agent_id.is_empty() { return }
+    let task = "w-sent-$n"
+    let name = d.agent_name(agent_id)
+    d.put_job(s, job(chat.owner_id, task, agent_id, .Running, d.stamp(), text, ""))
+    d.publish_tasks(s, chat.owner_id, true)
+    d.later(1500, task, .Say(chat.clone(), commentary(signed(message("sent-$n-note", .Agent, "Looking at it", d.stamp()), agent_id, name))))
+    d.later(8000, task, .Say(chat.clone(), signed(message("sent-$n-answer", .Agent, "Done. Send `/help` to see what else the demo can do.", d.stamp()), agent_id, name)))
+    d.later(8500, task, .TaskDone(task.clone(), .Completed))
+}
+
+fn Demo.answered_in_channel(mut d: Demo, s: u64, chat: obt_model.ChatRef, agent_id: str, text: str) {
+    d.seq += 1
+    let name = d.agent_name(agent_id)
+    d.later(1200, "", .Say(chat.clone(), signed(message("answer-${d.seq}", .Agent, text, d.stamp()), agent_id, name)))
+    d.cancel("w-release")
+    d.later(1500, "", .TaskDone("w-release", .Completed))
+}

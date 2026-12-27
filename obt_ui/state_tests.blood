@@ -33,3 +33,289 @@ test "signing out forgets everything" {
     app.apply(.LoggedOut)
     assert app.saved.drafts.len() == 0 && app.saved.places.len() == 0
 }
+
+/// Contents handed to the network for the state file since the last call.
+priv fn state_writes(mut app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in app.take_commands() {
+        if c is .SaveState(content) { out.push(content.clone()) }
+    }
+    out
+}
+
+/// The content written when the program quits now.
+priv fn written_at_quit(mut app: App) -> str {
+    app.flush_state(true)
+    let writes = state_writes(mut app)
+    if writes.len() == 0 { "" } else { writes[writes.len() - 1].clone() }
+}
+
+/// A new program that read `content` and was then given the same server list and agents.
+priv fn restarted(content: str) -> App {
+    let app = App.new("again")
+    app.apply(.StateLoaded(content.clone()))
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "office", .Unknown)]))
+    app
+}
+
+priv fn connected(mut app: App, name: str) {
+    app.apply(.Online(name.clone()))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+}
+
+priv fn secret_prompt(agent_id: str) -> obt_model.Event {
+    asked(agent_id, [question("password", "Password for the registry", true, false, [])])
+}
+
+test "a restart brings back the server, the conversation, the drafts and the settings" {
+    let app = two_servers()
+    app.switch_to(on("a2"))
+    type_text(mut app, "for home")
+    app.side.collapsed.push("folder-1")
+    app.side.expanded.push("agent:a1")
+    app.side.width = 33
+    app.side.hidden = true
+    app.theme.mode = .Light
+    app.mouse.on = false
+    app.palette.recent.push("@a2")
+    app.choose_server(1)
+    connected(mut app, "office")
+    type_text(mut app, "for office")
+    let content = written_at_quit(mut app)
+    assert !content.is_empty()
+
+    let back = restarted(content)
+    assert back.recall_servers() is .Some(i) && i == 1
+    back.choose_server(1)
+    connected(mut back, "office")
+    assert back.current == on("a1") && back.chats[0].draft.text() == "for office"
+    assert back.side.width == 33 && back.side.hidden && !back.mouse.on
+    assert back.theme.mode == .Light && back.palette.recent.len() == 1
+
+    back.choose_server(0)
+    back.flush_state(false)
+    assert back.side.collapsed.len() == 1 && back.side.collapsed[0] == "folder-1"
+    assert back.side.expanded.len() == 1 && back.side.expanded[0] == "agent:a1"
+    assert !back.saved.first_visit
+    connected(mut back, "home")
+    assert back.current == on("a2")
+    assert back.chat_index(on("a2")) is .Some(c) && back.chats[c].draft.text() == "for home"
+}
+
+test "each server has its own closed folders" {
+    let app = two_servers()
+    app.flush_state(false)
+    assert app.saved.first_visit
+    app.side.collapsed.push("folder-1")
+    app.choose_server(1)
+    app.flush_state(false)
+    assert app.side.collapsed.len() == 0 && app.saved.first_visit
+    app.side.collapsed.push("folder-2")
+    app.choose_server(0)
+    app.flush_state(false)
+    assert app.side.collapsed.len() == 1 && app.side.collapsed[0] == "folder-1"
+    assert !app.saved.first_visit
+}
+
+test "a channel thread is remembered as it is" {
+    let app = two_servers()
+    let thread = obt_model.ChatRef { kind: .Channel, owner_id: "c1", thread_id: "th-4" }
+    app.switch_to(thread)
+    let back = restarted(written_at_quit(mut app))
+    back.choose_server(0)
+    assert back.last_chat() is .Some(c) && c == thread
+}
+
+test "the file is written two seconds after the last change and not again" {
+    let app = two_servers()
+    app.set_now(10_000)
+    app.flush_state(false)
+    assert app.state_wake_ms() == 12_000 && state_writes(mut app).len() == 0
+    app.set_now(12_000)
+    app.flush_state(false)
+    assert state_writes(mut app).len() == 1 && app.state_wake_ms() == 0
+
+    app.set_now(20_000)
+    app.flush_state(false)
+    assert app.state_wake_ms() == 0 && state_writes(mut app).len() == 0
+
+    type_text(mut app, "a")
+    app.flush_state(false)
+    app.set_now(21_000)
+    type_text(mut app, "b")
+    app.flush_state(false)
+    assert app.state_wake_ms() == 23_000
+    app.set_now(22_500)
+    app.flush_state(false)
+    assert state_writes(mut app).len() == 0
+    app.set_now(23_000)
+    app.flush_state(false)
+    let writes = state_writes(mut app)
+    assert writes.len() == 1 && writes[0].contains("\"ab\"") && app.state_wake_ms() == 0
+
+    // A change taken back before the write leaves nothing to do.
+    type_text(mut app, "c")
+    app.flush_state(false)
+    press(mut app, terminal.KEY_BACKSPACE)
+    app.flush_state(false)
+    assert app.state_wake_ms() == 0 && state_writes(mut app).len() == 0
+}
+
+test "a file that was just read is not written again" {
+    let app = two_servers()
+    type_text(mut app, "kept")
+    app.choose_server(1)
+    connected(mut app, "office")
+    let back = restarted(written_at_quit(mut app))
+    back.flush_state(false)
+    assert back.screen == .Servers && back.state_wake_ms() == 0
+    assert state_writes(mut back).len() == 0
+}
+
+test "quitting writes what is pending before it says goodbye" {
+    let app = two_servers()
+    type_text(mut app, "unsent")
+    let _ = app.take_commands()
+    let _ = ctrl(mut app, 'c')
+    assert ctrl(mut app, 'c') is .Quit
+    let commands = sent_commands(mut app)
+    assert commands.len() == 2 && commands[0] == "save" && commands[1] == "quit"
+}
+
+test "a damaged state file is ignored and then replaced" {
+    let deep = ""
+    for _ in 0..5000u64 { deep.push("[") }
+    let damaged = [
+        "",
+        "{",
+        "null",
+        "[1,2]",
+        "\u{0}\u{1}garbage",
+        r#"{"server":7}"#,
+        r#"{"drafts":[{"server":"s1"}]}"#,
+        r#"{"width":-1,"hidden":"yes"}"#,
+        "{\"extra\":$deep",
+    ]
+    for i in 0..9u64 {
+        let app = restarted(damaged[i])
+        assert app.side.width == Sidebar.new().width && app.mouse.on && app.saved.drafts.len() == 0
+        app.choose_server(0)
+        connected(mut app, "home")
+        app.set_now(1000)
+        app.flush_state(false)
+        app.set_now(3000)
+        app.flush_state(false)
+        assert state_writes(mut app).len() == 1
+    }
+}
+
+test "odd values of a readable file are not applied" {
+    let app = restarted(r#"{"width":9000,"theme":"purple","later":{"a":1},"drafts":[{"server":"s1","chat":{"owner":""},"text":"x"}],"servers":[{"id":"s1","chat":{"owner":""}}]}"#)
+    assert app.side.width == Sidebar.new().width && app.theme.mode == .Auto
+    assert app.saved.drafts.len() == 0 && app.saved.places.len() == 0
+}
+
+test "the answer to a secret question never reaches the file" {
+    let app = two_servers()
+    let t = tui.TestApp<u8>.new(100, 30)
+    app.apply(secret_prompt("a1"))
+    let _ = draw(mut t, mut app)
+    type_text(mut app, "hunter2")
+    let before = written_at_quit(mut app)
+    assert !before.contains("hunter2")
+    press(mut app, terminal.KEY_ENTER)
+    let commands = sent_commands(mut app)
+    assert has(commands, "answer \"r1\" password=hunter2")
+    let after = written_at_quit(mut app)
+    assert !after.contains("hunter2")
+}
+
+test "text typed into the message box while a secret is asked for is not written" {
+    let app = two_servers()
+    type_text(mut app, "note")
+    // The box has text, so the question does not take the keys.
+    app.apply(secret_prompt("a1"))
+    app.flush_state(false)
+    type_text(mut app, " hunter2")
+    assert app.chats[0].draft.text() == "note hunter2"
+    let while_asked = written_at_quit(mut app)
+    assert while_asked.contains("\"note\"") && !while_asked.contains("hunter2")
+
+    // Nor after the server is left, or after coming back before the question does.
+    app.choose_server(1)
+    connected(mut app, "office")
+    assert !written_at_quit(mut app).contains("hunter2")
+    app.choose_server(0)
+    connected(mut app, "home")
+    assert app.chats[0].draft.text() == "note hunter2"
+    assert !written_at_quit(mut app).contains("hunter2")
+
+    // Once the box is emptied, what is typed next is written again.
+    app.chats[0].draft.clear()
+    app.flush_state(false)
+    type_text(mut app, "later")
+    assert written_at_quit(mut app).contains("\"later\"")
+}
+
+test "only the newest drafts are written, each cut to its limit" {
+    let app = two_servers()
+    for i in 0..60u64 {
+        app.keep_draft("s9", on("agent-$i"), "draft number $i.")
+    }
+    let long = "x"
+    for _ in 0..6000u64 { long.push("漢") }
+    app.keep_draft("s9", on("long"), long)
+    let back = App.new("again")
+    back.apply(.StateLoaded(written_at_quit(mut app)))
+    assert back.saved.drafts.len() == 50
+    assert back.saved.drafts[0].text == "draft number 11."
+    let kept = back.saved.drafts[49].text.len()
+    assert kept <= 16384 && kept > 16380
+}
+
+test "the text of a new thread comes back with the next new thread" {
+    let app = two_servers()
+    app.features.threads = true
+    let _ = app.new_thread()
+    type_text(mut app, "half written")
+    let back = restarted(written_at_quit(mut app))
+    back.choose_server(0)
+    connected(mut back, "home")
+    back.features.threads = true
+    let _ = back.new_thread()
+    assert back.chat_index(back.current) is .Some(c) && back.chats[c].draft.text() == "half written"
+}
+
+test "nothing is written from the sign-in screens, and signing out leaves nothing to write" {
+    let app = two_servers()
+    type_text(mut app, "private")
+    app.apply(.LoggedOut)
+    app.set_now(10_000)
+    app.flush_state(true)
+    assert state_writes(mut app).len() == 0 && app.state_wake_ms() == 0
+    assert app.saved.drafts.len() == 0 && app.chats.len() == 0
+}
+
+test "a sign-in refused at start keeps what the file held" {
+    let app = two_servers()
+    type_text(mut app, "still here")
+    let content = written_at_quit(mut app)
+    let back = App.new("again")
+    back.apply(.StateLoaded(content))
+    back.apply(.NeedEmail)
+    assert back.saved.drafts.len() == 1 && back.saved.drafts[0].text == "still here"
+}
+
+test "the server list shows what was last known of a server" {
+    let app = two_servers()
+    app.set_wall(5_000_000)
+    app.apply(.Agents([obt_model.Agent { id: "a1", name: "Tester", title: "", model: "m", preview: "", updated_at: "", busy: false, unread: 3, thread_unread: 2 }]))
+    app.apply(request("a2", "9", "make"))
+    app.choose_server(1)
+    assert app.servers[0].unread == 5 && app.servers[0].seen_ms == 5_000_000 && app.servers[0].waiting.len() == 1
+    connected(mut app, "office")
+    let back = restarted(written_at_quit(mut app))
+    let _ = back.recall_servers()
+    assert back.servers[0].unread == 5 && back.servers[0].seen_ms == 5_000_000
+    assert back.saved.servers[0].waiting == 1
+}

@@ -1,0 +1,607 @@
+namespace obt_demo
+
+/// The demo and the interface wired together without threads, on a clock of their own.
+priv struct Run {
+    d: Demo
+    app: obt_ui.App
+    screen: tui.TestApp<u8>
+    // Everything the host sent, one word or line each.
+    seen: Vec<str>
+}
+
+priv fn Run.new() -> Run fails { std.Malformed } {
+    let base = std.time.parse_rfc3339("2026-12-27T15:00:00Z")?
+    Run { d: Demo.new(1000 * MS, base), app: obt_ui.App.new("t"), screen: tui.TestApp<u8>.new(100, 30), seen: [] }
+}
+
+priv fn brief(ev: obt_model.Event) -> str {
+    match ev {
+        .Connecting(_) => "connecting",
+        .Online(_) => "online",
+        .Offline(_, _) => "offline",
+        .Failure(why) => "failure $why",
+        .Refused(_, what, _) => "refused $what",
+        .SendFailed(_, _) => "send-failed",
+        .ThreadStarted(_, _, _) => "thread-started",
+        .ThreadFailed(_, why) => "thread-failed $why",
+        .OlderFailed(_, _) => "older-failed",
+        .InputResolved(_, _) => "resolved",
+        .TurnCompleted(_, status) => "turn $status",
+        .ArchivedThreads(page) => "archived ${page.threads.len()} ${page.has_more}",
+        .Servers(list) => "servers ${list.len()}",
+        .LoggedOut => "logged-out",
+        .Fatal(_) => "fatal",
+        _ => "",
+    }
+}
+
+priv fn Run.pump(mut r: Run) {
+    for c in r.app.take_commands() { r.d.handle(c.clone()) }
+}
+
+/// Lets `ms` pass, drawing as the terminal loop would.
+priv fn Run.wait(mut r: Run, ms: u64) {
+    for _ in 0..ms / 100 {
+        r.d.now += 100 * MS
+        r.d.run_due()
+        r.app.set_now(r.d.now / MS)
+        r.app.set_wall(r.d.wall_ms())
+        let got = std.mem.replace(mut r.d.out, [])
+        let n = got.len()
+        for incoming in got {
+            let what = brief(incoming.event)
+            if !what.is_empty() { r.seen.push(move what) }
+            r.app.receive(incoming.clone())
+        }
+        if n > 0 { r.draw() }
+        r.pump()
+    }
+}
+
+priv fn Run.draw(mut r: Run) {
+    let _ = r.screen.draw { mut v => r.app.draw(mut v) }
+    r.pump()
+}
+
+priv fn Run.key(mut r: Run, code: u32, mods: u8) {
+    let _ = r.app.on_event(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"")
+    r.pump()
+}
+
+priv fn Run.type_line(mut r: Run, text: str) {
+    for c in text.chars() { r.key(c, 0) }
+    r.key(terminal.KEY_ENTER, 0)
+    r.draw()
+}
+
+priv fn Run.sign_in(mut r: Run) {
+    r.wait(200)
+    r.type_line("someone@example.com")
+    r.wait(600)
+    r.type_line("123456")
+    r.wait(600)
+}
+
+/// Signed in and connected to the server number `i` of the list.
+priv fn connected(i: u64) -> Run fails { std.Malformed } {
+    let r = Run.new()?
+    r.sign_in()
+    for _ in 0..i { r.key(terminal.KEY_DOWN, 0) }
+    r.key(terminal.KEY_ENTER, 0)
+    // Long enough for the fourth agent of the launch room to ask.
+    r.wait(if i == 1 { 25_000 } else { 8000 })
+    r
+}
+
+priv fn Run.saw(r: Run, what: str) -> bool {
+    for s in r.seen {
+        if s.contains(what) { return true }
+    }
+    false
+}
+
+priv fn Run.waiting(r: Run) -> u64 {
+    r.app.waiting().len()
+}
+
+priv fn Run.text(mut r: Run) -> str {
+    r.draw()
+    r.screen.text()
+}
+
+/// The texts of the open conversation, as the interface holds them.
+priv fn Run.said(r: Run) -> str {
+    let out = ""
+    let .Some(c) = r.app.chat_index(r.app.current) else { return out }
+    for e in r.app.chats[c].entries {
+        out.push(e.msg.text)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn Run.tasks_in(r: Run, channel: str, state: obt_model.TaskState) -> u64 {
+    let tasks = try { r.app.tasks.get(obt_model.ChatRef.channel(channel).owner_key())? } catch { std.NotFound { .. } => return 0 }
+    let n: u64 = 0
+    for t in tasks {
+        if t.state == state { n += 1 }
+    }
+    n
+}
+
+priv fn Run.thread(r: Run, owner: str, id: str) -> Option<obt_model.Thread> {
+    let threads = try { r.app.threads.get(obt_model.ChatRef.main(owner).owner_key())? } catch { std.NotFound { .. } => return .None }
+    for t in threads {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn side_chat(owner: str, id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: owner.clone(), thread_id: id.clone() }
+}
+
+test "three servers are listed: unknown, slow and offline" {
+    let r = Run.new()?
+    r.sign_in()
+    assert r.app.screen == .Servers && r.app.servers.len() == 3
+    assert r.app.servers[0].state == .Unknown && r.app.servers[2].state == .Offline
+    assert r.app.servers[2].waiting.len() == 1 && r.app.servers[2].seen_ms > 0
+}
+
+test "a wrong code is refused" {
+    let r = Run.new()?
+    r.wait(200)
+    r.type_line("someone@example.com")
+    r.wait(600)
+    r.type_line("000000")
+    r.wait(600)
+    assert r.app.screen == .Code && r.app.error.contains("Wrong code")
+}
+
+test "the big server has 22 agents, five folders, pins and three channels" {
+    let r = connected(0)?
+    assert r.app.agents.len() == 22
+    let own: u64 = 0
+    for c in r.app.channels {
+        if c.parent_id.is_empty() { own += 1 }
+    }
+    assert own == 3 && r.app.channels.len() == 5
+    assert r.app.folders.folders.len() == 5 && r.app.pins.top.len() == 2 && r.app.pins.in_folder.len() == 1
+    let unread: u64 = 0
+    for a in r.app.agents {
+        if a.unread > 0 { unread += 1 }
+    }
+    assert unread >= 12
+    assert r.app.current == obt_model.ChatRef.main("release") && r.said().contains("Demo guide")
+}
+
+test "three agents work in the launch room and a fourth asks for approval" {
+    let r = Run.new()?
+    r.sign_in()
+    r.key(terminal.KEY_ENTER, 0)
+    r.wait(2000)
+    assert r.tasks_in("launch", .Running) == 3
+    assert r.waiting() == 2
+    r.wait(6000)
+    assert r.tasks_in("launch", .Running) == 3 && r.tasks_in("launch", .Waiting) == 1
+    assert r.waiting() == 3
+    let channel = false
+    for w in r.app.waiting() {
+        if !w.chat.is_agent() && w.agent_id == "release" && w.channel_name == "Launch room" { channel = true }
+    }
+    assert channel
+
+    r.app.switch_to(obt_model.ChatRef.channel("launch"))
+    r.pump()
+    r.wait(10_000)
+    let said = r.said()
+    assert said.contains("Reading the old page") && said.contains("Checking two more price pages")
+    r.wait(190_000)
+    assert r.tasks_in("launch", .Completed) == 3 && r.said().contains("Ship it from the terminal")
+}
+
+test "one channel task stops alone and the rest with all of them" {
+    let r = connected(0)?
+    r.app.switch_to(obt_model.ChatRef.channel("launch"))
+    r.app.emit(.StopTask(obt_model.ChatRef.channel("launch"), "w-copy"))
+    r.pump()
+    r.wait(500)
+    assert r.tasks_in("launch", .Cancelled) == 1 && r.tasks_in("launch", .Running) == 2
+    r.app.emit(.Interrupt(obt_model.ChatRef.channel("launch")))
+    r.pump()
+    r.wait(500)
+    assert r.tasks_in("launch", .Cancelled) == 4 && r.waiting() == 2
+}
+
+test "work left in the other channels is queued, stopped or failed" {
+    let r = connected(0)?
+    assert r.tasks_in("pricing", .Queued) == 1 && r.tasks_in("pricing", .Cancelled) == 1
+    assert r.tasks_in("incident", .Failed) == 1
+}
+
+test "the long history pages back, and an older page can fail" {
+    let r = connected(0)?
+    let c = r.app.chat_index(r.app.current) ?? 0
+    assert r.app.chats[c].entries.len() == 50 && !r.app.chats[c].older_cursor.is_empty()
+    r.key(terminal.KEY_HOME, 0)
+    r.draw()
+    r.wait(1500)
+    assert r.app.chats[c].entries.len() == 100
+
+    r.type_line("/olderfail")
+    r.wait(1000)
+    r.key(terminal.KEY_HOME, 0)
+    r.draw()
+    r.wait(2000)
+    assert r.saw("older-failed")
+}
+
+test "a reply arrives in fragments and is the same after reopening" {
+    let r = connected(0)?
+    r.type_line("how is the suite?")
+    r.wait(2600)
+    assert r.said().contains("Here is what I found") && !r.said().contains("Send `/help`")
+    r.app.switch_to(obt_model.ChatRef.main("travel"))
+    r.pump()
+    r.wait(500)
+    r.app.switch_to(obt_model.ChatRef.main("release"))
+    r.pump()
+    r.wait(12_000)
+    let said = r.said()
+    assert said.contains("Send `/help`")
+    // Once: the page and the fragments are the same message.
+    assert said.split("Here is what I found").len() == 2
+}
+
+test "a message to a busy agent waits in the queue and runs later" {
+    let r = connected(0)?
+    r.type_line("/queue")
+    r.wait(1000)
+    r.type_line("and then the notes")
+    r.wait(1000)
+    let c = r.app.chat_index(r.app.current) ?? 0
+    assert r.app.chats[c].queue.len() == 1
+    r.wait(45_000)
+    assert r.app.chats[c].queue.len() == 0 && r.said().contains("and then the notes")
+}
+
+test "questions cover one choice, several, free text and a secret that is not echoed" {
+    let r = connected(0)?
+    let before = r.waiting()
+    r.type_line("/ask")
+    r.wait(1000)
+    assert r.waiting() == before + 1
+    let secret = false
+    let multi = false
+    let free = false
+    let c = r.app.chat_index(r.app.current) ?? 0
+    for q in r.app.chats[c].cards.asks[0].query.prompt.questions {
+        if q.secret { secret = true }
+        if q.multi { multi = true }
+        if q.choices.len() == 0 { free = true }
+    }
+    assert secret && multi && free
+    let id = r.app.chats[c].cards.asks[0].request_id.clone()
+    r.app.emit(.AnswerPrompt(id, [obt_model.Answer { question_id: "password", values: ["hunter2"] }]))
+    r.pump()
+    r.wait(6000)
+    assert r.said().contains("(hidden)") && !r.said().contains("hunter2") && r.waiting() == before
+}
+
+test "approvals: short, too long for the card, several, resolved elsewhere" {
+    let r = connected(0)?
+    let before = r.waiting()
+    r.type_line("/approve")
+    r.wait(1000)
+    assert r.waiting() == before + 1 && r.text().contains("rm -rf ./build")
+
+    let long = connected(0)?
+    long.type_line("/long")
+    long.wait(1000)
+    assert long.text().contains("PgDn")
+
+    let many = connected(0)?
+    many.type_line("/many")
+    many.wait(1500)
+    let c = many.app.chat_index(many.app.current) ?? 0
+    assert many.app.chats[c].cards.asks.len() == 3
+
+    let gone = connected(0)?
+    gone.type_line("/resolved")
+    gone.wait(1500)
+    assert gone.waiting() == before + 1
+    gone.wait(5000)
+    assert gone.saw("resolved") && gone.waiting() == before
+}
+
+test "requests come from other chats, a thread and an unlisted thread" {
+    let r = connected(0)?
+    let before = r.waiting()
+    r.type_line("/elsewhere")
+    r.wait(3000)
+    assert r.waiting() == before + 2 && r.app.card_chat() is .None
+
+    let threaded = connected(0)?
+    threaded.type_line("/thread")
+    threaded.wait(1500)
+    let found = false
+    for w in threaded.app.waiting() {
+        if w.chat == side_chat("release", "changelog") && w.thread_title == "Changelog 0.4" { found = true }
+    }
+    assert found
+
+    let unlisted = connected(0)?
+    unlisted.type_line("/unknown")
+    unlisted.wait(1500)
+    assert unlisted.app.card_chat() is .Some(k) && unlisted.app.chats[k].chat.is_unknown()
+    unlisted.wait(12_000)
+    let moved = false
+    for w in unlisted.app.waiting() {
+        if w.chat == side_chat("release", "rollback") { moved = true }
+    }
+    assert moved
+}
+
+test "an answered approval goes away and the agent goes on" {
+    let r = connected(0)?
+    r.type_line("/approve")
+    r.wait(1000)
+    let before = r.waiting()
+    let c = r.app.chat_index(r.app.current) ?? 0
+    r.app.emit(.AnswerApproval(r.app.chats[c].cards.asks[0].request_id.clone(), false))
+    r.pump()
+    r.wait(4000)
+    assert r.waiting() == before - 1 && r.said().contains("Denied")
+}
+
+test "a long reply, late messages and a second round of channel work" {
+    let r = connected(0)?
+    r.type_line("/stream")
+    r.wait(6000)
+    r.key(terminal.KEY_PAGE_UP, 0)
+    r.draw()
+    r.wait(2000)
+    let c = r.app.chat_index(r.app.current) ?? 0
+    assert !r.app.chats[c].list.is_following_tail() && r.app.chats[c].new_below
+
+    let late = connected(0)?
+    late.type_line("/burst")
+    late.wait(9000)
+    assert late.said().contains("Late message 5 of 5")
+
+    let again = connected(0)?
+    again.type_line("/work")
+    again.wait(8000)
+    assert again.tasks_in("launch", .Running) == 3 && again.tasks_in("launch", .Waiting) == 1
+    assert again.waiting() == 3
+}
+
+test "a command acts while the agent works, a message waits" {
+    let r = connected(0)?
+    r.type_line("/queue")
+    r.wait(1000)
+    r.type_line("/error")
+    r.wait(1000)
+    let c = r.app.chat_index(r.app.current) ?? 0
+    assert r.app.notice.contains("could not finish") && r.app.chats[c].queue.len() == 0
+}
+
+test "a long thread has older pages" {
+    let r = connected(0)?
+    r.app.switch_to(side_chat("release", "smoke"))
+    r.pump()
+    r.wait(500)
+    let c = r.app.chat_index(r.app.current) ?? 0
+    assert r.app.chats[c].entries.len() == 50 && !r.app.chats[c].older_cursor.is_empty()
+}
+
+test "a slow turn fails one step, a failed turn and a refused message" {
+    let r = connected(0)?
+    r.type_line("/slow")
+    r.wait(21_000)
+    let c = r.app.chat_index(r.app.current) ?? 0
+    let failed = false
+    for s in r.app.chats[c].steps {
+        if !s.error.is_empty() { failed = true }
+    }
+    assert failed && r.app.working(r.app.current)
+    r.app.emit(.Interrupt(r.app.current.clone()))
+    r.pump()
+    r.wait(1000)
+    assert r.saw("turn interrupted") && !r.app.working(r.app.current)
+
+    r.type_line("/failturn")
+    r.wait(4000)
+    assert r.saw("turn failed")
+
+    r.type_line("/notsent")
+    r.wait(1000)
+    assert r.saw("send-failed") && r.app.chats[c].draft.text() == "/notsent"
+}
+
+test "errors, a dropped line, staying offline and coming back" {
+    let r = connected(0)?
+    r.type_line("/error")
+    r.wait(1000)
+    assert r.app.notice.contains("could not finish")
+
+    r.type_line("/drop")
+    r.wait(1000)
+    assert r.app.link == .Offline
+    r.wait(8000)
+    assert r.app.link == .Online && r.app.agents.len() == 22 && r.waiting() == 3
+
+    r.type_line("/offline")
+    r.wait(30_000)
+    assert r.app.link == .Offline
+    r.app.emit(.Reconnect)
+    r.pump()
+    r.wait(2000)
+    assert r.app.link == .Online
+}
+
+test "folder changes: refused for the locked folder, carried out elsewhere, rights taken away" {
+    let r = connected(0)?
+    r.app.emit(.PlaceChat(obt_model.ChatRef.main("travel"), "f-legal", ""))
+    r.pump()
+    r.wait(1000)
+    assert r.saw("refused place") && r.app.notice.contains("cannot change folders")
+
+    r.app.emit(.PlaceChat(obt_model.ChatRef.main("travel"), "f-product", ""))
+    r.app.emit(.CreateFolder("Errands", ""))
+    r.pump()
+    r.wait(1000)
+    let placed = false
+    for p in r.app.folders.placed {
+        if p.chat_id == "travel" && p.folder_id == "f-product" { placed = true }
+    }
+    assert placed && r.app.folders.folders.len() == 6 && r.app.folders.unfiled_at == 5
+
+    r.app.emit(.SetPins(obt_model.PinSet { top: [], in_folder: [] }))
+    r.pump()
+    r.type_line("/readonly")
+    r.wait(1500)
+    assert r.app.pins.top.len() == 0 && !r.app.features.edit_folders && !r.app.features.pins
+
+    r.type_line("/refuse")
+    r.wait(1500)
+    assert r.app.notice.contains("cannot change folders")
+}
+
+test "threads are in every state, with an archive in pages" {
+    let r = connected(0)?
+    assert r.thread("release", "flaky") is .Some(flaky) && flaky.state == .Running
+    assert r.thread("release", "deps") is .Some(deps) && deps.state == .Queued && deps.hold == "task-limit"
+    assert r.thread("release", "load") is .Some(load) && load.outcome == .Failed
+    assert r.thread("release", "hotfix") is .Some(hotfix) && hotfix.outcome == .Interrupted
+    assert r.thread("release", "rollback") is .Some(rollback) && rollback.unread == 3
+
+    let owner = obt_model.ChatRef.main("release")
+    r.app.emit(.LoadArchived(owner.clone(), "", ""))
+    r.pump()
+    r.wait(500)
+    assert r.saw("archived 20 true")
+    r.app.emit(.LoadArchived(owner.clone(), "", "th-old-39"))
+    r.pump()
+    r.wait(500)
+    assert r.saw("archived 5 false")
+
+    r.app.emit(.RestoreThread(side_chat("release", "old-0")))
+    r.app.emit(.ArchiveThread(side_chat("release", "smoke")))
+    r.app.emit(.ArchiveThread(side_chat("release", "changelog")))
+    r.app.emit(.RenameThread(side_chat("release", "rollback"), "deny"))
+    r.app.emit(.RenameThread(side_chat("release", "load"), "Load test, staging"))
+    r.pump()
+    r.wait(1000)
+    assert r.thread("release", "old-0").is_some() && r.thread("release", "smoke").is_none()
+    assert r.saw("thread-failed Stop the thread first.") && r.saw("thread-failed The name is already taken.")
+    assert r.thread("release", "load") is .Some(renamed) && renamed.title == "Load test, staging"
+}
+
+test "opening a channel or a thread shows what was said there" {
+    let r = connected(0)?
+    r.app.switch_to(side_chat("release", "flaky"))
+    r.pump()
+    r.wait(500)
+    assert r.said().contains("Deploy fails every third run") && r.text().contains("rm -rf ./build")
+    r.app.switch_to(obt_model.ChatRef.channel("pricing"))
+    r.pump()
+    r.wait(500)
+    assert r.said().contains("12 EUR")
+    r.app.switch_to(obt_model.ChatRef.main("travel"))
+    r.pump()
+    r.wait(500)
+    assert r.said() == "" && r.text().contains("No messages yet")
+}
+
+test "a new thread is started once and gets a reply" {
+    let r = connected(0)?
+    let _ = r.app.new_thread()
+    r.pump()
+    r.type_line("Check the certificates")
+    r.wait(15_000)
+    assert r.saw("thread-started") && !r.app.current.is_draft()
+    assert r.said().contains("Check the certificates") && r.said().contains("Here is what I found")
+    let n: u64 = 0
+    for c in r.app.chats {
+        if c.chat == r.app.current { n += 1 }
+    }
+    assert n == 1
+    assert r.thread("release", r.app.current.thread_id) is .Some(t) && t.title.starts_with("About: Check")
+}
+
+test "the slow server takes long and has no threads, channels or folders" {
+    let r = Run.new()?
+    r.sign_in()
+    r.key(terminal.KEY_DOWN, 0)
+    r.key(terminal.KEY_ENTER, 0)
+    r.wait(12_000)
+    assert r.app.link == .Connecting && r.app.agents.len() == 0
+    r.wait(3000)
+    assert r.app.link == .Online && r.app.agents.len() == 0
+    r.wait(2500)
+    assert r.app.agents.len() == 3 && !r.app.features.threads && !r.app.features.channels && !r.app.features.folders
+    assert r.text().contains("Loading")
+    r.wait(6000)
+    assert !r.said().is_empty()
+    r.type_line("/work")
+    r.wait(6000)
+    assert r.said().contains("vps-frankfurt")
+}
+
+test "the offline server stays offline and keeps trying" {
+    let r = connected(2)?
+    assert r.app.link == .Offline && r.app.agents.len() == 0
+    r.app.emit(.Reconnect)
+    r.pump()
+    r.wait(500)
+    assert r.app.link == .Connecting
+    r.wait(2000)
+    assert r.app.link == .Offline
+    r.wait(32_000)
+    assert r.app.link == .Offline
+}
+
+test "no agents, no servers, an ended session and a newer version" {
+    let r = connected(0)?
+    r.type_line("/noagents")
+    r.wait(1000)
+    assert r.app.agents.len() == 0 && r.app.channels.len() == 0
+    r.wait(8000)
+    assert r.app.agents.len() == 22
+
+    r.type_line("/noservers")
+    r.wait(1000)
+    assert r.app.screen == .Servers && r.app.servers.len() == 0
+    r.wait(8000)
+    assert r.app.servers.len() == 3
+
+    let expired = connected(0)?
+    expired.type_line("/expire")
+    expired.wait(1500)
+    assert expired.app.screen == .Email
+
+    let old = connected(0)?
+    old.type_line("/fatal")
+    old.wait(1500)
+    assert old.app.screen == .Dead
+}
+
+test "every screen draws at each size" {
+    let sizes: [(u16, u16); 4] = [(160, 50), (100, 30), (80, 24), (60, 15)]
+    for i in 0..4u64 {
+        let (cols, rows) = sizes[i]
+        let r = Run.new()?
+        r.screen = tui.TestApp<u8>.new(cols, rows)
+        r.sign_in()
+        assert r.text().contains("vps-frankfurt")
+        r.key(terminal.KEY_ENTER, 0)
+        r.wait(8000)
+        assert r.text().contains("Demo guide") || r.text().contains("/help") || r.text().contains("/fatal")
+        r.app.switch_to(obt_model.ChatRef.channel("launch"))
+        r.pump()
+        r.wait(500)
+        assert r.text().contains("Approval")
+    }
+}
