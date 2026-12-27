@@ -1,0 +1,358 @@
+namespace obt_ui
+
+// Whole ways through the program, across its parts: by mouse alone and by keyboard alone.
+
+/// Clicks the first cell of `needle` on the frame drawn now.
+priv fn hit_on(mut t: tui.TestApp<u8>, mut app: App, needle: str) {
+    let at = spot(draw(mut t, mut app), needle)
+    app.set_now(app.now_ms + 1000)
+    let _ = hand(mut app, terminal.MOUSE_PRESS, at)
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
+}
+
+/// Like `hit_on`, in the row that also contains `beside`.
+priv fn click_beside(mut t: tui.TestApp<u8>, mut app: App, beside: str, needle: str) {
+    let s = draw(mut t, mut app)
+    let y = row_of(s, beside)
+    let at = spot(screen_row(s, y), needle)
+    app.set_now(app.now_ms + 1000)
+    let _ = hand(mut app, terminal.MOUSE_PRESS, (at.0, y.to_u32()))
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (at.0, y.to_u32()))
+}
+
+priv fn right_click(mut t: tui.TestApp<u8>, mut app: App, needle: str) {
+    let at = spot(draw(mut t, mut app), needle)
+    for kind in [terminal.MOUSE_PRESS, terminal.MOUSE_RELEASE] {
+        let _ = app.on_event(terminal.Event.Mouse { kind, button: 2, col: at.0, row: at.1, mods: 0 }, b"")
+    }
+}
+
+/// Two servers; the first has a channel of six with a thread and nothing on screen is a request.
+priv fn two_places() -> App {
+    let app = crew()
+    app.apply(.Servers([server("s1", "home", .Online), server("s2", "office", .Online)]))
+    app.apply(.Supports(tree_features()))
+    app.apply(.Threads(crew_room(), [tree_thread_of("banner-sizes", "Banner sizes", .Idle, 0)]))
+    app.switch_to(on("flash"))
+    let _ = app.take_commands()
+    app
+}
+
+priv fn office(mut app: App) {
+    app.apply(.Online("office"))
+    app.apply(.Supports(tree_features()))
+    app.apply(.Agents([agent("o1", "Office Clerk")]))
+}
+
+priv fn home_again(mut app: App) {
+    app.apply(.Online("home"))
+    app.apply(.Supports(tree_features()))
+    app.apply(.Agents([crew_member("copy", "Copy Helper Sonnet", "writer"), crew_member("flash", "Copy Helper Flash", "writer"), crew_member("scout", "Market Scout Flash", "research")]))
+    app.apply(crew_channel("copy", ["copy", "flash", "scout"]))
+    app.apply(.Threads(crew_room(), [tree_thread_of("banner-sizes", "Banner sizes", .Idle, 0)]))
+}
+
+test "by mouse: a channel, a mention, sending, its thread, another server and back" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = two_places()
+    hit_on(mut t, mut app, "# Launch room")
+    assert app.current == crew_room() && has(sent_commands(mut app), "open c1")
+    hit_on(mut t, mut app, "› Message Launch room")
+    type_text(mut app, "@mar")
+    click_beside(mut t, mut app, "research", "research")
+    type_text(mut app, "check the prices")
+    assert draw(mut t, mut app).contains("› @Market Scout Flash check the prices")
+    press(mut app, terminal.KEY_ENTER)
+    let sent = sent_commands(mut app)
+    assert has(sent, "send c1 [") && has(sent, "Market Scout Flash](agent:scout) check the prices]")
+    let s = draw(mut t, mut app)
+    assert s.contains("@Market Scout Flash check the prices") && !s.contains("agent:scout")
+
+    // The thread through the header, a draft in it.
+    hit_on(mut t, mut app, "Main ▾")
+    hit_on(mut t, mut app, "/ Banner sizes")
+    assert where_of(app.current) == "c1/banner-sizes"
+    assert has(sent_commands(mut app), "open c1/banner-sizes")
+    type_text(mut app, "half a thought")
+
+    // Another server by its name in the header.
+    hit_on(mut t, mut app, "home ▾")
+    hit_on(mut t, mut app, "office")
+    assert app.server_name == "office" && has(sent_commands(mut app), "server s2")
+    let there = draw(mut t, mut app)
+    assert there.contains("◌ connecting…") && !there.contains("half a thought") && !there.contains("Launch room")
+    office(mut app)
+    assert app.current == on("o1") && draw(mut t, mut app).contains("Message Office Clerk")
+
+    hit_on(mut t, mut app, "office ▾")
+    click_beside(mut t, mut app, "home", "home")
+    home_again(mut app)
+    assert where_of(app.current) == "c1/banner-sizes"
+    assert draw(mut t, mut app).contains("› half a thought")
+}
+
+test "by keyboard: a channel, a mention, sending, its thread, another server and back" {
+    for size in sizes() {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = two_places()
+        let _ = draw(mut t, mut app)
+        let _ = ctrl(mut app, 'l')
+        type_text(mut app, "launch")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.current == crew_room() && app.panel != .Palette
+        let _ = draw(mut t, mut app)
+        type_text(mut app, "@mar")
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_ENTER)
+        type_text(mut app, "check the prices")
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "](agent:scout) check the prices]")
+
+        let _ = ctrl(mut app, 'p')
+        type_text(mut app, "banner sizes")
+        press(mut app, terminal.KEY_ENTER)
+        assert where_of(app.current) == "c1/banner-sizes"
+        type_text(mut app, "half a thought")
+
+        let _ = ctrl(mut app, 'g')
+        type_text(mut app, "office")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.server_name == "office"
+        office(mut app)
+        let _ = ctrl(mut app, 'g')
+        type_text(mut app, "home")
+        press(mut app, terminal.KEY_ENTER)
+        home_again(mut app)
+        assert where_of(app.current) == "c1/banner-sizes"
+        assert draw(mut t, mut app).contains("half a thought")
+    }
+}
+
+test "by mouse on a narrow screen: the list opens over the conversation and goes away" {
+    for size in [Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = two_places()
+        hit_on(mut t, mut app, "≡")
+        let list = draw(mut t, mut app)
+        assert list.contains("Banner Maker Sonnet") && !list.contains("› Message")
+        hit_on(mut t, mut app, "Banner Maker Sonnet")
+        assert app.current == on("banner") && app.panel == .None
+        assert draw(mut t, mut app).contains("› Message Banner Maker Sonnet")
+        hit_on(mut t, mut app, "≡")
+        hit_on(mut t, mut app, "Esc close")
+        assert app.panel == .None
+    }
+}
+
+test "an approval by mouse takes two clicks apart, by keyboard one press a second after it was shown" {
+    for size in [Size { cols: 160, rows: 50 }, Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = online()
+        app.apply(approval("a1", "make release"))
+        let _ = draw(mut t, mut app)
+        app.set_now(app.now_ms + 1500)
+        let at = spot(draw(mut t, mut app), "[ Allow once")
+        for _ in 0..2u64 {
+            let _ = hand(mut app, terminal.MOUSE_PRESS, at)
+            let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
+        }
+        // A double click is not two decisions.
+        assert !has(sent_commands(mut app), "approval")
+        let armed = draw(mut t, mut app)
+        assert armed.contains("Confirm") && !armed.contains("Allow once")
+        app.set_now(app.now_ms + 500)
+        let _ = hand(mut app, terminal.MOUSE_PRESS, at)
+        let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
+        assert has(sent_commands(mut app), "approval 7 true")
+    }
+}
+
+test "holding Ctrl+Y answers nothing and a window over the card starts its time again" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(approval("a1", "make release"))
+    for i in 0..60u64 {
+        let _ = draw(mut t, mut app)
+        app.set_now(app.now_ms + 50)
+        // A terminal without key kinds sends a held key as presses.
+        let _ = ctrl(mut app, 'y')
+        let _ = app.on_event(terminal.Event.Key { code: 'y', mods: terminal.MOD_CTRL, kind: terminal.KEY_REPEAT }, b"")
+        let _ = i
+    }
+    assert !has(sent_commands(mut app), "approval")
+    app.set_now(app.now_ms + 1500)
+    let _ = draw(mut t, mut app)
+
+    // Covered by a window for a while: what is under it is not being read.
+    let _ = ctrl(mut app, 'p')
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    app.set_now(app.now_ms + 5000)
+    press(mut app, terminal.KEY_ESCAPE)
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 300)
+    let _ = ctrl(mut app, 'y')
+    assert !has(sent_commands(mut app), "approval")
+    app.set_now(app.now_ms + 1500)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 7 true")
+}
+
+/// Which part of the screen has the keys.
+priv fn focus_place(app: App) -> str {
+    if app.panel == .Agents { return "list" }
+    if app.transcript_focused() { return "talk" }
+    if app.card_chat() is .Some(k) && app.card_focused(k) { "card" } else { "message" }
+}
+
+test "Tab goes round message, question, list and conversation, and Shift+Tab back" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "hi"), msg("m2", .Assistant, "hello")], "", false))
+    type_text(mut app, "x")
+    app.apply(asked("a1", [question("q1", "Which?", false, false, [choice("one", ""), choice("two", "")])]))
+    let _ = draw(mut t, mut app)
+    assert focus_place(app) == "message"
+    for want in ["card", "list", "talk", "message"] {
+        press(mut app, terminal.KEY_TAB)
+        assert focus_place(app) == want
+        let _ = draw(mut t, mut app)
+    }
+    for want in ["talk", "list", "card", "message"] {
+        let _ = key(mut app, terminal.KEY_TAB, terminal.MOD_SHIFT)
+        assert focus_place(app) == want
+        let _ = draw(mut t, mut app)
+    }
+    // Typing in the conversation goes to the message and loses nothing.
+    let _ = key(mut app, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    type_text(mut app, "yz")
+    assert focus_place(app) == "message" && app.chats[0].draft.text() == "xyz"
+}
+
+test "Esc steps back one thing at a time" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "hi"), msg("m2", .Assistant, "hello")], "", false))
+    app.apply(.TurnStarted(on("a1"), "t1"))
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'l')
+    let _ = ctrl(mut app, 'p')
+    assert app.panel == .Palette
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .Agents
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .None && !app.armed_esc
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.armed_esc && !has(sent_commands(mut app), "interrupt")
+}
+
+test "the caret goes where the message box is clicked" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "first line")
+    let _ = ctrl(mut app, 'j')
+    type_text(mut app, "second line")
+    hit_on(mut t, mut app, "rst line")
+    type_text(mut app, "X")
+    assert app.chats[0].draft.text() == "fiXrst line\nsecond line"
+    // Also from the list, and past the end of a row.
+    let _ = ctrl(mut app, 'l')
+    press(mut app, terminal.KEY_ESCAPE)
+    let at = spot(draw(mut t, mut app), "second line")
+    let _ = hand(mut app, terminal.MOUSE_PRESS, (at.0 + 30, at.1))
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (at.0 + 30, at.1))
+    type_text(mut app, "!")
+    assert app.chats[0].draft.text() == "fiXrst line\nsecond line!"
+}
+
+test "the right button on the header offers what can be done with this chat" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = two_places()
+    right_click(mut t, mut app, "Copy Helper Flash ▾")
+    assert app.panel == .Menu
+    let s = draw(mut t, mut app)
+    assert s.contains("New thread") && s.contains("Esc close")
+    hit_on(mut t, mut app, "New thread")
+    assert app.current.is_draft() && app.panel == .None
+}
+
+test "a click on an agent of the work bar opens its chat, on Stop it stops that one" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_channel()
+    app.apply(.InputResolved(crew_room(), "\"k1\""))
+    let _ = app.take_commands()
+    click_beside(mut t, mut app, "⠋ Banner Maker Sonnet", "[ Stop ]")
+    let stopped = sent_commands(mut app)
+    assert has(stopped, "stop c1 ") && !has(stopped, "interrupt")
+    let s = draw(mut t, mut app)
+    let y = (row_of(s, "── 4 working") + 2).to_u32()
+    let _ = hand(mut app, terminal.MOUSE_PRESS, (40, y))
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (40, y))
+    assert app.current == on("scout")
+}
+
+test "work of a thread does not stand in the channel, nor in a new thread" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = mock_channel()
+    app.apply(.InputResolved(crew_room(), "\"k1\""))
+    let side = obt_model.ChatRef { kind: .Channel, owner_id: "c1", thread_id: "banner-sizes" }
+    app.apply(.ChannelTasks(side.clone(), [crew_task("x1", "banner", .Running, "2026-12-27T14:00:00Z")]))
+    assert draw(mut t, mut app).contains("4 working")
+    app.switch_to(side)
+    let there = draw(mut t, mut app)
+    assert there.contains("⠋ Banner Maker Sonnet") && !there.contains("4 working")
+    app.switch_to(crew_room())
+    let _ = app.perform(.NewThread)
+    assert app.current.is_draft()
+    let s = draw(mut t, mut app)
+    assert !s.contains("working") && !s.contains("[ Stop") && !s.contains("Esc ×2")
+}
+
+test "drafts live through a session that expired" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "keep me")
+    app.apply(.SessionExpired)
+    let s = draw(mut t, mut app)
+    assert s.contains("Email address") && s.contains("Your session ended")
+    app.apply(.Servers([server("s1", "home", .Online)]))
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    assert draw(mut t, mut app).contains("› keep me")
+}
+
+test "a hint is shown once, goes with the first action and is remembered" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = App.new("test")
+    app.apply(.StateLoaded(""))
+    app.apply(.Servers([server("s1", "home", .Online)]))
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester")]))
+    app.apply(page("a1", [], "", false))
+    assert draw(mut t, mut app).contains("Ctrl+P finds everything")
+    let _ = ctrl(mut app, 'p')
+    press(mut app, terminal.KEY_ESCAPE)
+    assert !draw(mut t, mut app).contains("Ctrl+P finds everything")
+    let content = written_at_quit(mut app)
+    let next = App.new("again")
+    next.apply(.StateLoaded(content))
+    next.apply(.Servers([server("s1", "home", .Online)]))
+    next.apply(.Online("home"))
+    next.apply(.Agents([agent("a1", "Tester")]))
+    assert !draw(mut t, mut next).contains("Ctrl+P finds everything")
+}
+
+test "every size from tiny to huge draws, with each window, and nothing sticks out" {
+    let app = mock_channel()
+    for cols in [1u16, 2u16, 20u16, 39u16, 40u16, 41u16, 61u16, 79u16, 89u16, 90u16, 119u16, 200u16] {
+        for rows in [1u16, 2u16, 9u16, 10u16, 11u16, 16u16, 40u16] {
+            let t = tui.TestApp.new<u8>(cols, rows)
+            for panel in [Panel.None, .Help, .Palette, .Queue, .Agents, .Menu, .Work] {
+                app.panel = panel
+                let s = draw(mut t, mut app)
+                for l in s.lines() { assert ui.tokens.str_width_with(l, .Unicode) <= cols.to_u64() }
+            }
+        }
+    }
+}

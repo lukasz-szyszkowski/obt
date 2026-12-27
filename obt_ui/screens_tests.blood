@@ -123,7 +123,7 @@ test "the channel of the 100x30 mock-up says who works, for how long and who wai
     assert screen_row(s, 0).contains("# Launch room ▾ › Main ▾") && screen_row(s, 0).contains("6 members   ! 1 waiting   ● online")
     assert s.contains("! Approval · Łódź [test] Bot · 1 of 1")
     assert screen_line(s, "4 working").contains("[ Stop all ]")
-    for name in ["Copy Helper Sonnet", "Market Scout Flash", "Banner Maker Sonnet"] { assert screen_line(s, "⠋ $name").contains("[ Stop ]") || s.contains("[ Stop ]") }
+    for name in ["Copy Helper Sonnet", "Market Scout Flash", "Banner Maker Sonnet"] { assert screen_line(s, "⠋ $name").contains("[ Stop ]") }
     assert s.contains("needs your approval")
     assert screen_line(s, "› Message Launch room").contains("To: lead decides")
     assert screen_row(s, 29).contains("Esc ×2 stop")
