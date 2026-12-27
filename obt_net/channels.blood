@@ -1,82 +1,1472 @@
 namespace obt_net
 
-// Channels (PROTOCOL-CHANNELS.md). Not served yet: every command is answered with a refusal.
-// engine.blood calls the functions below and nothing else.
+// Channels (PROTOCOL-CHANNELS.md). The host only signals that a channel changed, up to ten times
+// a second while an agent writes. So a signal does not fetch anything: it marks what is stale, and
+// `channel_pump` fetches it, one history read at a time and at most one a second. Only the
+// conversation on screen has its history read. engine.blood calls the `channels_*` functions and
+// `channel_chat`.
 
-const NO_CHANNELS: str = "channels are not supported yet"
+const CHANNEL_READ_GAP_MS: u64 = 1000
+const CHANNEL_LIST_GAP_MS: u64 = 2000
+const CHANNEL_RETRY_MAX_MS: u64 = 30000
+/// The host lowers a read mark to the last message it has, so this needs no read of the channel.
+const CHANNEL_ALL_READ: u64 = 9007199254740991
+const CHANNEL_TITLE_UNITS: u64 = 80
+const NO_CHANNELS: str = "this server has no channels"
+const NO_CHANNEL_THREADS: str = "this server has no channel threads"
+const CHANNEL_OFFLINE: str = "not connected to the server"
+const CHANNEL_LOST: str = "the connection was lost"
+const CHANNEL_UNSURE: str = "it is unknown whether the message arrived"
+const CHANNEL_READ_PATH: str = "/v1/channels/read"
+const CHANNEL_COMMAND_PATH: str = "/v1/channels/commands"
+const CHANNEL_THREAD_LIST_PATH: str = "/v1/channel-threads/list"
+const CHANNEL_THREAD_COMMAND_PATH: str = "/v1/channel-threads/command"
 
-/// What this part remembers of the selected server.
-@derive(Copy)
-pub struct ChannelsState {}
+/// Hosts do not announce channel threads to this protocol, so the first list request tells.
+@derive(Copy, Eq)
+enum ThreadSupport { Unknown, Yes, No }
 
-pub fn ChannelsState.new() -> ChannelsState {
-    ChannelsState {}
+/// Own messages are told apart by the member id, so history waits until it was asked for.
+@derive(Copy, Eq)
+enum MemberAsk { Unasked, Asking, Done }
+
+/// The host thread in which an agent works for a channel; prompts and approvals name it.
+struct ChannelContext {
+    agent_id: str
+    thread_id: str
+    chat: obt_model.ChatRef
 }
 
+/// A request of a command, sent at once.
+struct ChannelCall {
+    op: str
+    key: str
+    path: str
+    body: str
+}
+
+/// A message of the user until the host has it. `create` is "" once its thread exists.
+struct ChannelPost {
+    chat: obt_model.ChatRef
+    client_id: str
+    create: str
+    send: str
+    title: str
+    since_ms: u64
+}
+
+/// A message the host has; `covered` once a read that must contain it is on the way.
+struct ChannelAccepted {
+    client_id: str
+    covered: bool
+}
+
+/// A stop to send, or, with an empty `task_id`, a channel whose tasks have to be read first.
+struct ChannelStop {
+    channel_id: str
+    task_id: str
+    operation_id: str
+}
+
+struct ChannelMark {
+    chat: obt_model.ChatRef
+    operation_id: str
+}
+
+struct ChannelOlder {
+    chat: obt_model.ChatRef
+    before: u64
+}
+
+/// The newest or an older part of a conversation, as `/v1/channels/read` answers.
+struct ChannelHistory {
+    page: obt_model.Page
+    tasks: Vec<obt_model.ChannelTask>
+    message_ids: Vec<str>
+    message_sequences: Vec<u64>
+    through: u64
+}
+
+/// What this part remembers of the selected server.
+pub struct ChannelsState {
+    supported: bool
+    thread_support: ThreadSupport
+    member_id: str
+    member_ask: MemberAsk
+
+    // Channels and channel threads, and the last replies they came from.
+    channels: Vec<obt_model.Channel>
+    channel_contexts: Vec<ChannelContext>
+    threads: Vec<obt_model.Channel>
+    thread_contexts: Vec<ChannelContext>
+    gathered: Vec<obt_model.Channel>
+    gathered_contexts: Vec<ChannelContext>
+    channels_body: str
+    threads_body: str
+    gathered_body: str
+    told_channels: str
+    listed: bool
+    threads_listed: bool
+    list_stale: bool
+    list_flights: u64
+    list_sent_ms: Option<u64>
+    list_failures: u32
+    /// Channels whose threads the interface asked for, and what it was told last.
+    threads_asked: Set<str>
+    told_threads: Map<str, str>
+    archived_asked: Vec<obt_model.ChatRef>
+
+    /// The conversation on screen; an empty owner when it is not a channel.
+    open: obt_model.ChatRef
+    page_stale: bool
+    /// The newest revision signalled for `open`, and the one of the page last read.
+    page_want: u64
+    page_revision: u64
+    /// The history read in flight ("page", "older" or "stop-read"; "" for none) and its chat.
+    reading: str
+    read_chat: obt_model.ChatRef
+    read_sent_ms: Option<u64>
+    read_failures: u32
+    page_body: str
+    message_ids: Vec<str>
+    message_sequences: Vec<u64>
+    through: u64
+    tasks: Vec<obt_model.ChannelTask>
+    tasks_of: str
+    /// Conversations whose unfinished or finished tasks the interface holds, by their id.
+    shown_tasks: Map<str, obt_model.ChatRef>
+    older: Option<ChannelOlder>
+    read_through: Map<str, u64>
+
+    calls: Vec<ChannelCall>
+    posts: Vec<ChannelPost>
+    accepted: Vec<ChannelAccepted>
+    thread_calls: Map<str, obt_model.ChatRef>
+    stop_reads: Vec<ChannelStop>
+    stops: Vec<ChannelStop>
+    stopping: bool
+    marks: Vec<ChannelMark>
+    marking: bool
+    /// Requests of unknown threads the list was already fetched again for.
+    looked: Set<str>
+}
+
+pub fn ChannelsState.new() -> ChannelsState {
+    ChannelsState {
+        supported: false,
+        thread_support: .Unknown,
+        member_id: "",
+        member_ask: .Unasked,
+        channels: [],
+        channel_contexts: [],
+        threads: [],
+        thread_contexts: [],
+        gathered: [],
+        gathered_contexts: [],
+        channels_body: "",
+        threads_body: "",
+        gathered_body: "",
+        told_channels: "",
+        listed: false,
+        threads_listed: false,
+        list_stale: false,
+        list_flights: 0,
+        list_sent_ms: .None,
+        list_failures: 0u32,
+        threads_asked: Set.new(),
+        told_threads: Map.new(),
+        archived_asked: [],
+        open: obt_model.ChatRef.main(""),
+        page_stale: false,
+        page_want: 0,
+        page_revision: 0,
+        reading: "",
+        read_chat: obt_model.ChatRef.main(""),
+        read_sent_ms: .None,
+        read_failures: 0u32,
+        page_body: "",
+        message_ids: [],
+        message_sequences: [],
+        through: 0,
+        tasks: [],
+        tasks_of: "",
+        shown_tasks: Map.new(),
+        older: .None,
+        read_through: Map.new(),
+        calls: [],
+        posts: [],
+        accepted: [],
+        thread_calls: Map.new(),
+        stop_reads: [],
+        stops: [],
+        stopping: false,
+        marks: [],
+        marking: false,
+        looked: Set.new(),
+    }
+}
+
+// ---- what the engine calls ----
+
 /// Adds what the host can do, judged by its compatibility answer.
-fn Engine.channels_features(e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
-    features
+fn Engine.channels_features(mut e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
+    e.channels.supported = host_serves(compatibility, "channel-chats-v1")
+    e.channels.thread_support = .Unknown
+    let out = features
+    out.channels = e.channels.supported
+    out.channel_threads = false
+    out
 }
 
 /// The connection is ready: ask for what has to be known from the start.
-fn Engine.channels_online(mut e: Engine) fails { LinkError } {
-    e.flush_team()?
+fn Engine.channels_online(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    let now = now_ms()
+    for post in move std.mem.replace(mut e.channels.posts, []) {
+        if !e.channels.supported {
+            e.emit(obt_model.Event.SendFailed(post.client_id.clone(), NO_CHANNELS))
+        } else if now >= post.since_ms + SEND_GIVE_UP_MS {
+            e.emit(obt_model.Event.SendFailed(post.client_id.clone(), CHANNEL_UNSURE))
+        } else {
+            e.channels.posts.push(post.clone())
+            // Same operation id: the host does not carry it out twice.
+            e.channel_queue_post(post.client_id)
+        }
+    }
+    if e.channels.supported {
+        e.channels.list_stale = true
+        e.channels.list_failures = 0u32
+    } else {
+        e.channels.thread_support = .No
+        e.channel_tell_threads()
+        e.channel_answer_archived()
+    }
+    e.channel_pump(now)?
 }
 
 /// The connection dropped: replies of requests in flight never come.
-fn Engine.channels_offline(mut e: Engine) {}
+fn Engine.channels_offline(mut e: Engine) {
+    if e.channels.reading == "older" {
+        e.emit(obt_model.Event.OlderFailed(e.channels.read_chat.clone(), ""))
+    }
+    e.channels.reading = ""
+    e.channel_drop_older()
+    e.channel_flush_sent()
+    e.channels.list_flights = 0
+    e.channels.list_stale = true
+    if e.channels.member_ask == MemberAsk.Asking { e.channels.member_ask = .Unasked }
+    e.channels.thread_support = .Unknown
+    e.channels.page_stale = !e.channels.open.owner_id.is_empty()
+    e.channels.page_want = 0
+    e.channels.page_revision = 0
+    e.channels.page_body = ""
+    for call in move std.mem.replace(mut e.channels.calls, []) {
+        if call.op == "read" { let _ = e.channels.read_through.remove(call.key) }
+    }
+    for (_, chat) in e.channels.thread_calls.entries() {
+        e.emit(obt_model.Event.ThreadFailed(chat.clone(), CHANNEL_LOST))
+    }
+    e.channels.thread_calls = Map.new()
+    if e.channels.stops.len() > 0 || e.channels.stop_reads.len() > 0 {
+        e.emit(obt_model.Event.Failure("the connection was lost before the work was stopped"))
+    }
+    e.channels.stops = []
+    e.channels.stop_reads = []
+    e.channels.stopping = false
+    if e.channels.marks.len() > 0 {
+        e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "mark-read", CHANNEL_LOST))
+    }
+    e.channels.marks = []
+    e.channels.marking = false
+}
 
 /// Another server is selected, or the user signed out.
-fn Engine.channels_forget(mut e: Engine) {}
+fn Engine.channels_forget(mut e: Engine) {
+    for i in 0..e.channels.posts.len() {
+        e.emit(obt_model.Event.SendFailed(e.channels.posts[i].client_id.clone(), CHANNEL_UNSURE))
+    }
+    e.channels = ChannelsState.new()
+}
 
 /// When `channels_tick` has something to do, in milliseconds; NEVER while it has not.
 fn Engine.channels_due(e: Engine) -> u64 {
-    NEVER
+    // The engine follows an agent now: the channel has to be let go.
+    if !e.channels.open.owner_id.is_empty() && !e.open_agent.is_empty() { return 0 }
+    if e.channels.calls.len() > 0 { return 0 }
+    if !e.channels.stopping && e.channels.stops.len() > 0 { return 0 }
+    if !e.channels.marking && e.channels.marks.len() > 0 { return 0 }
+    let at = NEVER
+    if e.channel_list_waits() {
+        at = std.num.min<u64>(at, channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channels.list_failures))
+    }
+    if e.channel_read_waits() {
+        at = std.num.min<u64>(at, channel_gate(e.channels.read_sent_ms, CHANNEL_READ_GAP_MS, e.channels.read_failures))
+    }
+    at
 }
 
-fn Engine.channels_tick(mut e: Engine, now: u64) fails { LinkError } {
-    e.flush_team()?
+fn Engine.channels_tick(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    e.channel_pump(now)?
 }
 
-/// A command of the interface that `route_of` gave to this file.
-fn Engine.channels_command(mut e: Engine, command: obt_model.Command) {
+/// A command of the interface that `route_of` gave to this file. An `OpenChat` of an agent may
+/// be passed here too: it tells that no channel is on screen.
+fn Engine.channels_command(mut e: Engine, command: obt_model.Command)
+    needs { std.sys.Clock, std.sys.Random } {
     match command {
-        .LoadOlder(chat, _) => e.emit(obt_model.Event.OlderFailed(chat.clone(), NO_CHANNELS)),
-        .Send(_, _, client_id) => e.emit(obt_model.Event.SendFailed(client_id.clone(), NO_CHANNELS)),
-        .Interrupt(_) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
-        .CancelQueued(_, _) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
-        .LoadThreads(owner) => e.emit(obt_model.Event.Threads(owner.clone(), [])),
-        .LoadArchived(owner, before, _) => {
-            e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads: [], has_more: false, older: !before.is_empty() }))
+        .OpenChat(chat) => {
+            if chat.is_agent() { e.channel_leave() } else { e.channel_show(chat) }
         },
-        .StartThread(_, _, client_id) => e.emit(obt_model.Event.SendFailed(client_id.clone(), NO_CHANNELS)),
-        .RenameThread(chat, _) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
-        .ArchiveThread(chat) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
-        .RestoreThread(chat) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
-        .StopTask(_, _) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
-        .MarkAllRead(_) => e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "mark-read", "marking all as read is not supported yet")),
+        .LoadOlder(chat, cursor) => e.channel_older(chat, cursor),
+        .Send(chat, text, client_id) => e.channel_send(chat, text, client_id),
+        .StartThread(owner, text, client_id) => e.channel_start_thread(owner, text, client_id),
+        .Interrupt(chat) => e.channel_interrupt(chat),
+        .StopTask(chat, task_id) => e.channel_stop_task(chat, task_id),
+        .MarkRead(chat, message_id) => e.channel_mark_read(chat, message_id),
+        .MarkAllRead(chats) => e.channel_mark_all(chats),
+        .LoadThreads(owner) => e.channel_load_threads(owner),
+        .LoadArchived(owner, before, _) => e.channel_load_archived(owner, before),
+        .RenameThread(chat, title) => e.channel_thread_command(chat, "rename", channel_title(title)),
+        .ArchiveThread(chat) => e.channel_thread_command(chat, "archive", ""),
+        .RestoreThread(chat) => e.channel_thread_command(chat, "restore", ""),
+        .CancelQueued(_, _) => e.emit(obt_model.Event.Failure("channels have no message queue")),
         _ => (),
+    }
+    if e.phase == Phase.Online {
+        try { e.channel_pump(now_ms())? } catch { LinkError { why } => e.lost(why) }
     }
 }
 
 /// The reply to `Want.Channels`.
-fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str) fails { LinkError, std.json.Bad } {
+fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
     // A reply that is not JSON is a broken frame like any other.
-    let _ = std.json.Cursor.new(body).kind()?
-    e.flush_team()?
+    let json = std.json.Cursor.new(body)
+    let _ = json.kind()?
+    if op == "page" || op == "older" || op == "stop-read" {
+        e.channel_history_answer(op, body)?
+    } else if op == "list" {
+        e.channel_list_answer(body)?
+    } else if op == "threads" {
+        e.channel_threads_answer(key, body)?
+    } else if op == "me" {
+        let id = json.str_or("id", "")?
+        e.channels.member_ask = .Done
+        e.channels.member_id = id
+        // A page read without the id shows own messages as someone else's.
+        if !e.channels.member_id.is_empty() && !e.channels.page_body.is_empty() {
+            e.channels.page_body = ""
+            e.channels.page_stale = true
+        }
+    } else if op == "send" {
+        e.channel_sent(key)
+    } else if op == "create" {
+        e.channel_thread_created(key)
+    } else if op == "thread-cmd" {
+        let _ = e.channels.thread_calls.remove(key)
+        e.channels.list_stale = true
+    } else if op == "stop" {
+        e.channel_stop_done()
+        e.channels.list_stale = true
+        if key == channel_conversation(e.channels.open) { e.channels.page_stale = true }
+    } else if op == "mark-page" {
+        e.channel_mark_agent(key, body)?
+    } else if op == "mark-agent" {
+        e.channel_mark_done()
+        e.reads.insert(key.clone(), 0u64)
+        e.emit_agents()
+        e.schedule_agents()
+    } else if op == "mark-channel" {
+        e.channel_mark_done()
+        e.channel_show_read(key)
+        e.channels.list_stale = true
+    }
+    e.channel_pump(now_ms())?
 }
 
 fn Engine.channels_failed(mut e: Engine, op: str, key: str, why: str) {
-    e.emit(obt_model.Event.Failure(why.clone()))
+    if op == "me" {
+        // Asked again with the next list.
+        e.channels.member_ask = .Done
+    } else if op == "list" || op == "threads" {
+        e.channel_list_failed(op, why)
+    } else if op == "page" {
+        e.channels.reading = ""
+        e.channels.page_stale = true
+        if e.channels.read_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
+        e.channels.read_failures += 1
+        e.channel_flush_sent()
+    } else if op == "older" {
+        e.channels.reading = ""
+        e.emit(obt_model.Event.OlderFailed(e.channels.read_chat.clone(), why.clone()))
+    } else if op == "stop-read" {
+        e.channels.reading = ""
+        if e.channels.stop_reads.len() > 0 { let _ = e.channels.stop_reads.try_remove(0) }
+        e.emit(obt_model.Event.Failure(why.clone()))
+    } else if op == "send" || op == "create" {
+        e.channel_drop_post(key)
+        e.emit(obt_model.Event.SendFailed(key.clone(), why.clone()))
+    } else if op == "thread-cmd" {
+        if e.channels.thread_calls.remove(key) is .Some(chat) {
+            e.emit(obt_model.Event.ThreadFailed(chat.clone(), why.clone()))
+            // The interface already moved the thread: tell it the list again.
+            let _ = e.channels.told_threads.remove(chat.owner_id)
+            e.channel_tell_threads()
+        }
+        e.channels.list_stale = true
+    } else if op == "read" {
+        let _ = e.channels.read_through.remove(key)
+        e.channels.list_stale = true
+        e.emit(obt_model.Event.Failure(why.clone()))
+    } else if op == "stop" {
+        e.channel_stop_done()
+        e.channels.list_stale = true
+        e.emit(obt_model.Event.Failure(why.clone()))
+    } else if op.starts_with("mark-") {
+        if e.channels.marks.len() > 0 {
+            e.emit(obt_model.Event.Refused(e.channels.marks[0].chat.clone(), "mark-read", why.clone()))
+        }
+        e.channel_mark_done()
+    }
 }
 
 /// A host event the engine does not read itself.
-fn Engine.channels_event(mut e: Engine, kind: str, payload: str) fails { LinkError } {
-    e.flush_team()?
+fn Engine.channels_event(mut e: Engine, kind: str, payload: str) needs { std.sys.Clock } fails { LinkError } {
+    if kind != "channels-changed" || !e.channels.supported { return }
+    let json = std.json.Cursor.new(payload)
+    let (id, revision) = try {
+        (json.str_or("channelId", "")?, json.u64_or("revision", 0)?)
+    } catch {
+        std.json.Bad { .. } => ("", 0u64),
+    }
+    // Read markers move without a new revision, so the list is fetched for every signal.
+    e.channels.list_stale = true
+    if !e.channels.open.owner_id.is_empty() && id == channel_conversation(e.channels.open) {
+        if revision == 0 {
+            e.channels.page_stale = true
+        } else {
+            e.channels.page_want = std.num.max<u64>(e.channels.page_want, revision)
+        }
+    }
+    e.channel_pump(now_ms())?
 }
 
 /// The channel chat of a request that names an agent's execution thread of a channel; otherwise
 /// `chat` itself.
 fn Engine.channel_chat(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
+    if !chat.is_agent() || !chat.is_unknown() { return chat.clone() }
+    // A list without channel threads files their contexts under the parent, so threads go first.
+    for c in e.channels.thread_contexts {
+        if chat == obt_model.ChatRef.unknown(obt_model.ChatRef.main(c.agent_id), c.thread_id) { return c.chat.clone() }
+    }
+    for c in e.channels.channel_contexts {
+        if chat == obt_model.ChatRef.unknown(obt_model.ChatRef.main(c.agent_id), c.thread_id) { return c.chat.clone() }
+    }
     chat.clone()
+}
+
+// ---- the scheduler ----
+
+fn channel_gate(sent: Option<u64>, gap: u64, failures: u32) -> u64 {
+    let .Some(at) = sent else { return 0 }
+    at + std.num.min<u64>(gap << std.num.min<u64>(failures.to_u64(), 5), CHANNEL_RETRY_MAX_MS)
+}
+
+priv fn Engine.channel_list_waits(e: Engine) -> bool {
+    e.channels.supported && e.channels.list_stale && e.channels.list_flights == 0
+}
+
+priv fn Engine.channel_history_wanted(e: Engine) -> bool {
+    if e.channels.open.owner_id.is_empty() || !e.open_agent.is_empty() { return false }
+    // A channel that is gone would be asked for again and again.
+    if e.channels.read_failures > 0u32 && e.channels.listed
+        && e.channel_entry(channel_conversation(e.channels.open)).is_none() {
+        return false
+    }
+    e.channels.page_stale || e.channels.page_want > e.channels.page_revision
+}
+
+priv fn Engine.channel_read_waits(e: Engine) -> bool {
+    e.channels.supported && e.channels.reading.is_empty() && e.channels.member_ask == MemberAsk.Done
+        && (e.channels.stop_reads.len() > 0 || e.channels.older.is_some() || e.channel_history_wanted())
+}
+
+/// Sends everything that may be sent now.
+priv fn Engine.channel_pump(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    if !e.channels.open.owner_id.is_empty() && !e.open_agent.is_empty() { e.channel_leave() }
+    if e.phase != Phase.Online { return }
+    for call in move std.mem.replace(mut e.channels.calls, []) {
+        e.request(Want.Channels { op: call.op.clone(), key: call.key.clone() }, Verb.Post, call.path, call.body)?
+    }
+    if !e.channels.stopping && e.channels.stops.len() > 0 { e.channel_send_stop()? }
+    if !e.channels.marking && e.channels.marks.len() > 0 { e.channel_send_mark()? }
+    if e.channels.supported {
+        e.channel_look_up_asks()
+        if e.channel_list_waits()
+            && now >= channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channels.list_failures) {
+            e.channel_fetch_list(now)?
+        }
+        if e.channel_read_waits()
+            && now >= channel_gate(e.channels.read_sent_ms, CHANNEL_READ_GAP_MS, e.channels.read_failures) {
+            e.channel_fetch_history(now)?
+        }
+    }
+    e.flush_team()?
+}
+
+/// A request of a thread not known yet may belong to a channel: its list names the threads.
+priv fn Engine.channel_look_up_asks(mut e: Engine) {
+    if e.prompts.len() > 0 {
+        for (id, prompt) in e.prompts.entries() {
+            if prompt.chat.is_unknown() && e.channels.looked.insert(id.clone()) { e.channels.list_stale = true }
+        }
+    }
+    if e.approvals.len() > 0 {
+        for (id, approval) in e.approvals.entries() {
+            if approval.chat.is_unknown() && e.channels.looked.insert(id.clone()) { e.channels.list_stale = true }
+        }
+    }
+}
+
+priv fn Engine.channel_fetch_list(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    if e.channels.member_id.is_empty() && e.channels.member_ask != MemberAsk.Asking {
+        e.channels.member_ask = .Asking
+        e.request(Want.Channels { op: "me", key: "" }, Verb.Get, "/v1/me", "")?
+    }
+    e.channels.list_stale = false
+    e.channels.list_sent_ms = .Some(now)
+    e.channels.list_flights = 1
+    e.request(Want.Channels { op: "list", key: "" }, Verb.Get, "/v1/channels", "")?
+    if e.channels.thread_support != ThreadSupport.No {
+        e.channels.list_flights += 1
+        e.channels.gathered = []
+        e.channels.gathered_contexts = []
+        e.channels.gathered_body = ""
+        e.request(Want.Channels { op: "threads", key: "" }, Verb.Post, CHANNEL_THREAD_LIST_PATH, "{}")?
+    }
+}
+
+priv fn Engine.channel_fetch_history(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    let op = "page"
+    let chat = e.channels.open.clone()
+    let channel_id = channel_conversation(chat)
+    let before: Option<u64> = .None
+    if e.channels.stop_reads.len() > 0 {
+        op = "stop-read"
+        channel_id = e.channels.stop_reads[0].channel_id.clone()
+        chat = obt_model.ChatRef.channel(channel_id)
+    } else if std.mem.replace(mut e.channels.older, .None) is .Some(older) {
+        op = "older"
+        chat = older.chat.clone()
+        channel_id = channel_conversation(chat)
+        before = .Some(older.before)
+    } else {
+        e.channels.page_stale = false
+        e.channels.page_want = 0
+        for i in 0..e.channels.accepted.len() { e.channels.accepted[i].covered = true }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("channelId", channel_id)
+    if before is .Some(sequence) { w.field_u64("beforeSequence", sequence) }
+    w.end_object()
+    e.channels.reading = op.clone()
+    e.channels.read_chat = chat
+    e.channels.read_sent_ms = .Some(now)
+    e.request(Want.Channels { op, key: channel_id }, Verb.Post, CHANNEL_READ_PATH, w.finish())?
+}
+
+// ---- the conversation on screen ----
+
+/// The id the host knows the conversation by: a channel thread is a channel of its own.
+fn channel_conversation(chat: obt_model.ChatRef) -> str {
+    if chat.is_main() || chat.is_unknown() || chat.is_draft() { chat.owner_id.clone() } else { chat.thread_id.clone() }
+}
+
+priv fn Engine.channel_show(mut e: Engine, chat: obt_model.ChatRef) {
+    if chat == e.channels.open {
+        // The interface may have dropped what it had.
+        e.channels.page_body = ""
+        if !(e.channels.reading == "page" && e.channels.read_chat == chat) { e.channels.page_stale = true }
+        return
+    }
+    e.channel_leave()
+    // The interface files tasks under the channel, so a channel and its threads share a place.
+    let conversation = channel_conversation(chat)
+    for (id, shown) in e.channels.shown_tasks.entries() {
+        if id != conversation && shown.same_owner(chat) {
+            let _ = e.channels.shown_tasks.remove(id)
+            e.emit(obt_model.Event.ChannelTasks(chat.clone(), []))
+        }
+    }
+    e.channels.open = chat.clone()
+    e.channels.page_stale = true
+    e.channels.page_want = 0
+    e.channels.page_revision = 0
+    e.channels.read_failures = 0u32
+}
+
+priv fn Engine.channel_leave(mut e: Engine) {
+    if e.channels.open.owner_id.is_empty() { return }
+    e.channel_drop_older()
+    e.channel_flush_sent()
+    e.channels.open = obt_model.ChatRef.main("")
+    e.channels.page_stale = false
+    e.channels.page_body = ""
+    e.channels.message_ids = []
+    e.channels.message_sequences = []
+}
+
+/// An older page that was not asked for yet will not be; the interface may ask again.
+priv fn Engine.channel_drop_older(mut e: Engine) {
+    if std.mem.replace(mut e.channels.older, .None) is .Some(older) {
+        e.emit(obt_model.Event.OlderFailed(older.chat.clone(), ""))
+    }
+}
+
+priv fn Engine.channel_flush_sent(mut e: Engine) {
+    for message in move std.mem.replace(mut e.channels.accepted, []) {
+        e.emit(obt_model.Event.Sent(message.client_id.clone()))
+    }
+}
+
+/// `Sent` for the messages the page about to be emitted contains, so both reach one frame.
+priv fn Engine.channel_sent_with_page(mut e: Engine) {
+    for message in move std.mem.replace(mut e.channels.accepted, []) {
+        if message.covered {
+            e.emit(obt_model.Event.Sent(message.client_id.clone()))
+        } else {
+            e.channels.accepted.push(message.clone())
+        }
+    }
+}
+
+priv fn Engine.channel_older(mut e: Engine, chat: obt_model.ChatRef, cursor: str) {
+    let why = e.channel_refusal()
+    let before = std.num.parse_u64(cursor) ?? 0
+    if !why.is_empty() || before == 0 {
+        e.emit(obt_model.Event.OlderFailed(chat.clone(), if why.is_empty() { "no older messages" } else { why }))
+        return
+    }
+    if e.channels.older is .Some(waiting) && !(waiting.chat == chat) { e.channel_drop_older() }
+    e.channels.older = .Some(ChannelOlder { chat: chat.clone(), before })
+}
+
+priv fn Engine.channel_history_answer(mut e: Engine, op: str, body: str)
+    fails { LinkError, std.json.Bad } {
+    let chat = e.channels.read_chat.clone()
+    let conversation = channel_conversation(chat)
+    let on_screen = !e.channels.open.owner_id.is_empty() && chat == e.channels.open
+    // Nothing changed: the reply is the one already shown.
+    if op == "page" && on_screen && body == e.channels.page_body {
+        e.channels.reading = ""
+        e.channels.read_failures = 0u32
+        e.channel_sent_with_page()
+        return
+    }
+    let known: Vec<obt_model.ChannelTask> = if e.channels.tasks_of == conversation { e.channels.tasks.clone() } else { [] }
+    let history = decode_channel_history(body, chat, op == "older", e.channels.member_id, e.names(), known)?
+    e.channels.reading = ""
+    if op == "older" {
+        e.emit(obt_model.Event.PageLoaded(history.page.clone()))
+        return
+    }
+    if op == "stop-read" {
+        if e.channels.stop_reads.len() == 0 { return }
+        let wanted = e.channels.stop_reads[0].clone()
+        let _ = e.channels.stop_reads.try_remove(0)
+        e.channel_queue_stops(wanted.channel_id, wanted.operation_id, history.tasks)
+        return
+    }
+    e.channels.read_failures = 0u32
+    if !on_screen { return }
+    e.channels.page_revision = history.page.revision
+    e.channels.page_body = body.clone()
+    e.channels.message_ids = history.message_ids.clone()
+    e.channels.message_sequences = history.message_sequences.clone()
+    e.channels.through = history.through
+    e.channels.tasks = history.tasks.clone()
+    e.channels.tasks_of = conversation.clone()
+    if history.tasks.is_empty() {
+        let _ = e.channels.shown_tasks.remove(conversation)
+    } else {
+        e.channels.shown_tasks.insert(conversation, chat.clone())
+    }
+    e.channel_sent_with_page()
+    e.emit(obt_model.Event.ChannelTasks(chat, history.tasks.clone()))
+    e.emit(obt_model.Event.PageLoaded(history.page.clone()))
+}
+
+// ---- lists ----
+
+priv fn Engine.channel_entry(e: Engine, id: str) -> Option<obt_model.Channel> {
+    for c in e.channels.channels {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    for c in e.channels.threads {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn Engine.channel_list_answer(mut e: Engine, body: str) fails { LinkError, std.json.Bad } {
+    let channels: Vec<obt_model.Channel> = []
+    let contexts: Vec<ChannelContext> = []
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(item) {
+        channels.push(decode_channel_entry(item, false, mut contexts)?)
+    }
+    if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
+    e.channels.list_failures = 0u32
+    e.channels.listed = true
+    e.channels.channels = channels
+    e.channels.channel_contexts = contexts
+    e.channels.channels_body = body.clone()
+    e.channel_publish()
+}
+
+priv fn Engine.channel_threads_answer(mut e: Engine, after: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let json = std.json.Cursor.new(body)
+    let found: Vec<obt_model.Channel> = []
+    let contexts: Vec<ChannelContext> = []
+    if json.opt_field("threads")? is .Some(list) {
+        let walk = list
+        while walk.next_elem()? is .Some(item) {
+            found.push(decode_channel_entry(item, true, mut contexts)?)
+        }
+    }
+    let next = json.opt_str("next")? ?? ""
+    for c in move found { e.channels.gathered.push(c) }
+    for c in move contexts { e.channels.gathered_contexts.push(c) }
+    e.channels.gathered_body.push(body)
+    // The ids are sorted; a cursor that does not move would ask for ever.
+    if !next.is_empty() && next != after {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("after", next)
+        w.end_object()
+        e.request(Want.Channels { op: "threads", key: next }, Verb.Post, CHANNEL_THREAD_LIST_PATH, w.finish())?
+        return
+    }
+    if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
+    e.channels.threads = std.mem.replace(mut e.channels.gathered, [])
+    e.channels.thread_contexts = std.mem.replace(mut e.channels.gathered_contexts, [])
+    e.channels.threads_body = std.mem.replace(mut e.channels.gathered_body, "")
+    e.channels.threads_listed = true
+    if e.channels.thread_support == ThreadSupport.Unknown {
+        e.channels.thread_support = .Yes
+        let features = e.layout.features
+        features.channel_threads = true
+        e.emit(obt_model.Event.Supports(features))
+    }
+    e.channel_publish()
+    e.channel_answer_archived()
+}
+
+priv fn Engine.channel_list_failed(mut e: Engine, op: str, why: str) {
+    if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
+    if op == "threads" && e.channels.thread_support == ThreadSupport.Unknown {
+        // A host without channel threads refuses the route.
+        e.channels.thread_support = .No
+        e.channel_tell_threads()
+        e.channel_answer_archived()
+        return
+    }
+    e.channels.list_stale = true
+    if e.channels.list_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
+    e.channels.list_failures += 1
+}
+
+/// Tells the interface what changed in the lists.
+priv fn Engine.channel_publish(mut e: Engine) {
+    let signature = "${e.channels.channels_body}\n${e.channels.threads_body}"
+    if signature != e.channels.told_channels {
+        e.channels.told_channels = signature
+        e.channel_emit_list()
+    }
+    e.channel_tell_threads()
+    // The tasks of a channel that is not read any more would show work for ever.
+    for (id, chat) in e.channels.shown_tasks.entries() {
+        if id == channel_conversation(e.channels.open) { continue }
+        if e.channel_entry(id) is .Some(entry) && entry.active_tasks > 0 { continue }
+        let _ = e.channels.shown_tasks.remove(id)
+        e.emit(obt_model.Event.ChannelTasks(chat.clone(), []))
+    }
+    e.place_asks()
+}
+
+priv fn Engine.channel_emit_list(mut e: Engine) {
+    let out = e.channels.channels.clone()
+    for i in 0..e.channels.threads.len() {
+        let thread = e.channels.threads[i].clone()
+        // A channel thread has the members of its channel.
+        for c in e.channels.channels {
+            if c.id == thread.parent_id {
+                thread.member_ids = c.member_ids.clone()
+                thread.lead_agent_id = c.lead_agent_id.clone()
+            }
+        }
+        out.push(thread)
+    }
+    e.emit(obt_model.Event.Channels(out))
+}
+
+/// The open or archived threads of a channel, newest first.
+priv fn Engine.channel_threads_of(e: Engine, channel_id: str, archived: bool) -> Vec<obt_model.Thread> {
+    let out: Vec<obt_model.Thread> = []
+    for t in e.channels.threads {
+        if t.parent_id != channel_id || t.archived != archived { continue }
+        out.push(channel_thread(t))
+    }
+    out.sort_by({ a, b => b.updated_at.cmp(a.updated_at) })
+    out
+}
+
+fn channel_thread(t: obt_model.Channel) -> obt_model.Thread {
+    obt_model.Thread {
+        id: t.id.clone(),
+        // Several agents work in a thread, each in a host thread of its own.
+        host_thread_id: "",
+        title: t.name.clone(),
+        state: if t.archived { obt_model.ThreadState.Archived }
+            else if t.active_tasks > 0 { obt_model.ThreadState.Running }
+            else { obt_model.ThreadState.Idle },
+        outcome: .None,
+        hold: "",
+        turn_id: "",
+        updated_at: t.updated_at.clone(),
+        unread: t.unread,
+    }
+}
+
+priv fn Engine.channel_tell_threads(mut e: Engine) {
+    if e.channels.thread_support != ThreadSupport.No && !e.channels.threads_listed { return }
+    for id in e.channels.threads_asked.items_view() {
+        let list = e.channel_threads_of(id, false)
+        let signature = "-"
+        for t in list { signature.push("\n${t.id} ${t.unread} ${t.state == obt_model.ThreadState.Running} ${t.updated_at} ${t.title}") }
+        if (e.channels.told_threads.lookup(id) ?? "") == signature { continue }
+        e.channels.told_threads.insert(id.clone(), signature)
+        e.emit(obt_model.Event.Threads(obt_model.ChatRef.channel(id), list))
+    }
+}
+
+priv fn Engine.channel_load_threads(mut e: Engine, owner: obt_model.ChatRef) {
+    if e.phase == Phase.Online && !e.channels.supported {
+        e.emit(obt_model.Event.Threads(owner.clone(), []))
+        return
+    }
+    e.channels.threads_asked.insert(owner.owner_id.clone())
+    let _ = e.channels.told_threads.remove(owner.owner_id)
+    e.channel_tell_threads()
+    e.channels.list_stale = true
+}
+
+priv fn Engine.channel_archived(mut e: Engine, owner: obt_model.ChatRef) {
+    let threads = e.channel_threads_of(owner.owner_id, true)
+    e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads, has_more: false, older: false }))
+}
+
+priv fn Engine.channel_load_archived(mut e: Engine, owner: obt_model.ChatRef, before: str) {
+    // The host lists every thread, so the first part holds them all.
+    if !before.is_empty() {
+        e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads: [], has_more: false, older: true }))
+    } else if (e.phase == Phase.Online && !e.channels.supported) || e.channels.thread_support == ThreadSupport.No
+        || e.channels.threads_listed {
+        e.channel_archived(owner)
+    } else {
+        e.channels.archived_asked.push(owner.clone())
+    }
+}
+
+priv fn Engine.channel_answer_archived(mut e: Engine) {
+    for owner in move std.mem.replace(mut e.channels.archived_asked, []) { e.channel_archived(owner) }
+}
+
+// ---- messages and threads ----
+
+/// Why a command cannot be carried out; "" when it can.
+priv fn Engine.channel_refusal(e: Engine) -> str {
+    if e.phase != Phase.Online { return CHANNEL_OFFLINE }
+    if !e.channels.supported { return NO_CHANNELS }
+    ""
+}
+
+priv fn Engine.channel_thread_refusal(e: Engine) -> str {
+    let why = e.channel_refusal()
+    if why.is_empty() && e.channels.thread_support != ThreadSupport.Yes { return NO_CHANNEL_THREADS }
+    why
+}
+
+/// None when the system gave no randomness.
+fn channel_uuid() -> Option<str> needs { std.sys.Random } {
+    try { .Some(std.Uuid.v4().text()?) } catch { std.os.Errno { .. } => .None }
+}
+
+fn channel_send_body(channel_id: str, operation_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "send")
+    w.field_str("operationId", operation_id)
+    w.field_str("channelId", channel_id)
+    w.field_str("text", text)
+    // Leading mentions in the text say who it is for.
+    w.field_null("recipientAgentId")
+    w.field_null("replyToMessageId")
+    w.key("attachmentDraftIds")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// The first words of a message, within what the host takes as a title (counted as UTF-16).
+fn channel_title(text: str) -> str {
+    let flat = ""
+    for word in text.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !flat.is_empty() { flat.push(" ") }
+        flat.push(word)
+    }
+    let end: u64 = 0
+    let units: u64 = 0
+    while end < flat.len() {
+        let lead = flat.byte(end)
+        let width: u64 = if lead < 128u8 { 1 } else if lead < 224u8 { 2 } else if lead < 240u8 { 3 } else { 4 }
+        units += if width == 4 { 2 } else { 1 }
+        if units > CHANNEL_TITLE_UNITS { break }
+        end += width
+    }
+    flat[0..end].trim().clone()
+}
+
+priv fn Engine.channel_queue_post(mut e: Engine, client_id: str) {
+    for post in e.channels.posts {
+        if post.client_id != client_id { continue }
+        let creating = !post.create.is_empty()
+        e.channels.calls.push(ChannelCall {
+            op: if creating { "create" } else { "send" },
+            key: client_id.clone(),
+            path: if creating { CHANNEL_THREAD_COMMAND_PATH } else { CHANNEL_COMMAND_PATH },
+            body: if creating { post.create.clone() } else { post.send.clone() },
+        })
+    }
+}
+
+priv fn Engine.channel_drop_post(mut e: Engine, client_id: str) {
+    for post in move std.mem.replace(mut e.channels.posts, []) {
+        if post.client_id != client_id { e.channels.posts.push(post.clone()) }
+    }
+}
+
+priv fn Engine.channel_send(mut e: Engine, chat: obt_model.ChatRef, text: str, client_id: str)
+    needs { std.sys.Clock } {
+    let why = e.channel_refusal()
+    if !why.is_empty() {
+        e.emit(obt_model.Event.SendFailed(client_id.clone(), why))
+        return
+    }
+    let send = channel_send_body(channel_conversation(chat), client_id, text)
+    e.channels.posts.push(ChannelPost { chat: chat.clone(), client_id: client_id.clone(), create: "", send, title: "", since_ms: now_ms() })
+    e.channel_queue_post(client_id)
+}
+
+priv fn Engine.channel_sent(mut e: Engine, client_id: str) {
+    let conversation = ""
+    for post in e.channels.posts {
+        if post.client_id == client_id { conversation = channel_conversation(post.chat) }
+    }
+    e.channel_drop_post(client_id)
+    e.channels.list_stale = true
+    if !e.channels.open.owner_id.is_empty() && conversation == channel_conversation(e.channels.open) {
+        // `Sent` waits for the page that has the message.
+        e.channels.accepted.push(ChannelAccepted { client_id: client_id.clone(), covered: false })
+        e.channels.page_stale = true
+    } else {
+        e.emit(obt_model.Event.Sent(client_id.clone()))
+    }
+}
+
+priv fn Engine.channel_start_thread(mut e: Engine, owner: obt_model.ChatRef, text: str, client_id: str)
+    needs { std.sys.Clock, std.sys.Random } {
+    let why = e.channel_thread_refusal()
+    let thread_id = channel_uuid() ?? ""
+    let operation_id = channel_uuid() ?? ""
+    if why.is_empty() && (thread_id.is_empty() || operation_id.is_empty()) { why = "the system gave no randomness" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.SendFailed(client_id.clone(), why))
+        return
+    }
+    let title = channel_title(text)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "create")
+    w.field_str("operationId", operation_id)
+    w.field_str("threadId", thread_id)
+    w.field_str("channelId", owner.owner_id)
+    w.field_str("title", title)
+    w.end_object()
+    e.channels.posts.push(ChannelPost {
+        chat: obt_model.ChatRef { kind: .Channel, owner_id: owner.owner_id.clone(), thread_id: thread_id.clone() },
+        client_id: client_id.clone(),
+        create: w.finish(),
+        send: channel_send_body(thread_id, client_id, text),
+        title,
+        since_ms: now_ms(),
+    })
+    e.channel_queue_post(client_id)
+}
+
+priv fn Engine.channel_thread_created(mut e: Engine, client_id: str) {
+    for i in 0..e.channels.posts.len() {
+        if e.channels.posts[i].client_id != client_id { continue }
+        e.channels.posts[i].create = ""
+        let chat = e.channels.posts[i].chat.clone()
+        let entry = obt_model.Channel {
+            id: chat.thread_id.clone(),
+            parent_id: chat.owner_id.clone(),
+            name: e.channels.posts[i].title.clone(),
+            title: "",
+            lead_agent_id: "",
+            member_ids: [],
+            archived: false,
+            unread: 0,
+            active_tasks: 0,
+            open_tasks: 0,
+            preview_author: "",
+            preview: "",
+            updated_at: "",
+            stopped_agent_ids: [],
+        }
+        e.emit(obt_model.Event.ThreadStarted(client_id.clone(), chat, channel_thread(entry)))
+        e.channels.threads.push(entry)
+        e.channels.list_stale = true
+        e.channel_queue_post(client_id)
+        return
+    }
+}
+
+priv fn Engine.channel_thread_command(mut e: Engine, chat: obt_model.ChatRef, kind: str, title: str)
+    needs { std.sys.Random } {
+    let why = e.channel_thread_refusal()
+    let operation_id = channel_uuid() ?? ""
+    if why.is_empty() && operation_id.is_empty() { why = "the system gave no randomness" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.ThreadFailed(chat.clone(), why))
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", kind)
+    w.field_str("operationId", operation_id)
+    w.field_str("threadId", channel_conversation(chat))
+    if kind == "rename" { w.field_str("title", title) }
+    w.end_object()
+    e.channels.thread_calls.insert(operation_id.clone(), chat.clone())
+    e.channels.calls.push(ChannelCall { op: "thread-cmd", key: operation_id, path: CHANNEL_THREAD_COMMAND_PATH, body: w.finish() })
+}
+
+// ---- read marks ----
+
+fn channel_read_body(channel_id: str, operation_id: str, through: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "read")
+    w.field_str("operationId", operation_id)
+    w.field_str("channelId", channel_id)
+    w.field_u64("throughSequence", through)
+    w.end_object()
+    w.finish()
+}
+
+/// Clears the counter before the host confirms it.
+priv fn Engine.channel_show_read(mut e: Engine, id: str) {
+    let changed = false
+    for i in 0..e.channels.channels.len() {
+        if e.channels.channels[i].id == id && e.channels.channels[i].unread > 0 {
+            e.channels.channels[i].unread = 0
+            changed = true
+        }
+    }
+    for i in 0..e.channels.threads.len() {
+        if e.channels.threads[i].id == id && e.channels.threads[i].unread > 0 {
+            e.channels.threads[i].unread = 0
+            changed = true
+        }
+    }
+    if !changed { return }
+    // The next reply is told again, whatever it says.
+    e.channels.told_channels = ""
+    e.channel_emit_list()
+    e.channel_tell_threads()
+}
+
+priv fn Engine.channel_mark_read(mut e: Engine, chat: obt_model.ChatRef, message_id: str)
+    needs { std.sys.Random } {
+    let conversation = channel_conversation(chat)
+    if !e.channel_refusal().is_empty() || conversation != channel_conversation(e.channels.open) { return }
+    let through: u64 = 0
+    let count = e.channels.message_ids.len()
+    for i in 0..count {
+        if e.channels.message_ids[i] != message_id { continue }
+        // Past the last message may be entries that are not shown.
+        through = if i + 1 == count { std.num.max<u64>(e.channels.through, e.channels.message_sequences[i]) }
+            else { e.channels.message_sequences[i] }
+    }
+    // Each mark brings a signal back: only a mark that moves is sent.
+    if through == 0 || through <= (e.channels.read_through.lookup(conversation) ?? 0) { return }
+    let operation_id = channel_uuid() ?? ""
+    if operation_id.is_empty() { return }
+    e.channels.read_through.insert(conversation.clone(), through)
+    e.channels.calls.push(ChannelCall {
+        op: "read",
+        key: conversation.clone(),
+        path: CHANNEL_COMMAND_PATH,
+        body: channel_read_body(conversation, operation_id, through),
+    })
+    e.channel_show_read(conversation)
+}
+
+priv fn Engine.channel_mark_all(mut e: Engine, chats: Vec<obt_model.ChatRef>) needs { std.sys.Random } {
+    if e.phase != Phase.Online {
+        e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "mark-read", CHANNEL_OFFLINE))
+        return
+    }
+    // The interface cannot have channels of a server without them: nothing is marked by halves.
+    if !e.channels.supported {
+        for chat in chats {
+            if !chat.is_agent() {
+                e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "mark-read", NO_CHANNELS))
+                return
+            }
+        }
+    }
+    for chat in chats {
+        let operation_id = if chat.is_agent() { "" } else { channel_uuid() ?? "" }
+        e.channels.marks.push(ChannelMark { chat: chat.clone(), operation_id })
+    }
+}
+
+priv fn Engine.channel_send_mark(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    let chat = e.channels.marks[0].chat.clone()
+    e.channels.marking = true
+    if chat.is_agent() {
+        let path = "/v1/agents/${path_part(chat.owner_id)}/conversation-page?limit=1"
+        e.request(Want.Channels { op: "mark-page", key: chat.owner_id.clone() }, Verb.Get, path, "")?
+    } else {
+        let id = channel_conversation(chat)
+        let body = channel_read_body(id, e.channels.marks[0].operation_id, CHANNEL_ALL_READ)
+        e.request(Want.Channels { op: "mark-channel", key: id }, Verb.Post, CHANNEL_COMMAND_PATH, body)?
+    }
+}
+
+/// The latest message of an agent is known: mark the chat through it.
+priv fn Engine.channel_mark_agent(mut e: Engine, agent_id: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let page = decode_page(body, false, e.names(), 0)?
+    let count = page.messages.len()
+    if count == 0 {
+        e.channel_mark_done()
+        return
+    }
+    let path = "/v1/agents/${path_part(agent_id)}/conversation/read"
+    let read = one_field("throughMessageId", page.messages[count - 1].id)
+    e.request(Want.Channels { op: "mark-agent", key: agent_id.clone() }, Verb.Post, path, read)?
+}
+
+priv fn Engine.channel_mark_done(mut e: Engine) {
+    if e.channels.marks.len() > 0 { let _ = e.channels.marks.try_remove(0) }
+    e.channels.marking = false
+}
+
+// ---- stopping ----
+
+fn channel_task_active(t: obt_model.ChannelTask) -> bool {
+    t.state == obt_model.TaskState.Queued || t.state == obt_model.TaskState.Running
+        || t.state == obt_model.TaskState.Waiting
+}
+
+/// The highest active parent of each active task: stopping one stops the work below it.
+fn channel_active_roots(tasks: Vec<obt_model.ChannelTask>) -> Vec<str> {
+    let out: Vec<str> = []
+    for task in tasks {
+        if !channel_task_active(task) { continue }
+        let top = task.id.clone()
+        let parent = task.parent_id.clone()
+        // Bounded: a loop of parents must not hang the client.
+        for _ in 0..tasks.len() {
+            let found = for t in tasks {
+                if t.id == parent && channel_task_active(t) {
+                    top = t.id.clone()
+                    parent = t.parent_id.clone()
+                    break true
+                }
+            } else { false }
+            if !found { break }
+        }
+        if !out.contains(top) { out.push(top) }
+    }
+    out
+}
+
+priv fn Engine.channel_queue_stop(mut e: Engine, channel_id: str, task_id: str, operation_id: str) {
+    for stop in e.channels.stops {
+        if stop.channel_id == channel_id && stop.task_id == task_id { return }
+    }
+    e.channels.stops.push(ChannelStop { channel_id: channel_id.clone(), task_id: task_id.clone(), operation_id: operation_id.clone() })
+}
+
+priv fn Engine.channel_queue_stops(mut e: Engine, channel_id: str, batch: str, tasks: Vec<obt_model.ChannelTask>) {
+    let roots = channel_active_roots(tasks)
+    if roots.is_empty() { e.emit(obt_model.Event.Failure("nothing is running in this channel")) }
+    for i in 0..roots.len() { e.channel_queue_stop(channel_id, roots[i], "${batch}-$i") }
+}
+
+priv fn Engine.channel_interrupt(mut e: Engine, chat: obt_model.ChatRef) needs { std.sys.Random } {
+    let why = e.channel_refusal()
+    let batch = channel_uuid() ?? ""
+    if why.is_empty() && batch.is_empty() { why = "the system gave no randomness" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.Failure(why))
+        return
+    }
+    // The work bar stops "the channel" also while one of its threads is on screen.
+    let target = if chat.is_main() && e.channels.open.same_owner(chat) { channel_conversation(e.channels.open) }
+        else { channel_conversation(chat) }
+    if target == e.channels.tasks_of && target == channel_conversation(e.channels.open) && !e.channels.page_body.is_empty() {
+        e.channel_queue_stops(target, batch, e.channels.tasks.clone())
+        return
+    }
+    for waiting in e.channels.stop_reads {
+        if waiting.channel_id == target { return }
+    }
+    e.channels.stop_reads.push(ChannelStop { channel_id: target, task_id: "", operation_id: batch })
+}
+
+priv fn Engine.channel_stop_task(mut e: Engine, chat: obt_model.ChatRef, task_id: str) needs { std.sys.Random } {
+    let why = e.channel_refusal()
+    let operation_id = channel_uuid() ?? ""
+    if why.is_empty() && operation_id.is_empty() { why = "the system gave no randomness" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.Failure(why))
+        return
+    }
+    // The command names the channel; a task of a thread on screen belongs to the thread.
+    let channel_id = channel_conversation(chat)
+    for t in e.channels.tasks {
+        if t.id == task_id { channel_id = e.channels.tasks_of.clone() }
+    }
+    e.channel_queue_stop(channel_id, task_id, operation_id)
+}
+
+priv fn Engine.channel_send_stop(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "stop")
+    w.field_str("operationId", e.channels.stops[0].operation_id)
+    w.field_str("channelId", e.channels.stops[0].channel_id)
+    w.field_str("taskId", e.channels.stops[0].task_id)
+    w.field_null("recipientAgentId")
+    w.end_object()
+    let id = e.channels.stops[0].channel_id.clone()
+    e.channels.stopping = true
+    e.request(Want.Channels { op: "stop", key: id }, Verb.Post, CHANNEL_COMMAND_PATH, w.finish())?
+}
+
+priv fn Engine.channel_stop_done(mut e: Engine) {
+    if e.channels.stops.len() > 0 { let _ = e.channels.stops.try_remove(0) }
+    e.channels.stopping = false
+}
+
+// ---- host JSON ----
+
+/// Whether the compatibility answer lists a capability.
+fn host_serves(compatibility: str, capability: str) -> bool {
+    try {
+        let found = false
+        if std.json.Cursor.new(compatibility).opt_field("capabilities")? is .Some(list) {
+            let walk = list
+            while walk.next_elem()? is .Some(item) {
+                if item.as_str()? == capability { found = true }
+            }
+        }
+        found
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Mention markers as people read them: `@[Name](agent:id)` becomes `@Name`.
+fn plain_mentions(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let start = try { text.find_from("@[", from)? } catch { std.NotFound { .. } => break }
+        let middle = try { text.find_from("](agent:", start + 2)? } catch { std.NotFound { .. } => break }
+        let end = try { text.find_from(")", middle + 8)? } catch { std.NotFound { .. } => break }
+        let name: view str = text[start + 2..middle]
+        if name.contains("]") || name.contains("\n") {
+            // Not one marker: keep the "@" and look further.
+            out.push(text[from..start + 1])
+            from = start + 1
+            continue
+        }
+        out.push(text[from..start])
+        out.push("@")
+        out.push(name)
+        from = end + 1
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// A channel of the list, or a channel thread; adds the execution threads it names.
+fn decode_channel_entry(c: std.json.Cursor, thread: bool, mut contexts: Vec<ChannelContext>) -> obt_model.Channel
+    fails { std.json.Bad, LinkError } {
+    let id = text_or(c, "id")?
+    let parent_id = if thread { text_or(c, "parentChannelId")? } else { "" }
+    let chat = if thread {
+        obt_model.ChatRef { kind: .Channel, owner_id: parent_id.clone(), thread_id: id.clone() }
+    } else {
+        obt_model.ChatRef.channel(id)
+    }
+    for item_json in items(c, "threads")? {
+        let item = std.json.Cursor.new(item_json)
+        contexts.push(ChannelContext { agent_id: agent_id_of(item)?, thread_id: text_or(item, "threadId")?, chat: chat.clone() })
+    }
+    let member_ids: Vec<str> = []
+    for item_json in items(c, "members")? {
+        member_ids.push(agent_id_of(std.json.Cursor.new(item_json))?)
+    }
+    let stopped: Vec<str> = []
+    for item_json in items(c, "stoppedWork")? {
+        stopped.push(agent_id_of(std.json.Cursor.new(item_json))?)
+    }
+    let preview_author = ""
+    let preview = ""
+    let updated_at = ""
+    if c.opt_field("lastMessage")? is .Some(last) {
+        preview_author = text_or(last, "authorName")?
+        preview = plain_mentions(text_or(last, "text")?)
+        updated_at = text_or(last, "at")?
+    }
+    if updated_at.is_empty() { updated_at = text_or(c, if thread { "updatedAt" } else { "createdAt" })? }
+    obt_model.Channel {
+        id,
+        parent_id,
+        name: text_or(c, if thread { "title" } else { "name" })?,
+        title: if thread { "" } else { text_or(c, "title")? },
+        lead_agent_id: text_or(c, "leadAgentId")?,
+        member_ids,
+        archived: c.bool_or("archived", false)?,
+        unread: c.u64_or("unreadCount", 0)?,
+        active_tasks: c.u64_or("activeTasks", 0)?,
+        open_tasks: c.u64_or("openTasks", 0)?,
+        preview_author,
+        preview,
+        updated_at,
+        stopped_agent_ids: stopped,
+    }
+}
+
+fn channel_task_state(state: str) -> obt_model.TaskState {
+    if state == "queued" { .Queued }
+    else if state == "running" { .Running }
+    else if state == "waiting" { .Waiting }
+    else if state == "paused" { .Paused }
+    else if state == "failed" { .Failed }
+    else if state == "cancelled" { .Cancelled }
+    else { .Completed }
+}
+
+/// `known` are the tasks already held, for the times of requests that left the page.
+fn decode_channel_history(
+    body: str,
+    chat: obt_model.ChatRef,
+    older: bool,
+    member_id: str,
+    names: Map<str, str>,
+    known: Vec<obt_model.ChannelTask>,
+) -> ChannelHistory
+    fails { std.json.Bad, LinkError } {
+    let c = std.json.Cursor.new(body)
+    let messages: Vec<obt_model.Message> = []
+    let message_ids: Vec<str> = []
+    let message_sequences: Vec<u64> = []
+    let written: Map<str, str> = Map.new()
+    for item_json in items(c, "messages")? {
+        let item = std.json.Cursor.new(item_json)
+        let id = text_or(item, "id")?
+        let content = decode_message(item.field("message")?, names)?
+        written.insert(id.clone(), content.created_at.clone())
+        if item.bool_or("superseded", false)? { continue }
+        let author = item.field("author")?
+        let kind = text_or(author, "kind")?
+        let author_id = text_or(author, "id")?
+        let own = kind == "member" && author_id == member_id && !member_id.is_empty()
+        let name = text_or(author, "name")?
+        if kind == "agent" { name = names.lookup(author_id) ?? name }
+        let sequence = item.u64_or("sequence", 0)?
+        message_ids.push(id.clone())
+        message_sequences.push(sequence)
+        messages.push(obt_model.Message {
+            id,
+            sequence,
+            turn_id: content.turn_id.clone(),
+            author: if kind == "member" { obt_model.Author.User }
+                else if kind == "agent" { obt_model.Author.Agent }
+                else { obt_model.Author.System },
+            sender_id: if own { "" } else { author_id },
+            sender: if own { "" } else { name },
+            text: plain_mentions(content.text),
+            created_at: content.created_at.clone(),
+            status: content.status,
+            item_type: content.item_type.clone(),
+            extra: content.extra.clone(),
+        })
+    }
+    let starting: Vec<str> = []
+    for item_json in items(c, "startingTaskIds")? {
+        starting.push(std.json.Cursor.new(item_json).as_str()?)
+    }
+    let tasks: Vec<obt_model.ChannelTask> = []
+    for item_json in items(c, "tasks")? {
+        let item = std.json.Cursor.new(item_json)
+        let id = text_or(item, "id")?
+        let request = text_or(item, "requestMessageId")?
+        let requested_at = written.lookup(request) ?? ""
+        if requested_at.is_empty() {
+            for t in known {
+                if t.id == id { requested_at = t.requested_at.clone() }
+            }
+        }
+        tasks.push(obt_model.ChannelTask {
+            id: id.clone(),
+            parent_id: text_or(item, "parentTaskId")?,
+            agent_id: text_or(item, "ownerAgentId")?,
+            state: channel_task_state(text_or(item, "state")?),
+            starting: starting.contains(id),
+            request_message_id: request,
+            requested_at,
+            instruction: text_or(item, "instruction")?,
+            error: text_or(item, "error")?,
+        })
+    }
+    let revision = c.field("channel")?.u64_or("revision", 0)?
+    let older_cursor = if c.opt_u64("olderCursor")? is .Some(sequence) { "$sequence" } else { "" }
+    ChannelHistory {
+        page: obt_model.Page {
+            chat: chat.clone(),
+            active_turn_id: "",
+            revision,
+            messages,
+            older_cursor,
+            older,
+            turn_age_ms: 0,
+        },
+        tasks,
+        message_ids,
+        message_sequences,
+        through: c.u64_or("throughSequence", 0)?,
+    }
 }

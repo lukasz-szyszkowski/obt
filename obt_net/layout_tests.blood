@@ -1,8 +1,195 @@
 namespace obt_net
 
-test "without folder support a change is refused" {
-    let e = Engine.new("/tmp/obt-layout")
-    e.layout_command(.CreateFolder("Work", ""))
-    let events = e.take_events()
-    assert events.len() == 1 && events[0].event is .Refused(_, what, _) && what == "create-folder"
+// Folders, pins and hidden agents, with the rig of channels_tests.blood.
+
+const FOLDERS_PATH: str = "POST /v1/sidebar-folders"
+const ACTIONS_PATH: str = "POST /v1/sidebar-folders/actions"
+
+priv fn layout_of(revision: u64, first_name: str) -> str {
+    "{\"revision\":${revision},\"sections\":[{\"id\":\"f2\",\"name\":\"Later\"},{\"id\":\"f1\",\"name\":\"${first_name}\"},{\"id\":\"f3\",\"name\":\"Inside\",\"parentId\":\"f1\"}],\"order\":[\"people\",\"f1\",\"f3\",\"unassigned\",\"f2\"],\"agentAssignments\":{\"a1\":\"f1\",\"c1\":\"f2\"},\"agentOrder\":[\"c1\",\"a1\"]}"
+}
+
+priv fn layout_changed(revision: u64, first_name: str) -> str {
+    "{\"type\":\"sidebar-folders-changed\",\"layout\":${layout_of(revision, first_name)}}"
+}
+
+priv fn layout_rig() -> Rig {
+    let r = rig_new()
+    r.replies.insert(FOLDERS_PATH.clone(), layout_of(7, "First"))
+    r.replies.insert("POST /v1/sidebar-pins",
+        r#"{"items":[{"kind":"agent","id":"a1"},{"kind":"channel","id":"c1"}],"folderItems":[{"kind":"agent","id":"a2"}],"updatedAt":null}"#)
+    r.replies.insert("POST /v1/hidden-agents", r#"{"agents":[{"agentId":"a2","hiddenAt":"2026-01-01T00:00:00.000Z"}]}"#)
+    r
+}
+
+priv fn folders_seen(r: Rig) -> Vec<obt_model.FolderLayout> {
+    let out: Vec<obt_model.FolderLayout> = []
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .Folders(layout) { out.push(layout.clone()) }
+    }
+    out
+}
+
+priv fn pins_seen(r: Rig) -> Vec<obt_model.PinSet> {
+    let out: Vec<obt_model.PinSet> = []
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .Pins(pins) { out.push(pins.clone()) }
+    }
+    out
+}
+
+priv fn agent_count(r: Rig) -> u64 {
+    let n = 0u64
+    for i in 0..r.seen.len() {
+        if r.seen[i] is .Agents(list) { n = list.len() }
+    }
+    n
+}
+
+test "folders, pins and hidden agents are read on connecting" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        let layouts = folders_seen(r)
+        assert layouts.len() == 1
+        let folders = layouts[0].folders
+        assert folders.len() == 3 && folders[0].id == "f1" && folders[1].id == "f3" && folders[2].id == "f2"
+        assert folders[1].parent_id == "f1" && layouts[0].unfiled_at == 1
+        assert layouts[0].placed.len() == 2 && layouts[0].placed[0].chat_id == "a1" && layouts[0].placed[0].folder_id == "f1"
+        assert layouts[0].order.len() == 2 && layouts[0].order[0] == "c1"
+        let pins = pins_seen(r)
+        assert pins.len() == 1 && pins[0].top.len() == 2 && pins[0].top[1] == channel_of("c1")
+        assert pins[0].in_folder.len() == 1 && pins[0].in_folder[0] == obt_model.ChatRef.main("a2")
+        assert agent_count(r) == 1
+        rig_event(mut r, r#"{"type":"hidden-agents-changed","agents":[]}"#)?
+        assert agent_count(r) == 2
+    }
+}
+
+test "an older revision is skipped" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        rig_event(mut r, layout_changed(6, "Stale"))?
+        rig_event(mut r, layout_changed(7, "Same"))?
+        assert folders_seen(r).len() == 1
+        rig_event(mut r, layout_changed(8, "Newer"))?
+        let layouts = folders_seen(r)
+        assert layouts.len() == 2 && layouts[1].folders[0].name == "Newer"
+        rig_event(mut r, r#"{"type":"sidebar-pins-changed","items":[],"updatedAt":null}"#)?
+        let pins = pins_seen(r)
+        assert pins.len() == 2 && pins[1].top.len() == 0
+    }
+}
+
+test "a change reads the folders first and then makes it" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.replies.insert(ACTIONS_PATH.clone(), layout_of(8, "Renamed"))
+        rig_command(mut r, obt_model.Command.RenameFolder("f1", "Renamed"))?
+        assert sent_to(r, FOLDERS_PATH) == 2 && sent_to(r, ACTIONS_PATH) == 1
+        assert last_body(r, ACTIONS_PATH) == r#"{"type":"rename","sectionId":"f1","name":"Renamed"}"#
+        let layouts = folders_seen(r)
+        assert layouts[layouts.len() - 1].folders[0].name == "Renamed"
+
+        r.replies.insert(FOLDERS_PATH.clone(), layout_of(8, "Renamed"))
+        rig_command(mut r, obt_model.Command.MoveFolder("f3", "", "f2"))?
+        assert last_body(r, ACTIONS_PATH) == r#"{"type":"nest","sectionId":"f3","parentId":null,"beforeSectionId":"f2"}"#
+        r.replies.insert(FOLDERS_PATH.clone(), layout_of(8, "Renamed"))
+        rig_command(mut r, obt_model.Command.DeleteFolder("f2"))?
+        assert last_body(r, ACTIONS_PATH) == r#"{"type":"delete","sectionId":"f2"}"#
+        rig_command(mut r, obt_model.Command.CreateFolder("Added", ""))?
+        assert last_body(r, ACTIONS_PATH) == r#"{"type":"create","name":"Added"}"#
+        assert count_containing(r.h.events, "Refused") == 0
+    }
+}
+
+test "a change over someone else's change is not made" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.replies.insert(FOLDERS_PATH.clone(), layout_of(9, "Theirs"))
+        rig_command(mut r, obt_model.Command.RenameFolder("f1", "Mine"))?
+        assert sent_to(r, ACTIONS_PATH) == 0
+        let n = r.h.events.len()
+        assert r.h.events[n - 2] == "Refused  rename-folder someone else changed the folders first"
+        assert r.h.events[n - 1] == "Folders 3"
+        let layouts = folders_seen(r)
+        assert layouts[layouts.len() - 1].folders[0].name == "Theirs"
+    }
+}
+
+test "a change the host refuses gives Refused and the folders as they are" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.refused.insert(ACTIONS_PATH.clone(), 400)
+        rig_command(mut r, obt_model.Command.PlaceChat(channel_of("c1"), "f1", ""))?
+        // The next turn of the loop asks for what the server has.
+        rig_advance(mut r, 0)?
+        assert last_body(r, ACTIONS_PATH) == r#"{"type":"move-agent","agentId":"c1","sectionId":"f1","beforeAgentId":null}"#
+        let n = r.h.events.len()
+        assert r.h.events[n - 2] == "Refused c1 place not allowed here" && r.h.events[n - 1] == "Folders 3"
+    }
+}
+
+test "changes wait their turn and do not refuse each other" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.held = "/v1/sidebar-folders"
+        rig_command(mut r, obt_model.Command.PlaceChat(obt_model.ChatRef.main("a1"), "f2", ""))?
+        rig_command(mut r, obt_model.Command.PlaceChat(channel_of("c1"), "f1", "a1"))?
+        assert sent_to(r, FOLDERS_PATH) == 2 && sent_to(r, ACTIONS_PATH) == 0
+        r.held = ""
+        r.replies.insert(ACTIONS_PATH.clone(), layout_of(8, "First"))
+        rig_answer(mut r, r.h.requests.len() - 1)?
+        r.replies.insert(FOLDERS_PATH.clone(), layout_of(8, "First"))
+        rig_settle(mut r)?
+        assert sent_to(r, ACTIONS_PATH) == 2 && count_containing(r.h.events, "Refused") == 0
+    }
+}
+
+test "pins are written whole, and a refusal is followed by what the host has" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.replies.insert("POST /v1/sidebar-pins/set", r#"{"items":[{"kind":"channel","id":"c1"}],"folderItems":[],"updatedAt":"2026-01-02T00:00:00.000Z"}"#)
+        rig_command(mut r, obt_model.Command.SetPins(obt_model.PinSet { top: [channel_of("c1")], in_folder: [] }))?
+        assert last_body(r, "POST /v1/sidebar-pins/set") == r#"{"items":[{"kind":"channel","id":"c1"}],"folderItems":[]}"#
+        assert pins_seen(r).len() == 2
+        r.refused.insert("POST /v1/sidebar-pins/set", 400)
+        rig_command(mut r, obt_model.Command.SetPins(obt_model.PinSet { top: [], in_folder: [] }))?
+        // The next turn of the loop asks for what the server has.
+        rig_advance(mut r, 0)?
+        let n = r.h.events.len()
+        assert r.h.events[n - 2] == "Refused  pins not allowed here" && r.h.events[n - 1] == "Pins 2"
+    }
+}
+
+test "a server without folders gets no requests and gives one list" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        r.capabilities = "[]"
+        rig_connect(mut r)?
+        assert count_containing(r.h.requests, "/v1/sidebar") == 0 && count_containing(r.h.requests, "/v1/hidden") == 0
+        assert folders_seen(r).len() == 0 && agent_count(r) == 2
+        rig_command(mut r, obt_model.Command.CreateFolder("Added", ""))?
+        rig_command(mut r, obt_model.Command.SetPins(obt_model.PinSet { top: [], in_folder: [] }))?
+        assert count(r.h.events, "Refused  create-folder this server has no folders") == 1
+        assert count(r.h.events, "Refused  pins this server has no pins") == 1
+    }
+}
+
+test "a change under way when the connection drops is reported" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = layout_rig()
+        rig_connect(mut r)?
+        r.held = "/v1/sidebar-folders/actions"
+        rig_command(mut r, obt_model.Command.CreateFolder("Added", ""))?
+        r.e.socket_failed("the connection broke", 0)
+        rig_collect(mut r)
+        assert count_containing(r.h.events, "Refused  create-folder the connection was lost") == 1
+    }
 }

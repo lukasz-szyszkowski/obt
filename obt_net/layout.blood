@@ -1,74 +1,434 @@
 namespace obt_net
 
-// Sidebar folders and private pins (PROTOCOL-CHANNELS.md, chapter 3). Not served yet: every change
-// is refused. engine.blood calls the functions below and nothing else.
+// Sidebar folders, private pins and hidden agents (PROTOCOL-CHANNELS.md, chapter 3). Folders are
+// shared by everyone on the server and their routes take no revision, so a change that touches
+// existing folders or chats first reads the layout and is given up when someone else was faster.
+// engine.blood calls the `layout_*` functions below and nothing else.
 
-const NO_LAYOUT: str = "folders and pins are not supported yet"
+const NO_FOLDERS: str = "this server has no folders"
+const NO_PINS: str = "this server has no pins"
+const LAYOUT_OFFLINE: str = "not connected to the server"
+const LAYOUT_LOST: str = "the connection was lost, the change may not have been made"
+const LAYOUT_CONFLICT: str = "someone else changed the folders first"
+const LAYOUT_PATH: str = "/v1/sidebar-folders"
+const LAYOUT_ACTIONS_PATH: str = "/v1/sidebar-folders/actions"
+const PINS_PATH: str = "/v1/sidebar-pins"
+const PINS_SET_PATH: str = "/v1/sidebar-pins/set"
+const HIDDEN_PATH: str = "/v1/hidden-agents"
 
-/// What this part remembers of the selected server.
-@derive(Copy)
-pub struct LayoutState {}
-
-pub fn LayoutState.new() -> LayoutState {
-    LayoutState {}
+/// A folder change waiting for its turn; one is in flight at a time.
+struct LayoutChange {
+    /// The word of `Event.Refused`.
+    what: str
+    chat: obt_model.ChatRef
+    /// The revision the interface showed when the user asked.
+    base: u64
+    /// It alters what is there, so it must not run over a change the user has not seen.
+    guarded: bool
+    action: str
 }
 
-/// Adds what the host can do, judged by its compatibility answer.
-fn Engine.layout_features(e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
-    features
+struct LayoutSnapshot {
+    revision: u64
+    layout: obt_model.FolderLayout
+}
+
+/// What this part remembers of the selected server.
+pub struct LayoutState {
+    /// The features as last announced; channels.blood announces them again with one more.
+    features: obt_model.Features
+    hides: bool
+    loaded: bool
+    revision: u64
+    hidden: Set<str>
+    /// The host knows pins inside folders, which may then be written back.
+    folder_pins: bool
+    changes: Vec<LayoutChange>
+    busy: bool
+    pin_writes: Vec<str>
+    reload_folders: bool
+    reload_pins: bool
+}
+
+pub fn LayoutState.new() -> LayoutState {
+    LayoutState {
+        features: obt_model.Features {
+            threads: false, rename: false, archived: false, thread_reads: false, older_pages: false,
+            channels: false, folders: false, pins: false, edit_folders: false, channel_threads: false,
+        },
+        hides: false,
+        loaded: false,
+        revision: 0,
+        hidden: Set.new(),
+        folder_pins: false,
+        changes: [],
+        busy: false,
+        pin_writes: [],
+        reload_folders: false,
+        reload_pins: false,
+    }
+}
+
+// ---- what the engine calls ----
+
+/// Adds what the host can do, judged by its compatibility answer. Called last of the three.
+fn Engine.layout_features(mut e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
+    let out = features
+    out.folders = host_serves(compatibility, "sidebar-folders-v1")
+    // The route checks no role: every member may change the folders.
+    out.edit_folders = out.folders
+    out.pins = host_serves(compatibility, "sidebar-pins-v1")
+    e.layout.hides = host_serves(compatibility, "agent-hidden-v1")
+    if !e.layout.hides { e.layout.hidden = Set.new() }
+    e.layout.features = out
+    out
 }
 
 /// The connection is ready: ask for what has to be known from the start.
-fn Engine.layout_online(mut e: Engine) fails { LinkError } {
+fn Engine.layout_online(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if e.layout.features.folders { e.layout_request("layout", LAYOUT_PATH, "{}")? }
+    if e.layout.features.pins { e.layout_request("pins", PINS_PATH, "{}")? }
+    if e.layout.hides { e.layout_request("hidden", HIDDEN_PATH, "{}")? }
     e.flush_team()?
 }
 
 /// The connection dropped: replies of requests in flight never come.
-fn Engine.layout_offline(mut e: Engine) {}
+fn Engine.layout_offline(mut e: Engine) {
+    for change in move std.mem.replace(mut e.layout.changes, []) {
+        e.emit(obt_model.Event.Refused(change.chat.clone(), change.what.clone(), LAYOUT_LOST))
+    }
+    if e.layout.pin_writes.len() > 0 {
+        e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "pins", LAYOUT_LOST))
+    }
+    e.layout.pin_writes = []
+    e.layout.busy = false
+    e.layout.reload_folders = false
+    e.layout.reload_pins = false
+    // The host may count revisions anew after a restart.
+    e.layout.loaded = false
+}
 
 /// Another server is selected, or the user signed out.
-fn Engine.layout_forget(mut e: Engine) {}
+fn Engine.layout_forget(mut e: Engine) {
+    e.layout = LayoutState.new()
+}
 
 /// When `layout_tick` has something to do, in milliseconds; NEVER while it has not.
 fn Engine.layout_due(e: Engine) -> u64 {
+    if e.layout.reload_folders || e.layout.reload_pins || e.layout.pin_writes.len() > 0 { return 0 }
+    if !e.layout.busy && e.layout.changes.len() > 0 { return 0 }
     NEVER
 }
 
-fn Engine.layout_tick(mut e: Engine, now: u64) fails { LinkError } {
-    e.flush_team()?
+fn Engine.layout_tick(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
+    e.layout_pump()?
 }
 
 /// Whether the server hides the agent from the list.
 fn Engine.layout_hidden(e: Engine, agent_id: str) -> bool {
-    false
+    e.layout.hidden.contains(agent_id)
 }
 
 /// A command of the interface that `route_of` gave to this file.
-fn Engine.layout_command(mut e: Engine, command: obt_model.Command) {
+fn Engine.layout_command(mut e: Engine, command: obt_model.Command)
+    needs { std.sys.Clock, std.sys.Random } {
     let none = obt_model.ChatRef.main("")
+    let w = std.json.Writer.new()
+    w.begin_object()
     match command {
-        .CreateFolder(_, _) => e.emit(obt_model.Event.Refused(none, "create-folder", NO_LAYOUT)),
-        .RenameFolder(_, _) => e.emit(obt_model.Event.Refused(none, "rename-folder", NO_LAYOUT)),
-        .DeleteFolder(_) => e.emit(obt_model.Event.Refused(none, "delete-folder", NO_LAYOUT)),
-        .MoveFolder(_, _, _) => e.emit(obt_model.Event.Refused(none, "move-folder", NO_LAYOUT)),
-        .PlaceChat(chat, _, _) => e.emit(obt_model.Event.Refused(chat.clone(), "place", NO_LAYOUT)),
-        .SetPins(_) => e.emit(obt_model.Event.Refused(none, "pins", NO_LAYOUT)),
+        .CreateFolder(name, parent) => {
+            w.field_str("type", "create")
+            w.field_str("name", name)
+            if !parent.is_empty() { w.field_str("parentId", parent) }
+            w.end_object()
+            e.layout_change("create-folder", none, false, w.finish())
+        },
+        .RenameFolder(id, name) => {
+            w.field_str("type", "rename")
+            w.field_str("sectionId", id)
+            w.field_str("name", name)
+            w.end_object()
+            e.layout_change("rename-folder", none, true, w.finish())
+        },
+        .DeleteFolder(id) => {
+            w.field_str("type", "delete")
+            w.field_str("sectionId", id)
+            w.end_object()
+            e.layout_change("delete-folder", none, true, w.finish())
+        },
+        .MoveFolder(id, parent, before) => {
+            w.field_str("type", "nest")
+            w.field_str("sectionId", id)
+            field_id_or_null(mut w, "parentId", parent)
+            field_id_or_null(mut w, "beforeSectionId", before)
+            w.end_object()
+            e.layout_change("move-folder", none, true, w.finish())
+        },
+        .PlaceChat(chat, folder, before) => {
+            w.field_str("type", "move-agent")
+            // The host calls every chat an agent here, channels too.
+            w.field_str("agentId", chat.owner_id)
+            field_id_or_null(mut w, "sectionId", folder)
+            field_id_or_null(mut w, "beforeAgentId", before)
+            w.end_object()
+            e.layout_change("place", chat, true, w.finish())
+        },
+        .SetPins(pins) => e.layout_set_pins(pins),
         _ => (),
+    }
+    if e.phase == Phase.Online {
+        try { e.layout_pump()? } catch { LinkError { why } => e.lost(why) }
     }
 }
 
 /// The reply to `Want.Layout`.
-fn Engine.layout_answer(mut e: Engine, op: str, key: str, body: str) fails { LinkError, std.json.Bad } {
+fn Engine.layout_answer(mut e: Engine, op: str, key: str, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
     // A reply that is not JSON is a broken frame like any other.
-    let _ = std.json.Cursor.new(body).kind()?
-    e.flush_team()?
+    let json = std.json.Cursor.new(body)
+    let _ = json.kind()?
+    if op == "layout" || op == "reload" {
+        e.layout_adopt(decode_layout(json)?, op == "reload")
+    } else if op == "check" {
+        e.layout_checked(decode_layout(json)?)?
+    } else if op == "act" {
+        e.layout_acted(decode_layout(json)?)
+    } else if op == "pins" || op == "set-pins" {
+        e.layout_adopt_pins(json)?
+    } else if op == "hidden" {
+        e.layout_adopt_hidden(json)?
+    }
+    e.layout_pump()?
 }
 
 fn Engine.layout_failed(mut e: Engine, op: str, key: str, why: str) {
-    e.emit(obt_model.Event.Failure(why.clone()))
+    if op == "check" || op == "act" {
+        if e.layout.changes.len() > 0 {
+            e.emit(obt_model.Event.Refused(e.layout.changes[0].chat.clone(), e.layout.changes[0].what.clone(), why.clone()))
+            let _ = e.layout.changes.try_remove(0)
+        }
+        e.layout.busy = false
+        e.layout.reload_folders = true
+    } else if op == "set-pins" {
+        e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "pins", why.clone()))
+        e.layout.reload_pins = true
+    } else {
+        e.emit(obt_model.Event.Failure(why.clone()))
+    }
 }
 
 /// A host event the engine does not read itself.
 fn Engine.layout_event(mut e: Engine, kind: str, payload: str) fails { LinkError } {
+    try {
+        let json = std.json.Cursor.new(payload)
+        if kind == "sidebar-folders-changed" && e.layout.features.folders {
+            e.layout_adopt(decode_layout(json.field("layout")?)?, false)
+        } else if kind == "sidebar-pins-changed" && e.layout.features.pins {
+            e.layout_adopt_pins(json)?
+        } else if kind == "hidden-agents-changed" && e.layout.hides {
+            e.layout_adopt_hidden(json)?
+        }
+    } catch {
+        // An event that cannot be read: ask for the state instead.
+        std.json.Bad { .. } => {
+            e.layout.reload_folders = e.layout.features.folders
+            e.layout.reload_pins = e.layout.features.pins
+        },
+        LinkError { why } => fail LinkError { why },
+    }
+}
+
+// ---- requests ----
+
+priv fn Engine.layout_request(mut e: Engine, op: str, path: str, body: str) needs { std.sys.Clock } fails { LinkError } {
+    e.request(Want.Layout { op: op.clone(), key: "" }, Verb.Post, path, body)?
+}
+
+priv fn Engine.layout_pump(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if e.phase != Phase.Online { return }
+    if e.layout.reload_folders {
+        e.layout.reload_folders = false
+        e.layout_request("reload", LAYOUT_PATH, "{}")?
+    }
+    for body in move std.mem.replace(mut e.layout.pin_writes, []) {
+        e.layout_request("set-pins", PINS_SET_PATH, body)?
+    }
+    if e.layout.reload_pins {
+        e.layout.reload_pins = false
+        e.layout_request("pins", PINS_PATH, "{}")?
+    }
+    if !e.layout.busy && e.layout.changes.len() > 0 {
+        e.layout.busy = true
+        if e.layout.changes[0].guarded {
+            e.layout_request("check", LAYOUT_PATH, "{}")?
+        } else {
+            e.layout_request("act", LAYOUT_ACTIONS_PATH, e.layout.changes[0].action.clone())?
+        }
+    }
     e.flush_team()?
+}
+
+// ---- folders ----
+
+priv fn Engine.layout_change(mut e: Engine, what: str, chat: obt_model.ChatRef, guarded: bool, action: str) {
+    let why = if e.phase != Phase.Online { LAYOUT_OFFLINE }
+        else if !e.layout.features.folders { NO_FOLDERS }
+        else if !e.layout.loaded { "the folders are not loaded yet" }
+        else { "" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.Refused(chat.clone(), what.clone(), why))
+        return
+    }
+    e.layout.changes.push(LayoutChange { what: what.clone(), chat: chat.clone(), base: e.layout.revision, guarded, action: action.clone() })
+}
+
+/// An older layout is skipped. `again` tells the same one once more, after a refused change.
+priv fn Engine.layout_adopt(mut e: Engine, snapshot: LayoutSnapshot, again: bool) {
+    if e.layout.loaded && (snapshot.revision < e.layout.revision || (snapshot.revision == e.layout.revision && !again)) {
+        return
+    }
+    e.layout.loaded = true
+    e.layout.revision = snapshot.revision
+    e.emit(obt_model.Event.Folders(snapshot.layout.clone()))
+}
+
+priv fn Engine.layout_checked(mut e: Engine, snapshot: LayoutSnapshot) needs { std.sys.Clock } fails { LinkError } {
+    if e.layout.changes.len() == 0 { return }
+    if snapshot.revision == e.layout.changes[0].base {
+        e.layout_adopt(snapshot, false)
+        e.layout_request("act", LAYOUT_ACTIONS_PATH, e.layout.changes[0].action.clone())?
+        return
+    }
+    // The refusal first: the interface takes its change back, then gets what is true now.
+    e.emit(obt_model.Event.Refused(e.layout.changes[0].chat.clone(), e.layout.changes[0].what.clone(), LAYOUT_CONFLICT))
+    let _ = e.layout.changes.try_remove(0)
+    e.layout.busy = false
+    e.layout_adopt(snapshot, true)
+}
+
+priv fn Engine.layout_acted(mut e: Engine, snapshot: LayoutSnapshot) {
+    if e.layout.changes.len() == 0 { return }
+    let base = e.layout.changes[0].base
+    let _ = e.layout.changes.try_remove(0)
+    e.layout.busy = false
+    // The host counts one up per change; more means someone else got in as well.
+    if snapshot.revision == base || snapshot.revision == base + 1 {
+        for i in 0..e.layout.changes.len() {
+            if e.layout.changes[i].base == base { e.layout.changes[i].base = snapshot.revision }
+        }
+    }
+    // A change without effect leaves the revision; the interface may still show it as made.
+    e.layout_adopt(snapshot, snapshot.revision == base)
+}
+
+fn field_id_or_null(mut w: std.json.Writer, key: str, id: str) {
+    if id.is_empty() { w.field_null(key) } else { w.field_str(key, id) }
+}
+
+fn layout_strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad, LinkError } {
+    let out: Vec<str> = []
+    for item_json in items(c, key)? {
+        out.push(std.json.Cursor.new(item_json).as_str()?)
+    }
+    out
+}
+
+fn decode_layout(c: std.json.Cursor) -> LayoutSnapshot fails { std.json.Bad, LinkError } {
+    let listed: Vec<obt_model.Folder> = []
+    for item_json in items(c, "sections")? {
+        let item = std.json.Cursor.new(item_json)
+        listed.push(obt_model.Folder { id: text_or(item, "id")?, name: text_or(item, "name")?, parent_id: text_or(item, "parentId")? })
+    }
+    let ids: Set<str> = Set.new()
+    for folder in listed { ids.insert(folder.id.clone()) }
+    let folders: Vec<obt_model.Folder> = []
+    let unfiled_at: u64 = 0
+    let unfiled_seen = false
+    // `order` also holds "people", which is not shown, and "unassigned", the chats in no folder.
+    for id in layout_strings(c, "order")? {
+        if id == "unassigned" { unfiled_seen = true }
+        for folder in listed {
+            if folder.id != id { continue }
+            folders.push(folder.clone())
+            if !unfiled_seen && !ids.contains(folder.parent_id) { unfiled_at += 1 }
+        }
+    }
+    for folder in listed {
+        let ordered = false
+        for f in folders {
+            if f.id == folder.id { ordered = true }
+        }
+        if !ordered { folders.push(folder.clone()) }
+    }
+    let placed: Vec<obt_model.Placement> = []
+    if c.opt_field("agentAssignments")? is .Some(assignments) {
+        let walk = assignments
+        while walk.next_field()? is .Some(field) {
+            placed.push(obt_model.Placement { chat_id: utf8(field.key_raw)?, folder_id: field.value.as_str()? })
+        }
+    }
+    LayoutSnapshot {
+        revision: c.u64_or("revision", 0)?,
+        layout: obt_model.FolderLayout { folders, unfiled_at, placed, order: layout_strings(c, "agentOrder")? },
+    }
+}
+
+// ---- pins and hidden agents ----
+
+fn pin_list(mut w: std.json.Writer, key: str, chats: Vec<obt_model.ChatRef>) {
+    w.key(key)
+    w.begin_array()
+    for chat in chats {
+        w.begin_object()
+        w.field_str("kind", if chat.is_agent() { "agent" } else { "channel" })
+        w.field_str("id", chat.owner_id)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+fn decode_pins(c: std.json.Cursor, key: str) -> Vec<obt_model.ChatRef> fails { std.json.Bad, LinkError } {
+    let out: Vec<obt_model.ChatRef> = []
+    for item_json in items(c, key)? {
+        let item = std.json.Cursor.new(item_json)
+        let kind = text_or(item, "kind")?
+        let id = text_or(item, "id")?
+        if kind == "agent" {
+            out.push(obt_model.ChatRef.main(id))
+        } else if kind == "channel" {
+            out.push(obt_model.ChatRef.channel(id))
+        }
+    }
+    out
+}
+
+priv fn Engine.layout_set_pins(mut e: Engine, pins: obt_model.PinSet) {
+    let why = if e.phase != Phase.Online { LAYOUT_OFFLINE } else if !e.layout.features.pins { NO_PINS } else { "" }
+    if !why.is_empty() {
+        e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "pins", why))
+        return
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    pin_list(mut w, "items", pins.top)
+    // Left out, the host keeps the pins inside folders as they are. A host that does not know them
+    // gets them only when there are some, so that it can refuse instead of losing them unnoticed.
+    if e.layout.folder_pins || !pins.in_folder.is_empty() { pin_list(mut w, "folderItems", pins.in_folder) }
+    w.end_object()
+    e.layout.pin_writes.push(w.finish())
+}
+
+priv fn Engine.layout_adopt_pins(mut e: Engine, c: std.json.Cursor) fails { std.json.Bad, LinkError } {
+    let pins = obt_model.PinSet { top: decode_pins(c, "items")?, in_folder: decode_pins(c, "folderItems")? }
+    if c.opt_field("folderItems")? is .Some(_) { e.layout.folder_pins = true }
+    e.emit(obt_model.Event.Pins(pins))
+}
+
+priv fn Engine.layout_adopt_hidden(mut e: Engine, c: std.json.Cursor) fails { std.json.Bad, LinkError } {
+    let hidden: Set<str> = Set.new()
+    for item_json in items(c, "agents")? {
+        hidden.insert(agent_id_of(std.json.Cursor.new(item_json))?)
+    }
+    e.layout.hidden = hidden
+    e.emit_agents()
 }
