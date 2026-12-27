@@ -156,7 +156,7 @@ test "the palette lies in the upper part, on a narrow screen over its whole widt
         assert row_of(s, "╭") < size.rows.to_u64() / 3
         assert screen_line(s, "Enter run").contains("↑↓")
         // The header stays, so that it is still known where one is.
-        assert screen_row(s, 0).contains("vps")
+        assert screen_row(s, 0).contains(" ▾") && row_of(s, "╭") >= 1
         type_text(mut app, "turn mouse")
         assert draw(mut t, mut app).contains("▌> Turn mouse off")
     }

@@ -812,7 +812,7 @@ pub fn App.palette_draw(app: App, mut screen: Vec<Line>) {
     let cols = app.layout.cols
     let width = if cols < 80 { cols } else { PALETTE_COLS }
     let rows = match app.palette.view {
-        .Find => app.find_window(width, screen.len()),
+        .Find => app.find_window(width, screen.len().saturating_sub(1)),
         .Rename => app.rename_window(std.num.min<u64>(width, 64)),
         .SignOut => app.sign_out_window(std.num.min<u64>(width, 52)),
     }

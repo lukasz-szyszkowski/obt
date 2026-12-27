@@ -822,8 +822,8 @@ pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
         body.push(field_line(app, app.menu.field.text(), app.menu.field.caret(), false, true, inner, " › "))
         typing_rows = 1
     }
-    // Borders, the rule and the line of keys around the rows.
-    let around = typing_rows + 4
+    // The header, borders, the rule and the line of keys around the rows.
+    let around = typing_rows + 5
     let room = if screen.len() > around { screen.len() - around } else { 1 }
     let from = window_start(labels.len(), room, app.menu.pick)
     let marked: u64 = std.u64.MAX

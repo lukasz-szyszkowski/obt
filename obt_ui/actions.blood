@@ -664,6 +664,8 @@ pub fn App.footer_items(app: App) -> Vec<Hint> {
         if !w.chat.same_owner(app.current) || (!w.chat.is_unknown() && w.chat != app.current) { elsewhere = true }
     }
     if elsewhere { app.hint_for(.NextWaiting, mut out) }
+    // Nothing to read here: another server may have something.
+    if app.current.owner_id.is_empty() || (app.link != .Online && app.servers.len() > 1) { app.hint_for(.Palette(.Servers), mut out) }
     if app.sidebar_width(app.layout.cols) == 0 { app.hint_for(.List, mut out) }
     if app.available(.NewThread) { app.hint_for(.NewThread, mut out) }
     if app.sidebar_width(app.layout.cols) > 0 { app.hint_for(.List, mut out) }

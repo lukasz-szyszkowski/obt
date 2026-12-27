@@ -128,7 +128,11 @@ fn App.link_rows(mut app: App, mut out: Vec<Line>, width: u64, since_ms: u64) {
         }
         return
     }
-    app.wrapped(mut out, "$server is offline. Messages load when the connection is back.", dim(), width, "  ")
+    let seen = ""
+    for s in app.servers {
+        if s.id == app.server_id && s.seen_ms > 0 && app.wall_ms > s.seen_ms + 60_000 { seen = " Last seen ${age_text(app.wall_ms - s.seen_ms)} ago." }
+    }
+    app.wrapped(mut out, "$server is offline.$seen Messages load when the connection is back.", dim(), width, "  ")
     if !app.offline_reason.is_empty() { app.wrapped(mut out, app.offline_reason, St { ink: .Danger }, width, "  ") }
     out.push(blank())
     let button = span("[ Try again  Ctrl+R ]", St { bold: true })
