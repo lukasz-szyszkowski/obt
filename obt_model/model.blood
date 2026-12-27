@@ -1,12 +1,116 @@
 namespace obt_model
 
 // Shared vocabulary of the network layer (obt_net) and the interface (obt_ui).
-// The network sends Event, the interface sends Command. Neither side knows the other's internals.
+// The network sends Incoming (an Event tagged with its server), the interface sends Command.
+// Neither side knows the other's internals.
+
+/// Prefix of the id of a thread that exists only in the interface: the host learns about it with
+/// its first message.
+pub const DRAFT_THREAD: str = "new:"
+
+/// Prefix of the id of a side thread the network knows only by the host's thread id, because it
+/// has not seen the thread in a list yet.
+pub const HOST_THREAD: str = "host:"
+
+@derive(Copy, Eq)
+pub enum ChatKind { Agent, Channel }
+
+/// One conversation of an agent or of a channel. `thread_id` is "" for its main conversation,
+/// otherwise `Thread.id` or an id with one of the two prefixes above.
+@derive(Eq)
+pub struct ChatRef {
+    pub kind: ChatKind
+    // Id of the agent or of the channel.
+    pub owner_id: str
+    pub thread_id: str
+}
+
+/// The main chat of an agent.
+pub fn ChatRef.main(agent_id: str) -> ChatRef {
+    ChatRef { kind: .Agent, owner_id: agent_id.clone(), thread_id: "" }
+}
+
+/// The main conversation of a channel.
+pub fn ChatRef.channel(channel_id: str) -> ChatRef {
+    ChatRef { kind: .Channel, owner_id: channel_id.clone(), thread_id: "" }
+}
+
+/// The main conversation of the agent or channel `c` belongs to.
+pub fn ChatRef.root(c: ChatRef) -> ChatRef {
+    ChatRef { kind: c.kind, owner_id: c.owner_id.clone(), thread_id: "" }
+}
+
+/// A side thread of `owner` known only by the id that prompts and approvals carry.
+pub fn ChatRef.unknown(owner: ChatRef, host_thread_id: str) -> ChatRef {
+    ChatRef { kind: owner.kind, owner_id: owner.owner_id.clone(), thread_id: "$HOST_THREAD$host_thread_id" }
+}
+
+pub fn ChatRef.is_agent(c: ChatRef) -> bool {
+    c.kind == ChatKind.Agent
+}
+
+pub fn ChatRef.is_main(c: ChatRef) -> bool {
+    c.thread_id.is_empty()
+}
+
+pub fn ChatRef.is_agent_main(c: ChatRef) -> bool {
+    c.is_agent() && c.is_main()
+}
+
+/// Whether the conversation, main or side, belongs to the agent `agent_id`.
+pub fn ChatRef.of_agent(c: ChatRef, agent_id: str) -> bool {
+    c.is_agent() && c.owner_id == agent_id
+}
+
+pub fn ChatRef.same_owner(c: ChatRef, other: ChatRef) -> bool {
+    c.kind == other.kind && c.owner_id == other.owner_id
+}
+
+/// Key of the agent or channel in a map; an agent and a channel never share one.
+pub fn ChatRef.owner_key(c: ChatRef) -> str {
+    if c.is_agent() { "agent:${c.owner_id}" } else { "channel:${c.owner_id}" }
+}
+
+pub fn ChatRef.is_draft(c: ChatRef) -> bool {
+    c.thread_id.starts_with(DRAFT_THREAD)
+}
+
+pub fn ChatRef.is_unknown(c: ChatRef) -> bool {
+    c.thread_id.starts_with(HOST_THREAD)
+}
+
+/// What the client knows about a server's availability. `Unknown` until it was connected to,
+/// because the account service does not report it.
+@derive(Copy, Eq)
+pub enum ServerState { Unknown, Offline, Connecting, Online }
 
 pub struct Server {
     pub id: str
     pub name: str
-    pub online: bool
+    pub state: ServerState
+    // Unread messages and requests waiting for the user, as last seen.
+    pub unread: u64
+    pub waiting: Vec<Waiting>
+    // Wall clock of the two fields above; 0 when never seen.
+    pub seen_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum WaitKind { Approval, Question }
+
+/// A question or an approval that waits for the user.
+pub struct Waiting {
+    pub request_id: str
+    pub chat: ChatRef
+    // The agent that asks. In a channel it is not the owner of `chat`.
+    pub agent_id: str
+    pub agent_name: str
+    // "" for a conversation of an agent.
+    pub channel_name: str
+    // "" for the main chat and for a thread without a known title.
+    pub thread_title: str
+    pub kind: WaitKind
+    pub since_ms: u64
 }
 
 pub struct Agent {
@@ -16,8 +120,149 @@ pub struct Agent {
     pub model: str
     pub preview: str
     pub updated_at: str
+    // A turn is running in the main chat.
     pub busy: bool
+    // Unread messages of the main chat.
     pub unread: u64
+    // Unread messages of all side threads together, also of threads not listed yet.
+    pub thread_unread: u64
+}
+
+/// `Archived` is a thread the host calls closed.
+@derive(Copy, Eq)
+pub enum ThreadState { Idle, Queued, Running, Archived }
+
+/// How the last turn of a thread ended.
+@derive(Copy, Eq)
+pub enum Outcome { None, Completed, Failed, Interrupted }
+
+/// A side thread. The host calls it a task.
+pub struct Thread {
+    // The host's task id: every request about the thread takes it.
+    pub id: str
+    // Host thread id; prompts and approvals name this one.
+    pub host_thread_id: str
+    pub title: str
+    pub state: ThreadState
+    pub outcome: Outcome
+    // Why a queued thread waits, e.g. "task-limit". Empty otherwise.
+    pub hold: str
+    // The running turn; "" when none.
+    pub turn_id: str
+    pub updated_at: str
+    pub unread: u64
+}
+
+/// What the connected server can do. Everything is false until `Supports` arrives.
+@derive(Copy, Eq)
+pub struct Features {
+    pub threads: bool
+    pub rename: bool
+    pub archived: bool
+    pub thread_reads: bool
+    // Older messages of a side thread can be fetched. The main chat always can.
+    pub older_pages: bool
+    pub channels: bool
+    // The host keeps folders of agents and channels, and private pins.
+    pub folders: bool
+    pub pins: bool
+    // This account may change the folders.
+    pub edit_folders: bool
+    pub channel_threads: bool
+}
+
+// ---- channels ----
+
+/// A channel. Its conversation is `ChatRef.channel(id)` and takes the same events and commands as
+/// an agent's: pages, older pages, `Send` (a leading "@Name" picks the agent), `MarkRead`, and
+/// `Interrupt` to stop all its work. Questions and approvals carry that chat and the asking agent.
+pub struct Channel {
+    pub id: str
+    // "" for a channel of its own; a channel thread names the channel it belongs to.
+    pub parent_id: str
+    pub name: str
+    pub title: str
+    // The coordinating agent; "" when none.
+    pub lead_agent_id: str
+    // Only agents are members; every person on the server sees the channel.
+    pub member_ids: Vec<str>
+    pub archived: bool
+    pub unread: u64
+    // Tasks being worked on, and tasks not finished yet.
+    pub active_tasks: u64
+    pub open_tasks: u64
+    // Author and text of the last message; "" when there is none.
+    pub preview_author: str
+    pub preview: str
+    // Time of the last message, or of creation.
+    pub updated_at: str
+    // Agents whose work was stopped.
+    pub stopped_agent_ids: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum TaskState { Queued, Running, Waiting, Paused, Completed, Failed, Cancelled }
+
+/// A piece of work in a channel. It has nothing to do with `Thread`.
+pub struct ChannelTask {
+    pub id: str
+    // "" for a task that a message started.
+    pub parent_id: str
+    // The agent that does it; "" before one takes it.
+    pub agent_id: str
+    pub state: TaskState
+    // The host is about to start it.
+    pub starting: bool
+    // The message that asked for it, and when it was written. The host keeps no start time of a
+    // task, so this stands for it; "" when that message is not loaded.
+    pub request_message_id: str
+    pub requested_at: str
+    pub instruction: str
+    // "" when it did not fail.
+    pub error: str
+}
+
+// ---- folders and pins ----
+
+/// A folder of the list, shared by everyone on the server. Not a directory on the host's disk.
+pub struct Folder {
+    pub id: str
+    pub name: str
+    // "" at the top level.
+    pub parent_id: str
+}
+
+/// The folder an agent or a channel is in. The host names it by id alone.
+pub struct Placement {
+    pub chat_id: str
+    pub folder_id: str
+}
+
+pub struct FolderLayout {
+    // In the host's order.
+    pub folders: Vec<Folder>
+    // How many top-level folders come before the chats that are in none.
+    pub unfiled_at: u64
+    pub placed: Vec<Placement>
+    // Ids of agents and channels in the host's order; ones not listed come last.
+    pub order: Vec<str>
+}
+
+/// Private to this account. Each entry is the main conversation of an agent or channel, in pin order.
+pub struct PinSet {
+    pub top: Vec<ChatRef>
+    // Pinned to the start of their folder.
+    pub in_folder: Vec<ChatRef>
+}
+
+/// Archived threads of an agent or channel.
+pub struct ArchivePage {
+    // Its main conversation.
+    pub owner: ChatRef
+    pub threads: Vec<Thread>
+    pub has_more: bool
+    // true: the next, older part. false: the first part.
+    pub older: bool
 }
 
 @derive(Copy, Eq)
@@ -28,8 +273,13 @@ pub enum MessageStatus { Streaming, Completed, Failed, Interrupted }
 
 pub struct Message {
     pub id: str
+    // Position in a channel, the host's order and read mark; 0 in a conversation of an agent.
+    pub sequence: u64
     pub turn_id: str
     pub author: Author
+    // Id and name of the agent or member that wrote it. Both "" when the author says enough: the
+    // user's own message and the agent's in its own chat. A channel has many writers.
+    pub sender_id: str
     pub sender: str
     pub text: str
     pub created_at: str
@@ -40,7 +290,7 @@ pub struct Message {
 }
 
 pub struct Page {
-    pub agent_id: str
+    pub chat: ChatRef
     pub active_turn_id: str
     pub revision: u64
     pub messages: Vec<Message>
@@ -53,7 +303,7 @@ pub struct Page {
 }
 
 pub struct Delta {
-    pub agent_id: str
+    pub chat: ChatRef
     pub turn_id: str
     pub message_id: str
     pub text: str
@@ -84,14 +334,19 @@ pub struct Question {
 }
 
 // request_id is raw JSON (a number or a quoted string). It is sent back unchanged.
+// The same request may arrive again with another chat, once the network learns which thread it is.
 pub struct Prompt {
     pub request_id: str
+    pub chat: ChatRef
+    // The agent that asks.
     pub agent_id: str
     pub questions: Vec<Question>
 }
 
 pub struct Approval {
     pub request_id: str
+    pub chat: ChatRef
+    // The agent that asks.
     pub agent_id: str
     pub kind: str
     pub command: str
@@ -112,68 +367,179 @@ pub struct QueueItem {
     pub error: str
 }
 
+/// An event with the server it came from. `epoch` is the one of the last `SelectServer`.
+pub struct Incoming {
+    pub server_id: str
+    pub epoch: u64
+    pub event: Event
+}
+
 pub enum Event {
     NeedEmail
     CodeSent(str)
     LoggedIn(str)
     LoggedOut
     Servers(Vec<Server>)
+    // One entry of the list changed.
+    ServerChanged(Server)
     Connecting(str)
     Online(str)
     // Reason and seconds until the next attempt.
     Offline(str, u64)
+    // What the connected server can do. Sent after `Online`, and again if the host refuses a feature.
+    Supports(Features)
     Agents(Vec<Agent>)
+    // All channels, also archived ones and channel threads.
+    Channels(Vec<Channel>)
+    // channel chat, the tasks of its conversation; replaces what was known
+    ChannelTasks(ChatRef, Vec<ChannelTask>)
+    Folders(FolderLayout)
+    Pins(PinSet)
+    // main conversation of the owner, its open threads, newest first
+    Threads(ChatRef, Vec<Thread>)
+    ArchivedThreads(ArchivePage)
+    // client_id of the first message, the new thread and its data
+    ThreadStarted(str, ChatRef, Thread)
+    // chat, reason. A rename, archive or restore was refused.
+    ThreadFailed(ChatRef, str)
     PageLoaded(Page)
-    // agent_id, reason. An older page did not arrive; it may be asked for again.
-    OlderFailed(str, str)
+    // chat, reason. An older page did not arrive; it may be asked for again.
+    OlderFailed(ChatRef, str)
     TextDelta(Delta)
-    TurnStarted(str, str)
-    // agent_id, step description
-    TurnProgress(str, str)
-    // agent_id, steps of the running turn
-    TurnSteps(str, Vec<Step>)
-    // agent_id, status
-    TurnCompleted(str, str)
+    // chat, turn_id
+    TurnStarted(ChatRef, str)
+    // chat, step description
+    TurnProgress(ChatRef, str)
+    // chat, steps of the running turn
+    TurnSteps(ChatRef, Vec<Step>)
+    // chat, status: "completed", "failed" or "interrupted"
+    TurnCompleted(ChatRef, str)
     PromptAsked(Prompt)
     ApprovalAsked(Approval)
-    // agent_id, request_id
-    InputResolved(str, str)
-    Queue(str, Vec<QueueItem>)
+    // chat, request_id. The request id decides: the chat may be a different one than the request was shown in.
+    InputResolved(ChatRef, str)
+    Queue(ChatRef, Vec<QueueItem>)
     // client_id of a message the host accepted
     Sent(str)
     // client_id, reason. The interface puts the text back into the input.
     SendFailed(str, str)
+    // Content of state.json; empty when there is none.
+    StateLoaded(str)
+    // chat, what, reason: a change the host turned down, so the interface takes it back. `chat` is
+    // `ChatRef.main("")` when it was about no conversation. `what` is "create-folder",
+    // "rename-folder", "delete-folder", "move-folder", "place", "pins" or "mark-read".
+    Refused(ChatRef, str, str)
     // Error to show to the user.
     Failure(str)
     // A newer client is required, or work cannot continue.
     Fatal(str)
 }
 
+/// Whether the event is about the selected server, so that one with an old epoch is dropped.
+/// The account, the server list, the state file and the outcome of a send are never dropped.
+pub fn Event.server_bound(e: Event) -> bool {
+    match e {
+        .NeedEmail => false,
+        .CodeSent(_) => false,
+        .LoggedIn(_) => false,
+        .LoggedOut => false,
+        .Servers(_) => false,
+        .ServerChanged(_) => false,
+        .StateLoaded(_) => false,
+        .Sent(_) => false,
+        .SendFailed(_, _) => false,
+        _ => true,
+    }
+}
+
 pub enum Command {
     RequestCode(str)
     VerifyCode(str, str)
     Logout
-    SelectServer(str)
+    // server_id, epoch chosen by the interface. Events of this server carry it.
+    SelectServer(str, u64)
     RefreshAgents
-    OpenAgent(str)
-    // agent_id, older_cursor
-    LoadOlder(str, str)
-    // agent_id, text, client_id
-    Send(str, str, str)
-    Interrupt(str)
-    // agent_id, id of the last visible message
-    MarkRead(str, str)
+    // The conversation on screen; never a draft.
+    OpenChat(ChatRef)
+    // chat, older_cursor
+    LoadOlder(ChatRef, str)
+    // chat, text, client_id
+    Send(ChatRef, str, str)
+    // Stops the running turn.
+    Interrupt(ChatRef)
+    // chat, id of the last visible message
+    MarkRead(ChatRef, str)
     AnswerPrompt(str, Vec<Answer>)
     // request_id, approved
     AnswerApproval(str, bool)
-    CancelQueued(str, str)
+    // chat, delivery id
+    CancelQueued(ChatRef, str)
+    // Main conversations of agents and channels, marked as read one after another.
+    MarkAllRead(Vec<ChatRef>)
+    // main conversation of the owner
+    LoadThreads(ChatRef)
+    // main conversation of the owner, `updated_at` and `host_thread_id` of the last archived thread
+    // shown; both "" for the first part.
+    LoadArchived(ChatRef, str, str)
+    // main conversation of the owner, first message, client_id. Answered by `ThreadStarted` and `Sent`,
+    // or `SendFailed`.
+    StartThread(ChatRef, str, str)
+    // chat, title
+    RenameThread(ChatRef, str)
+    ArchiveThread(ChatRef)
+    RestoreThread(ChatRef)
+    // channel chat, task id. Stops one task and its subtasks; `Interrupt` stops all of them.
+    StopTask(ChatRef, str)
+    // Folder changes are shared by the server; the host answers with `Folders`, or `Refused`.
+    // name, parent folder id ("" for the top level)
+    CreateFolder(str, str)
+    // folder id, name
+    RenameFolder(str, str)
+    // Its folders and chats move to its parent.
+    DeleteFolder(str)
+    // folder id, new parent ("" for the top level), folder to put it before ("" for last)
+    MoveFolder(str, str, str)
+    // main chat of an agent or channel, folder id ("" for none), chat id to put it before ("" for last)
+    PlaceChat(ChatRef, str, str)
+    // Replaces the private pins; answered with `Pins`, or `Refused`.
+    SetPins(PinSet)
+    // New content of state.json. The network stores it without reading it.
+    SaveState(str)
     Reconnect
     Quit
 }
 
 test "the shared types carry a page and a command" {
-    let page = Page { agent_id: "a", active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false, turn_age_ms: 0 }
+    let page = Page { chat: ChatRef.main("a"), active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false, turn_age_ms: 0 }
     let ev = Event.PageLoaded(move page)
-    assert ev is .PageLoaded(p) && p.revision == 1
-    assert Command.Send("a", "hello", "c1") is .Send(_, text, _) && text == "hello"
+    assert ev is .PageLoaded(p) && p.revision == 1 && p.chat == ChatRef.main("a")
+    assert ev.server_bound() && !Event.SendFailed("c1", "why").server_bound()
+    assert Command.Send(ChatRef.main("a"), "hello", "c1") is .Send(_, text, _) && text == "hello"
+}
+
+test "a chat is the main one, a local draft or an unknown thread" {
+    let main = ChatRef.main("a")
+    let draft = ChatRef { kind: .Agent, owner_id: "a", thread_id: "${DRAFT_THREAD}1" }
+    let unknown = ChatRef.unknown(main, "th-9")
+    assert main.is_main() && !main.is_draft() && !main.is_unknown()
+    assert draft.is_draft() && !draft.is_main() && draft.root() == main
+    assert unknown.is_unknown() && unknown.thread_id == "host:th-9" && unknown.same_owner(main)
+    assert !(main == draft) && main == ChatRef.main("a")
+}
+
+test "a channel and an agent with the same id are different owners" {
+    let agent = ChatRef.main("x")
+    let channel = ChatRef.channel("x")
+    assert !(agent == channel) && !agent.same_owner(channel)
+    assert agent.owner_key() != channel.owner_key()
+    assert agent.of_agent("x") && !channel.of_agent("x")
+    assert agent.is_agent_main() && !channel.is_agent_main() && channel.is_main()
+    assert ChatRef.unknown(channel, "th").kind == ChatKind.Channel
+}
+
+test "a channel takes the commands of a conversation and its own" {
+    let channel = ChatRef.channel("c1")
+    assert Command.Interrupt(channel.clone()) is .Interrupt(c) && !c.is_agent()
+    assert Command.StopTask(channel.clone(), "t1") is .StopTask(_, task) && task == "t1"
+    assert Event.ChannelTasks(channel.clone(), []).server_bound() && Event.Pins(PinSet { top: [], in_folder: [] }).server_bound()
 }

@@ -1,0 +1,11 @@
+namespace obt_ui
+
+test "a row of the list carries the chat it opens, its menu and what waits in it" {
+    let app = online()
+    app.apply(request("a2", "9", "echo"))
+    let rows = app.tree_rows()
+    assert rows.len() == 3 && rows[0].current && !rows[1].current
+    assert rows[1].act == Act.OpenChat(on("a2")) && rows[1].marks.permit && !rows[1].marks.question
+    assert rows[1].target is .Some(target) && target == MenuTarget.Chat(on("a2"))
+    assert app.folders_to_close(10).len() == 0
+}

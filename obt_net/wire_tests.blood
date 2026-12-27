@@ -8,20 +8,20 @@ test "a conversation page keeps order, cursor and attachment notes" {
     let names: Map<str, str> = Map.new()
     names.insert("a2", "Second")
     let page = decode_page(body, false, names, 0)?
-    assert page.agent_id == "a1" && page.revision == 7 && page.older_cursor == "c+1" && page.active_turn_id == ""
+    assert page.chat == obt_model.ChatRef.main("a1") && page.revision == 7 && page.older_cursor == "c+1" && page.active_turn_id == ""
     assert page.messages.len() == 2
     assert page.messages[0].author == obt_model.Author.User && page.messages[0].extra == "attachment: a.png"
-    assert page.messages[1].author == obt_model.Author.Agent && page.messages[1].sender == "Second"
+    assert page.messages[1].author == obt_model.Author.Agent && page.messages[1].sender == "Second" && page.messages[1].sender_id == "a2"
     assert page.messages[1].status == obt_model.MessageStatus.Streaming && page.messages[1].extra == "UI block"
     assert path_part(page.older_cursor) == "c%2B1"
 }
 
 test "events use either bot or agent ids and unknown ones are ignored" {
     let delta = decode_event(r#"{"type":"conversation-delta","botId":"a","turnId":"t","messageId":"m","delta":"ab","createdAt":"c","revision":3}"#)?
-    assert delta is .Text(d) && d.agent_id == "a" && d.text == "ab" && d.revision == 3
+    assert delta is .Text(d) && d.chat == obt_model.ChatRef.main("a") && d.text == "ab" && d.revision == 3
     let steps = decode_event(r#"{"type":"running-turn-steps","agentId":"a","steps":[{"callId":"c1","detail":"ls"}]}"#)?
     assert steps is .Steps { agent_id, steps: list } && agent_id == "a" && list[0].detail == "ls"
-    assert decode_event(r#"{"type":"something-new","agentId":"a"}"#)? is .Ignored
+    assert decode_event(r#"{"type":"something-new","agentId":"a"}"#)? is .Other { kind } && kind == "something-new"
     let snapshot = decode_event(r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[{"botId":"a","turnId":"t"}],"pendingApprovals":[{"botId":"a","requestId":5}]}}"#)?
     assert snapshot is .Runtime(s) && s.turns[0].turn_id == "t" && s.approvals[0].request_id == "5"
 }
@@ -64,4 +64,13 @@ test "turn progress carries the call and describes several open calls" {
     assert many is .Progress { shown, step, .. } && shown == "2 steps running" && step.detail == "ls"
     let left = decode_event(r#"{"type":"turn-progress","agentId":"a","turnId":"t","detail":"Reviewing","openCalls":{"count":1,"detail":"pwd","activity":"working"}}"#)?
     assert left is .Progress { shown, .. } && shown == "pwd"
+}
+
+test "prompts and approvals name the host thread, the agent list names the main one" {
+    let asked = decode_event(r#"{"type":"prompt","agentId":"a","threadId":"th-1","requestId":"r-1","questions":[]}"#)?
+    assert asked is .Asked(prompt) && prompt.chat == obt_model.ChatRef.unknown(obt_model.ChatRef.main("a"), "th-1") && prompt.agent_id == "a"
+    let approval = decode_event(r#"{"type":"approval","approval":{"agentId":"a","threadId":null,"requestId":2}}"#)?
+    assert approval is .Approve(request) && request.chat == obt_model.ChatRef.main("a") && request.agent_id == "a"
+    let agents = decode_agent_list(std.json.Cursor.new(r#"[{"id":"a","threadId":"th-1"},{"id":"b","threadId":null}]"#))?
+    assert agents[0].thread_id == "th-1" && agents[1].thread_id == ""
 }

@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "obt_model" }
         Dep { name: "obt_net", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-        Dep { name: "obt_ui", caps: [.Env, .Random], allow_ffi: true }
+        Dep { name: "obt_ui", caps: [.Clock, .Env, .Random], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     ]

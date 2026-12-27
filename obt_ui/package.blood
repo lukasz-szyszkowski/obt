@@ -1,6 +1,6 @@
 Package {
     name: "obt_ui"
-    caps: [.Env, .Random]
+    caps: [.Clock, .Env, .Random]
     deps: [
         Dep { name: "obt_model" }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }

@@ -1,0 +1,17 @@
+namespace obt_ui
+
+test "the menu opens from the right button, shows over the conversation and closes with Esc" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let _ = app.context_menu(.OpenChat(on("a2")))
+    assert app.panel == .Menu && app.menu.target is .Some(target) && target == MenuTarget.Chat(on("a2"))
+    assert draw(mut t, mut app).contains("Actions")
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .None
+}
+
+test "a refused change says why" {
+    let app = online()
+    app.apply(.Refused(on("a1"), "place", "you cannot change folders on this server"))
+    assert app.notice == "you cannot change folders on this server"
+}

@@ -10,7 +10,7 @@ pub fn main() -> u8 {
         let config_dir = obt_net.config_dir()
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
-        let events = std.sync.Channel.unbounded<obt_model.Event>()
+        let events = std.sync.Channel.unbounded<obt_model.Incoming>()
         defer std.sync.Channel.release(events)
         let commands = std.sync.Channel.unbounded<obt_model.Command>()
         defer std.sync.Channel.release(commands)

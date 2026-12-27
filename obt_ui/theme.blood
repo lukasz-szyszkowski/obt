@@ -1,0 +1,59 @@
+namespace obt_ui
+
+// Colours: what an `Ink` looks like and how finished lines reach the screen.
+
+@derive(Copy, Eq)
+pub enum ThemeMode { Auto, Dark, Light }
+
+@derive(Copy, Eq)
+pub struct Theme {
+    pub mode: ThemeMode
+}
+
+pub fn Theme.new() -> Theme {
+    Theme { mode: .Auto }
+}
+
+/// Prepares the terminal runtime; called before every frame.
+pub fn Theme.setup<Msg>(t: Theme, mut rt: tui.Runtime<Msg>) {
+    // Every mode is the dark theme so far, whatever the terminal says about its background.
+    rt.set_ground_follow(false)
+}
+
+priv fn style_of(st: St, th: tui.Theme) -> tui.Style {
+    let color: tui.Color = match st.ink {
+        .Plain => tui.Color {},
+        .Dim => th.quiet.foreground,
+        .Title => th.title.foreground,
+        .Accent => th.accent.foreground,
+        .Link => th.link.foreground,
+        .Code => th.ok.foreground,
+        .Ok => th.ok.foreground,
+        .Warn => th.warn.foreground,
+        .Danger => th.danger.foreground,
+        .Rule => th.quiet.foreground,
+        // Writers share the accent until the palette of six is in.
+        .Author(_) => th.accent.foreground,
+    }
+    tui.Style {
+        foreground: color,
+        bold: st.bold,
+        dim: st.ink == .Dim || st.ink == .Rule,
+        italic: st.italic,
+        underline: st.underline,
+        strike: st.strike,
+        reverse: st.reverse || st.ground == .Select,
+    }
+}
+
+/// Puts the lines on the screen, one row each.
+pub fn Theme.paint<Msg>(t: Theme, mut v: tui.View<Msg>, lines: Vec<Line>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        for l in lines {
+            v.rich(tui.TextOptions { width: .Fill, height: tui.Sizing.fixed(1) }) { mut v =>
+                for s in l.spans { v.span(s.text, style_of(s.st, th)) }
+            }
+        }
+    }
+}

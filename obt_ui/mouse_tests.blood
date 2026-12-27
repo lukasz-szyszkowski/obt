@@ -1,0 +1,33 @@
+namespace obt_ui
+
+priv fn mouse(mut app: App, kind: u8, col: u32, row: u32) -> tui.Action {
+    app.on_event(terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }, b"")
+}
+
+test "the wheel scrolls the conversation, over the list too, and a window keeps it" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", numbered(0, 80), "", false))
+    let _ = draw(mut t, mut app)
+    assert app.mouse.event(MouseIn { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 3, row: 3, mods: 0 }, 0) is .Wheel(over, lines) && over == .List && lines == -3
+    assert app.mouse.event(MouseIn { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 50, row: 3, mods: 0 }, 0) is .Wheel(area, _) && area == .Chat
+
+    for col in [50u32, 3u32] {
+        assert mouse(mut app, terminal.MOUSE_SCROLL_UP, col, 3) == .Redraw
+        assert draw(mut t, mut app).contains("scrolled up")
+        assert mouse(mut app, terminal.MOUSE_SCROLL_DOWN, col, 3) == .Redraw
+        assert !draw(mut t, mut app).contains("scrolled up")
+    }
+    press(mut app, terminal.KEY_F1)
+    assert mouse(mut app, terminal.MOUSE_SCROLL_UP, 50, 3) == .None
+    assert mouse(mut app, terminal.MOUSE_PRESS, 50, 3) == .None
+}
+
+test "turning the mouse off tells the terminal once" {
+    let app = online()
+    assert app.mouse.switch_bytes().is_none()
+    let _ = app.perform(.ToggleMouse)
+    assert app.mouse.switch_bytes() is .Some(off) && off.contains("?1006l")
+    assert app.mouse.switch_bytes().is_none()
+    assert app.mouse.event(MouseIn { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, 0) is .Nothing
+}

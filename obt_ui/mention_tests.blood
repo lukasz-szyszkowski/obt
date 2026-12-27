@@ -1,0 +1,10 @@
+namespace obt_ui
+
+test "a picked name goes into the box and the text is sent as typed" {
+    let app = online()
+    let _ = app.perform(.PickMention("a2"))
+    type_text(mut app, "hi")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.mention_to(app.current).is_empty()
+    assert has(sent_commands(mut app), "send a1 [@Release Bot hi]")
+}

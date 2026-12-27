@@ -1,0 +1,15 @@
+namespace obt_ui
+
+test "control characters of a command are shown, those of text are removed" {
+    assert reveal("ls\u{1b}[2J") == "ls\\x1b[2J"
+    assert clean_line("ls\u{1b}[2J") == "ls"
+}
+
+test "a prefixed block keeps which lines were joined by wrapping" {
+    let body: Vec<Line> = []
+    wrap(mut body, Flow.of("one two three four", St {}), 9, .Unicode, [], [])
+    let out: Vec<Line> = []
+    prefixed(mut out, move body, "> ", St {})
+    assert out.len() > 1 && out[0].plain().starts_with("> ") && out[1].plain().starts_with("  ")
+    assert spaces(3) == "   " && rule(2) == "──"
+}

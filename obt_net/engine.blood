@@ -35,6 +35,49 @@ enum Want {
     Cancel { agent_id: str }
     PromptList
     ApprovalRead { request_id: str }
+    /// Requests of threads.blood, channels.blood and layout.blood: `op` and `key` are theirs.
+    Threads { op: str, key: str }
+    Channels { op: str, key: str }
+    Layout { op: str, key: str }
+}
+
+/// Which file carries out a command.
+@derive(Copy)
+enum Route { Engine, Threads, Channels, Layout }
+
+fn owner_route(chat: obt_model.ChatRef) -> Route {
+    if chat.is_agent() { Route.Threads } else { Route.Channels }
+}
+
+/// The engine itself serves only the main chat of an agent.
+fn chat_route(chat: obt_model.ChatRef) -> Route {
+    if chat.is_agent_main() { Route.Engine } else { owner_route(chat) }
+}
+
+fn route_of(command: obt_model.Command) -> Route {
+    match command {
+        .OpenChat(chat) => chat_route(chat),
+        .LoadOlder(chat, _) => chat_route(chat),
+        .Send(chat, _, _) => chat_route(chat),
+        .Interrupt(chat) => chat_route(chat),
+        .MarkRead(chat, _) => chat_route(chat),
+        .CancelQueued(chat, _) => chat_route(chat),
+        .LoadThreads(owner) => owner_route(owner),
+        .LoadArchived(owner, _, _) => owner_route(owner),
+        .StartThread(owner, _, _) => owner_route(owner),
+        .RenameThread(chat, _) => owner_route(chat),
+        .ArchiveThread(chat) => owner_route(chat),
+        .RestoreThread(chat) => owner_route(chat),
+        .StopTask(_, _) => Route.Channels,
+        .MarkAllRead(_) => Route.Channels,
+        .CreateFolder(_, _) => Route.Layout,
+        .RenameFolder(_, _) => Route.Layout,
+        .DeleteFolder(_) => Route.Layout,
+        .MoveFolder(_, _, _) => Route.Layout,
+        .PlaceChat(_, _, _) => Route.Layout,
+        .SetPins(_) => Route.Layout,
+        _ => Route.Engine,
+    }
 }
 
 struct Pending {
@@ -76,12 +119,14 @@ fn empty_relay() -> Relay {
 }
 
 pub struct Engine {
-    pub events: Vec<obt_model.Event>
+    pub events: Vec<obt_model.Incoming>
     pub actions: Vec<Action>
     account: Option<Account>
     dir: str
     hosts: Vec<Host>
     server: str
+    /// From the last `SelectServer`; every event carries it.
+    epoch: u64
     phase: Phase
     phase_deadline_ms: u64
     relay: Relay
@@ -97,14 +142,18 @@ pub struct Engine {
     /// Step lines of running turns by turn id; the host only sends them one at a time.
     steps: Map<str, Vec<obt_model.Step>>
     open_agent: str
-    prompts: Map<str, str>
-    approvals: Map<str, str>
+    /// Waiting requests by request id, with the chat they were reported in.
+    prompts: Map<str, obt_model.Prompt>
+    approvals: Map<str, obt_model.Approval>
     pending: Vec<Pending>
     outbox: Vec<Outgoing>
     next_request: u64
     page_loading: str
     page_dirty: bool
     agents_due_ms: u64
+    threads: ThreadsState
+    channels: ChannelsState
+    layout: LayoutState
 }
 
 pub fn Engine.new(dir: str) -> Engine {
@@ -115,6 +164,7 @@ pub fn Engine.new(dir: str) -> Engine {
         dir: dir.clone(),
         hosts: [],
         server: "",
+        epoch: 0,
         phase: Phase.Idle,
         phase_deadline_ms: NEVER,
         relay: empty_relay(),
@@ -137,11 +187,14 @@ pub fn Engine.new(dir: str) -> Engine {
         page_loading: "",
         page_dirty: false,
         agents_due_ms: NEVER,
+        threads: ThreadsState.new(),
+        channels: ChannelsState.new(),
+        layout: LayoutState.new(),
     }
 }
 
 fn Engine.emit(mut e: Engine, move event: obt_model.Event) {
-    e.events.push(event)
+    e.events.push(obt_model.Incoming { server_id: e.server.clone(), epoch: e.epoch, event })
 }
 
 fn Engine.act(mut e: Engine, move action: Action) {
@@ -158,6 +211,7 @@ fn Engine.server_name(e: Engine) -> str {
 // ---- account and servers ----
 
 pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    e.emit(obt_model.Event.StateLoaded(load_state(e.dir)))
     e.account = Account.restore(e.dir)
     let email: Option<str> = if e.account is .Some(a) { Option.Some(a.email.clone()) } else { Option.None }
     match email {
@@ -214,7 +268,14 @@ fn Engine.list_servers(mut e: Engine) needs { http.Client, std.sys.Clock, std.sy
     if !e.fetch_hosts() { return }
     let servers: Vec<obt_model.Server> = []
     for i in 0..e.hosts.len() {
-        servers.push(obt_model.Server { id: e.hosts[i].id.clone(), name: e.hosts[i].name.clone(), online: e.hosts[i].online })
+        servers.push(obt_model.Server {
+            id: e.hosts[i].id.clone(),
+            name: e.hosts[i].name.clone(),
+            state: e.hosts[i].state,
+            unread: 0,
+            waiting: [],
+            seen_ms: 0,
+        })
     }
     e.emit(obt_model.Event.Servers(servers))
 }
@@ -265,6 +326,9 @@ fn Engine.disconnect(mut e: Engine) {
     e.page_dirty = false
     // The host sends the running calls again after a reconnect.
     e.steps = Map.new()
+    e.threads_offline()
+    e.channels_offline()
+    e.layout_offline()
 }
 
 fn Engine.lost(mut e: Engine, why: str) needs { std.sys.Clock, std.sys.Random } {
@@ -573,6 +637,7 @@ fn Engine.emit_agents(mut e: Engine) {
     let out: Vec<obt_model.Agent> = []
     for i in 0..e.agents.len() {
         let id = e.agents[i].id.clone()
+        if e.layout_hidden(id) { continue }
         out.push(obt_model.Agent {
             id: id.clone(),
             name: e.agents[i].name.clone(),
@@ -582,6 +647,7 @@ fn Engine.emit_agents(mut e: Engine) {
             updated_at: e.agents[i].updated_at.clone(),
             busy: e.busy.contains(id),
             unread: e.reads.get(id) ?? 0u64,
+            thread_unread: 0,
         })
     }
     e.emit(obt_model.Event.Agents(out))
@@ -652,13 +718,16 @@ fn Engine.want_failed(mut e: Engine, want: Want, why: str) {
         },
         .Page { agent_id, older } => {
             if older {
-                e.emit(obt_model.Event.OlderFailed(agent_id.clone(), why.clone()))
+                e.emit(obt_model.Event.OlderFailed(obt_model.ChatRef.main(agent_id), why.clone()))
             } else {
                 if e.page_loading == agent_id { e.page_loading = "" }
                 e.emit(obt_model.Event.Failure(why.clone()))
             }
         },
         .ApprovalRead { .. } => (),
+        .Threads { op, key } => e.threads_failed(op, key, why),
+        .Channels { op, key } => e.channels_failed(op, key, why),
+        .Layout { op, key } => e.layout_failed(op, key, why),
         _ => e.emit(obt_model.Event.Failure(why.clone())),
     }
 }
@@ -707,6 +776,7 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
             e.agents = decode_agent_list(std.json.Cursor.new(body))?
             e.have_agents = true
             e.emit_agents()
+            e.place_asks()
         },
         .Reads => {
             e.reads = decode_reads(body)?
@@ -724,12 +794,12 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
             e.emit(obt_model.Event.PageLoaded(page))
             // Steps that came before the page would be dropped as belonging to another turn.
             let lines = e.steps.get(turn) ?? []
-            if lines.len() > 0 { e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines)) }
+            if lines.len() > 0 { e.emit(obt_model.Event.TurnSteps(obt_model.ChatRef.main(agent_id), lines)) }
             if !older && e.page_dirty && agent_id == e.open_agent { e.fetch_latest()? }
         },
         .Queue { agent_id } => {
             let items = decode_queue(std.json.Cursor.new(body))?
-            e.emit(obt_model.Event.Queue(agent_id.clone(), items))
+            e.emit(obt_model.Event.Queue(obt_model.ChatRef.main(agent_id), items))
         },
         .Send { client_id } => {
             e.drop_outgoing(client_id)
@@ -740,28 +810,30 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
         .Cancel { agent_id } => e.fetch_queue(agent_id)?,
         .PromptList => {
             let list = std.json.Cursor.new(body).field("prompts")?
-            let current: Map<str, str> = Map.new()
+            let current: Map<str, bool> = Map.new()
             while list.next_elem()? is .Some(item) {
                 let prompt = decode_prompt(item)?
-                current.insert(prompt.request_id.clone(), prompt.agent_id.clone())
-                e.emit(obt_model.Event.PromptAsked(prompt))
+                current.insert(prompt.request_id.clone(), true)
+                e.asked(move prompt)
             }
             // Prompts resolved while the client was disconnected.
-            for (request_id, agent_id) in e.prompts.entries() {
+            for (request_id, prompt) in e.prompts.entries() {
                 if !current.contains(request_id) {
-                    e.emit(obt_model.Event.InputResolved(agent_id.clone(), request_id.clone()))
+                    let _ = e.prompts.remove(request_id)
+                    e.emit(obt_model.Event.InputResolved(prompt.chat.clone(), request_id.clone()))
                 }
             }
-            e.prompts = current
         },
         .ApprovalRead { request_id } => {
             let found = std.json.Cursor.new(body).field("approval")?
             if found.kind()? is .Object {
                 let approval = decode_approval(found)?
-                e.approvals.insert(request_id.clone(), approval.agent_id.clone())
-                e.emit(obt_model.Event.ApprovalAsked(approval))
+                e.approval_asked(request_id, move approval)
             }
         },
+        .Threads { op, key } => e.threads_answer(op, key, body)?,
+        .Channels { op, key } => e.channels_answer(op, key, body)?,
+        .Layout { op, key } => e.layout_answer(op, key, body)?,
     }
 }
 
@@ -781,7 +853,18 @@ fn Engine.compatible(mut e: Engine, body: str)
     e.phase_deadline_ms = NEVER
     e.attempt = 0u32
     e.emit(obt_model.Event.Online(e.server_name()))
+    let features = obt_model.Features {
+        threads: false, rename: false, archived: false, thread_reads: false, older_pages: false,
+        channels: false, folders: false, pins: false, edit_folders: false, channel_threads: false,
+    }
+    features = e.threads_features(body, features)
+    features = e.channels_features(body, features)
+    features = e.layout_features(body, features)
+    e.emit(obt_model.Event.Supports(features))
     e.refresh_all()?
+    e.threads_online()?
+    e.channels_online()?
+    e.layout_online()?
     // Same `clientMessageId`: the host will not store the message twice.
     let waiting = e.outbox.clone()
     for i in 0..waiting.len() { e.send_now(waiting[i].agent_id, waiting[i].text, waiting[i].client_id)? }
@@ -789,6 +872,69 @@ fn Engine.compatible(mut e: Engine, body: str)
 
 fn Engine.schedule_agents(mut e: Engine) needs { std.sys.Clock } {
     if e.agents_due_ms == NEVER { e.agents_due_ms = now_ms() + AGENTS_DEBOUNCE_MS }
+}
+
+// ---- questions and approvals ----
+
+/// A request names the host thread. The one of the agent's main chat is told apart by the agent list.
+fn Engine.resolve(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
+    for i in 0..e.agents.len() {
+        let main = obt_model.ChatRef.main(e.agents[i].id)
+        if chat == obt_model.ChatRef.unknown(main, e.agents[i].thread_id) { return main }
+    }
+    e.channel_chat(e.thread_chat(chat))
+}
+
+/// A thread nobody has listed yet: the list is asked for again, and the request is shown meanwhile.
+fn Engine.unknown_thread(mut e: Engine, chat: obt_model.ChatRef, seen: bool) needs { std.sys.Clock } {
+    if chat.is_unknown() && !seen && e.have_agents { e.schedule_agents() }
+}
+
+fn Engine.asked(mut e: Engine, move prompt: obt_model.Prompt) needs { std.sys.Clock } {
+    let placed = prompt.clone()
+    placed.chat = e.resolve(prompt.chat)
+    e.unknown_thread(placed.chat, e.prompts.contains(placed.request_id))
+    e.prompts.insert(placed.request_id.clone(), placed.clone())
+    e.emit(obt_model.Event.PromptAsked(move placed))
+}
+
+fn Engine.approval_asked(mut e: Engine, request_id: str, move approval: obt_model.Approval) needs { std.sys.Clock } {
+    let placed = approval.clone()
+    placed.chat = e.resolve(approval.chat)
+    e.unknown_thread(placed.chat, e.approvals.contains(request_id))
+    e.approvals.insert(request_id.clone(), placed.clone())
+    e.emit(obt_model.Event.ApprovalAsked(move placed))
+}
+
+/// The chat a waiting request was reported in.
+fn Engine.asked_in(e: Engine, request_id: str, agent_id: str) -> obt_model.ChatRef {
+    for (id, prompt) in e.prompts.entries() {
+        if id == request_id { return prompt.chat.clone() }
+    }
+    for (id, approval) in e.approvals.entries() {
+        if id == request_id { return approval.chat.clone() }
+    }
+    obt_model.ChatRef.main(agent_id)
+}
+
+/// Sends again, with the same request id, what turned out to belong to the main chat.
+fn Engine.place_asks(mut e: Engine) {
+    for (request_id, prompt) in e.prompts.entries() {
+        let chat = e.resolve(prompt.chat)
+        if chat == prompt.chat { continue }
+        let placed = prompt.clone()
+        placed.chat = move chat
+        e.prompts.insert(request_id.clone(), placed.clone())
+        e.emit(obt_model.Event.PromptAsked(move placed))
+    }
+    for (request_id, approval) in e.approvals.entries() {
+        let chat = e.resolve(approval.chat)
+        if chat == approval.chat { continue }
+        let placed = approval.clone()
+        placed.chat = move chat
+        e.approvals.insert(request_id.clone(), placed.clone())
+        e.emit(obt_model.Event.ApprovalAsked(move placed))
+    }
 }
 
 // ---- turn steps ----
@@ -846,13 +992,13 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
         .Text(delta) => e.emit(obt_model.Event.TextDelta(delta.clone())),
         .Started(turn) => {
             e.busy.insert(turn.agent_id.clone(), turn.turn_id.clone())
-            e.emit(obt_model.Event.TurnStarted(turn.agent_id.clone(), turn.turn_id.clone()))
+            e.emit(obt_model.Event.TurnStarted(obt_model.ChatRef.main(turn.agent_id), turn.turn_id.clone()))
             e.emit_agents()
         },
         .Completed { turn, status } => {
             let _ = e.busy.remove(turn.agent_id)
             let _ = e.steps.remove(turn.turn_id)
-            e.emit(obt_model.Event.TurnCompleted(turn.agent_id.clone(), status.clone()))
+            e.emit(obt_model.Event.TurnCompleted(obt_model.ChatRef.main(turn.agent_id), status.clone()))
             e.emit_agents()
             e.schedule_agents()
             if turn.agent_id == e.open_agent { e.fetch_latest()? }
@@ -861,29 +1007,27 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
             let lines = e.steps.get(turn_id) ?? []
             if !step.detail.trim().is_empty() && add_step(mut lines, step) {
                 e.steps.insert(turn_id.clone(), lines.clone())
-                e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines))
+                e.emit(obt_model.Event.TurnSteps(obt_model.ChatRef.main(agent_id), lines))
             }
             // After the steps: the status line wins over the last step.
-            if shown.len() > 0 { e.emit(obt_model.Event.TurnProgress(agent_id.clone(), shown.clone())) }
+            if shown.len() > 0 { e.emit(obt_model.Event.TurnProgress(obt_model.ChatRef.main(agent_id), shown.clone())) }
         },
         .Steps { agent_id, turn_id, steps } => {
             let lines = e.steps.get(turn_id) ?? []
             add_running(mut lines, steps)
             e.steps.insert(turn_id.clone(), lines.clone())
-            e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines))
+            e.emit(obt_model.Event.TurnSteps(obt_model.ChatRef.main(agent_id), lines))
         },
-        .Asked(prompt) => {
-            e.prompts.insert(prompt.request_id.clone(), prompt.agent_id.clone())
-            e.emit(obt_model.Event.PromptAsked(prompt.clone()))
-        },
+        .Asked(prompt) => e.asked(prompt.clone()),
         .Approve(approval) => {
-            e.approvals.insert(approval.request_id.clone(), approval.agent_id.clone())
-            e.emit(obt_model.Event.ApprovalAsked(approval.clone()))
+            let id = approval.request_id.clone()
+            e.approval_asked(id, approval.clone())
         },
         .Resolved(done) => {
+            let chat = e.asked_in(done.request_id, done.agent_id)
             let _ = e.prompts.remove(done.request_id)
             let _ = e.approvals.remove(done.request_id)
-            e.emit(obt_model.Event.InputResolved(done.agent_id.clone(), done.request_id.clone()))
+            e.emit(obt_model.Event.InputResolved(move chat, done.request_id.clone()))
         },
         .AgentsChanged => e.schedule_agents(),
         .Invalidated { agent_id } => {
@@ -894,10 +1038,16 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
             if agent_id == e.open_agent { e.fetch_queue(agent_id)? }
         },
         .QueueSnapshot { agent_id, items } => {
-            if agent_id == e.open_agent { e.emit(obt_model.Event.Queue(agent_id.clone(), items.clone())) }
+            if agent_id == e.open_agent { e.emit(obt_model.Event.Queue(obt_model.ChatRef.main(agent_id), items.clone())) }
         },
         .Runtime(snapshot) => e.runtime(snapshot)?,
         .Problem { message } => e.emit(obt_model.Event.Failure(message.clone())),
+        // Each part takes the kinds it knows and ignores the rest.
+        .Other { kind, payload: event } => {
+            e.threads_event(kind, event)?
+            e.channels_event(kind, event)?
+            e.layout_event(kind, event)?
+        },
         .Ignored => (),
     }
 }
@@ -916,10 +1066,10 @@ fn Engine.runtime(mut e: Engine, snapshot: Snapshot) needs { std.sys.Clock } fai
         e.request(Want.ApprovalRead { request_id: asked.request_id.clone() }, Verb.Post, "/v1/agent-approvals/read", body)?
     }
     if !snapshot.complete { return }
-    for (request_id, agent_id) in e.approvals.entries() {
+    for (request_id, approval) in e.approvals.entries() {
         if !current.contains(request_id) {
             let _ = e.approvals.remove(request_id)
-            e.emit(obt_model.Event.InputResolved(agent_id.clone(), request_id.clone()))
+            e.emit(obt_model.Event.InputResolved(approval.chat.clone(), request_id.clone()))
         }
     }
 }
@@ -946,6 +1096,9 @@ fn Engine.forget_server(mut e: Engine) needs { http.Client, std.sys.Clock } {
     e.open_agent = ""
     e.prompts = Map.new()
     e.approvals = Map.new()
+    e.threads_forget()
+    e.channels_forget()
+    e.layout_forget()
     for i in 0..e.outbox.len() {
         let id = e.outbox[i].client_id.clone()
         e.emit(obt_model.Event.SendFailed(id, "it is unknown whether the message arrived"))
@@ -964,6 +1117,24 @@ fn Engine.answer(mut e: Engine, path: str, body: Option<str>) needs { std.sys.Cl
 /// Returns `false` when the work should end.
 pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match route_of(command) {
+        .Threads => {
+            // A side thread on screen: the main chat is no longer the one being followed.
+            if command is .OpenChat(_) { e.open_agent = "" }
+            e.threads_command(command)
+            return false
+        },
+        .Channels => {
+            if command is .OpenChat(_) { e.open_agent = "" }
+            e.channels_command(command)
+            return false
+        },
+        .Layout => {
+            e.layout_command(command)
+            return false
+        },
+        .Engine => (),
+    }
     match command {
         .RequestCode(email) => e.request_code(email),
         .VerifyCode(email, code) => e.verify_code(email, code),
@@ -972,10 +1143,13 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             e.forget_server()
             if e.account is .Some(account) { account.sign_out() }
             e.logged_out()
+            erase_state(e.dir)
         },
-        .SelectServer(id) => {
+        .SelectServer(id, epoch) => {
+            // Leaving a server reports its unfinished sends as failed, so none of them reaches the next one.
             if id != e.server { e.forget_server() }
             e.server = id.clone()
+            e.epoch = epoch
             e.attempt = 0u32
             e.emit(obt_model.Event.Connecting(e.server_name()))
             // Connect on the next turn so that "connecting" reaches the screen first.
@@ -992,24 +1166,26 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
                 } catch { LinkError { why } => e.lost(why) }
             }
         },
-        .OpenAgent(agent) => {
-            e.open_agent = agent.clone()
+        .OpenChat(chat) => {
+            e.open_agent = chat.owner_id.clone()
             if e.phase == Phase.Online {
                 try {
                     e.fetch_latest()?
-                    e.fetch_queue(agent)?
+                    e.fetch_queue(chat.owner_id)?
                     e.flush_team()?
                 } catch { LinkError { why } => e.lost(why) }
             }
         },
-        .LoadOlder(agent, cursor) => {
+        .LoadOlder(chat, cursor) => {
+            let agent = chat.owner_id.clone()
             let path = "/v1/agents/${path_part(agent)}/conversation-page?limit=${PAGE_SIZE}&before=${path_part(cursor)}"
-            e.user_request(Want.Page { agent_id: agent.clone(), older: true }, Verb.Get, path, "")
+            e.user_request(Want.Page { agent_id: move agent, older: true }, Verb.Get, path, "")
         },
-        .Send(agent, text, client_id) => {
+        .Send(chat, text, client_id) => {
             if e.phase != Phase.Online {
                 e.emit(obt_model.Event.SendFailed(client_id.clone(), "not connected to the server"))
             } else {
+                let agent = chat.owner_id.clone()
                 e.outbox.push(Outgoing { agent_id: agent.clone(), text: text.clone(), client_id: client_id.clone(), since_ms: now_ms() })
                 try {
                     e.send_now(agent, text, client_id)?
@@ -1017,22 +1193,29 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
                 } catch { LinkError { why } => e.lost(why) }
             }
         },
-        .Interrupt(agent) => {
-            let turn = e.busy.get(agent) ?? ""
+        .Interrupt(chat) => {
+            let turn = e.busy.get(chat.owner_id) ?? ""
             if turn.len() == 0 {
                 e.emit(obt_model.Event.Failure("this agent has no running turn"))
             } else {
-                let path = "/v1/agents/${path_part(agent)}/interrupt"
+                let path = "/v1/agents/${path_part(chat.owner_id)}/interrupt"
                 e.user_request(Want.Action, Verb.Post, path, one_field("turnId", turn))
             }
         },
-        .MarkRead(agent, message_id) => {
+        .MarkRead(chat, message_id) => {
             if e.phase == Phase.Online {
-                e.reads.insert(agent.clone(), 0u64)
+                e.reads.insert(chat.owner_id.clone(), 0u64)
                 e.emit_agents()
-                let path = "/v1/agents/${path_part(agent)}/conversation/read"
+                let path = "/v1/agents/${path_part(chat.owner_id)}/conversation/read"
                 e.user_request(Want.MarkRead, Verb.Post, path, one_field("throughMessageId", message_id))
             }
+        },
+        // The rest is carried out by the files `route_of` names.
+        .LoadThreads(_) | .LoadArchived(_, _, _) | .StartThread(_, _, _) | .RenameThread(_, _) | .ArchiveThread(_) | .RestoreThread(_) => (),
+        .StopTask(_, _) | .MarkAllRead(_) | .CreateFolder(_, _) | .RenameFolder(_, _) | .DeleteFolder(_) => (),
+        .MoveFolder(_, _, _) | .PlaceChat(_, _, _) | .SetPins(_) => (),
+        .SaveState(content) => {
+            try { save_state(e.dir, content)? } catch { LinkError { why } => e.emit(obt_model.Event.Failure(why.clone())) }
         },
         .AnswerPrompt(request_id, answers) => {
             let body: Option<str> = try { Option<str>.Some(answers_body(request_id, answers)?) } catch {
@@ -1046,9 +1229,9 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             }
             e.answer("/v1/approvals/respond", body)
         },
-        .CancelQueued(agent, delivery) => {
-            let path = "/v1/agents/${path_part(agent)}/queue/cancel"
-            e.user_request(Want.Cancel { agent_id: agent.clone() }, Verb.Post, path, one_field("deliveryId", delivery))
+        .CancelQueued(chat, delivery) => {
+            let path = "/v1/agents/${path_part(chat.owner_id)}/queue/cancel"
+            e.user_request(Want.Cancel { agent_id: chat.owner_id.clone() }, Verb.Post, path, one_field("deliveryId", delivery))
         },
         .Reconnect => {
             e.attempt = 0u32
@@ -1076,7 +1259,12 @@ pub fn Engine.next_deadline(e: Engine) -> u64 {
     let at = std.num.min<u64>(e.retry_at_ms, e.phase_deadline_ms)
     at = std.num.min<u64>(at, e.goaway_at_ms)
     // The list is only fetched when online; counting it earlier would make the loop spin.
-    if e.phase == Phase.Online { at = std.num.min<u64>(at, e.agents_due_ms) }
+    if e.phase == Phase.Online {
+        at = std.num.min<u64>(at, e.agents_due_ms)
+        at = std.num.min<u64>(at, e.threads_due())
+        at = std.num.min<u64>(at, e.channels_due())
+        at = std.num.min<u64>(at, e.layout_due())
+    }
     if e.team is .Some(team) { at = std.num.min<u64>(at, team.next_tick()) }
     for i in 0..e.pending.len() {
         if !(e.pending[i].want is .Send { .. }) { at = std.num.min<u64>(at, e.pending[i].deadline_ms) }
@@ -1147,13 +1335,18 @@ pub fn Engine.tick(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Ra
             e.fetch_agents()?
             e.flush_team()?
         }
+        if e.phase == Phase.Online {
+            e.threads_tick(now)?
+            e.channels_tick(now)?
+            e.layout_tick(now)?
+        }
     } catch {
         LinkError { why } => e.lost(why),
     }
 }
 
 /// Events and actions collected since the last call.
-pub fn Engine.take_events(mut e: Engine) -> Vec<obt_model.Event> {
+pub fn Engine.take_events(mut e: Engine) -> Vec<obt_model.Incoming> {
     std.mem.replace(mut e.events, [])
 }
 

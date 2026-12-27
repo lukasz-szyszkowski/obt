@@ -1,0 +1,67 @@
+namespace obt_ui
+
+// What the list holds, in order. No drawing: sidebar.blood does that. So far it lists the agents.
+
+/// What waits or happens in a row.
+@derive(Copy, Eq)
+pub struct Marks {
+    pub permit: bool = false
+    pub question: bool = false
+    pub working: bool = false
+    pub unread: u64 = 0
+    // The unread messages are recent; old ones are shown quietly.
+    pub fresh: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum RowKind { Waiting, Folder, Chat, Thread, More, Archived }
+
+/// One row of the list.
+pub struct ListRow {
+    pub kind: RowKind
+    pub label: str
+    // What Enter and a click do.
+    pub act: Act
+    // What Alt+Enter and the right button open the menu of.
+    pub target: Option<MenuTarget>
+    // 1 for what is under a chat.
+    pub depth: u64
+    // The conversation on screen.
+    pub current: bool
+    pub open: bool
+    pub marks: Marks
+    // Last message or step, for a wide list.
+    pub detail: str
+}
+
+pub fn App.tree_rows(app: App) -> Vec<ListRow> {
+    let out: Vec<ListRow> = []
+    for i in 0..app.agents.len() {
+        let chat = obt_model.ChatRef.main(app.agents[i].id)
+        let (permit, question) = app.asking(chat)
+        let unread = app.agents[i].unread
+        out.push(ListRow {
+            kind: .Chat,
+            label: app.agents[i].name.clone(),
+            act: .OpenChat(chat.clone()),
+            target: .Some(MenuTarget.Chat(chat.clone())),
+            depth: 0,
+            current: app.current.of_agent(app.agents[i].id),
+            open: false,
+            marks: Marks { permit, question, working: app.working(chat), unread, fresh: unread > 0 },
+            detail: app.agents[i].preview.clone(),
+        })
+    }
+    out
+}
+
+/// Folders to close on the first visit of a server, so that the current conversation stays in
+/// sight in `height` rows. No folders are listed yet.
+pub fn App.folders_to_close(app: App, height: u64) -> Vec<str> {
+    []
+}
+
+/// A name in `width` columns.
+pub fn App.name_fit(app: App, name: str, width: u64) -> str {
+    app.cut(name, width)
+}

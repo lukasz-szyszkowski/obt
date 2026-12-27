@@ -1,0 +1,92 @@
+namespace obt_ui
+
+// What the interface remembers: unsent text and the last conversation of each server. It is kept
+// in memory so far; nothing is written to the state file.
+
+/// Text typed for a conversation that is not on screen any more.
+pub struct Draft {
+    pub server_id: str
+    pub chat: obt_model.ChatRef
+    pub text: str
+}
+
+/// The conversation that was open on a server.
+pub struct Place {
+    pub server_id: str
+    pub chat: obt_model.ChatRef
+}
+
+pub struct State {
+    pub drafts: Vec<Draft>
+    pub places: Vec<Place>
+}
+
+pub fn State.new() -> State {
+    State { drafts: [], places: [] }
+}
+
+/// Puts aside the drafts and the place of the current server, before its chats are dropped.
+pub fn App.park(mut app: App) {
+    if app.server_id.is_empty() { return }
+    for i in 0..app.chats.len() {
+        let text = app.chats[i].draft.text()
+        if !text.is_empty() { app.keep_draft(app.server_id.clone(), app.chats[i].chat.clone(), text) }
+    }
+    if app.current.owner_id.is_empty() || app.current.is_draft() { return }
+    for i in 0..app.saved.places.len() {
+        if app.saved.places[i].server_id == app.server_id {
+            app.saved.places[i].chat = app.current.clone()
+            return
+        }
+    }
+    app.saved.places.push(Place { server_id: app.server_id.clone(), chat: app.current.clone() })
+}
+
+/// Adds text to the parked draft of a conversation, above what is already there.
+pub fn App.keep_draft(mut app: App, server_id: str, chat: obt_model.ChatRef, text: str) {
+    for i in 0..app.saved.drafts.len() {
+        if app.saved.drafts[i].server_id == server_id && app.saved.drafts[i].chat == chat {
+            let joined = text.clone()
+            joined.push("\n")
+            joined.push(app.saved.drafts[i].text)
+            app.saved.drafts[i].text = move joined
+            return
+        }
+    }
+    app.saved.drafts.push(Draft { server_id: server_id.clone(), chat: chat.clone(), text: text.clone() })
+}
+
+/// The parked draft of a conversation of the current server, removing it; "" when there is none.
+pub fn App.take_draft(mut app: App, chat: obt_model.ChatRef) -> str {
+    let text = ""
+    let kept: Vec<Draft> = []
+    for d in move std.mem.replace(mut app.saved.drafts, []) {
+        if d.server_id == app.server_id && d.chat == chat { text = d.text.clone() } else { kept.push(move d) }
+    }
+    app.saved.drafts = move kept
+    text
+}
+
+/// The conversation last open on the current server.
+pub fn App.last_chat(app: App) -> Option<obt_model.ChatRef> {
+    for p in app.saved.places {
+        if p.server_id == app.server_id { return .Some(p.chat.clone()) }
+    }
+    .None
+}
+
+/// Reads the content of the state file.
+pub fn App.load_state(mut app: App, content: str) {}
+
+/// Emits `SaveState` when a change is due for writing; `force`: before quitting.
+pub fn App.flush_state(mut app: App, force: bool) {}
+
+/// When `flush_state` has to run again, on the clock of `set_now`; 0 when nothing is waiting.
+pub fn App.state_wake_ms(app: App) -> u64 {
+    0
+}
+
+/// Forgets everything, at sign-out.
+pub fn App.reset_state(mut app: App) {
+    app.saved = State.new()
+}

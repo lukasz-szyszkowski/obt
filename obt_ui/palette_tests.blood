@@ -1,0 +1,16 @@
+namespace obt_ui
+
+test "Ctrl+K picks an agent by part of the name" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        let _ = ctrl(mut app, 'k')
+        assert draw(mut t, mut app).contains("Go to agent")
+        type_text(mut app, "rel")
+        let screen = draw(mut t, mut app)
+        assert screen.contains("❯ Release Bot")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.current == on("a2") && app.panel == .None
+        assert has(sent_commands(mut app), "open a2")
+    }
+}

@@ -1,0 +1,59 @@
+namespace obt_ui
+
+test "a 2000-message conversation formats only what is visible" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(0, 2000), "", false))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("message number 1999")
+        assert app.chats[0].formatted < 60
+
+        let count = app.chats[0].formatted
+        for _ in 0..50u64 { let _ = draw(mut t, mut app) }
+        assert app.chats[0].formatted == count
+
+        for _ in 0..40u64 {
+            press(mut app, terminal.KEY_PAGE_UP)
+            let _ = draw(mut t, mut app)
+        }
+        press(mut app, terminal.KEY_HOME)
+        assert draw(mut t, mut app).contains("message number 0")
+        press(mut app, terminal.KEY_END)
+        assert draw(mut t, mut app).contains("message number 1999")
+
+        // The line cache does not grow with the scrolled history.
+        for _ in 0..200u64 {
+            press(mut app, terminal.KEY_PAGE_UP)
+            let _ = draw(mut t, mut app)
+        }
+        let cached: u64 = 0
+        for e in app.chats[0].entries {
+            if e.width != 0 { cached += 1 }
+        }
+        assert cached <= 300
+    }
+}
+
+test "back at the end the oldest fetched pages are released" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", numbered(900, 1000), "c1", false))
+    let _ = draw(mut t, mut app)
+    for i in 0..8u64 {
+        let from = 800 - i * 100
+        press(mut app, terminal.KEY_HOME)
+        let _ = draw(mut t, mut app)
+        app.apply(page("a1", numbered(from, from + 100), "c${i + 2}", true))
+        let _ = draw(mut t, mut app)
+    }
+    assert app.chats[0].entries.len() == 900
+    press(mut app, terminal.KEY_END)
+    assert draw(mut t, mut app).contains("message number 999")
+    assert app.chats[0].entries.len() <= 400
+    // After a release the cursor lets them be fetched again.
+    let _ = app.take_commands()
+    press(mut app, terminal.KEY_HOME)
+    let _ = draw(mut t, mut app)
+    assert has(sent_commands(mut app), "older a1 c")
+}

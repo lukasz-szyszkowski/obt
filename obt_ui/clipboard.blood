@@ -1,0 +1,49 @@
+namespace obt_ui
+
+// Text to the clipboard.
+
+pub struct Clipboard {
+    // Text the terminal loop still has to hand over.
+    pub pending: Option<str>
+}
+
+pub fn Clipboard.new() -> Clipboard {
+    Clipboard { pending: .None }
+}
+
+pub fn App.copy_text(mut app: App, text: str) {
+    if text.is_empty() { return }
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    app.notice = "Copied $n characters"
+    app.clip.pending = .Some(text.clone())
+}
+
+pub fn App.copy_act(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .CopyText(text) => app.copy_text(text),
+        .CopyReply => {
+            if app.chat_index(app.current) is .Some(c) {
+                let i = app.chats[c].entries.len()
+                while i > 0 {
+                    i -= 1
+                    if app.chats[c].entries[i].msg.author is .Assistant {
+                        app.copy_text(clean(app.chats[c].entries[i].msg.text))
+                        break
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    .Redraw
+}
+
+pub fn App.take_copy(mut app: App) -> Option<str> {
+    std.mem.replace(mut app.clip.pending, .None)
+}
+
+/// Bytes that put `text` on the clipboard when written to the terminal (OSC 52); "" when too long.
+pub fn clipboard_export(text: str, mux: terminal.Mux) -> str {
+    terminal.clip_seq_for(text, mux)
+}

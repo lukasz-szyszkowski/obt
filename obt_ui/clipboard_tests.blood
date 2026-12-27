@@ -1,0 +1,17 @@
+namespace obt_ui
+
+test "copied text is handed to the terminal loop once and counted in characters" {
+    let app = online()
+    app.copy_text("zażółć")
+    assert app.notice == "Copied 6 characters"
+    assert app.take_copy() is .Some(text) && text == "zażółć"
+    assert app.take_copy().is_none()
+    assert clipboard_export("hi", .None).contains("]52;c;aGk=")
+}
+
+test "the last reply can be copied" {
+    let app = online()
+    app.apply(page("a1", [msg("m1", .Assistant, "older"), msg("m2", .Assistant, "newest"), msg("m3", .User, "thanks")], "", false))
+    let _ = app.perform(.CopyReply)
+    assert app.take_copy() is .Some(text) && text == "newest"
+}

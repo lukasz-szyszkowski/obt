@@ -1,0 +1,227 @@
+namespace obt_ui
+
+test "streamed fragments keep the view at the end" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(0, 40), "", false))
+        app.apply(.TurnStarted(on("a1"), "t1"))
+        let _ = draw(mut t, mut app)
+        for i in 0..60u64 {
+            app.apply(delta("a1", "r1", "word$i ", 2 + i))
+            let screen = draw(mut t, mut app)
+            assert screen.contains("word$i")
+        }
+        // A repeated revision does not duplicate text.
+        app.apply(delta("a1", "r1", "repeated", 3))
+        assert !draw(mut t, mut app).contains("repeated")
+    }
+}
+
+test "a scrolled view does not jump and says there is something new" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(0, 80), "", false))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_PAGE_UP)
+        press(mut app, terminal.KEY_PAGE_UP)
+        let before = draw(mut t, mut app)
+        assert before.contains("scrolled up")
+        let top = before.lines()[0].clone()
+        app.apply(delta("a1", "r1", "fresh answer", 2))
+        let after = draw(mut t, mut app)
+        assert after.lines()[0] == top
+        assert after.contains("new messages")
+        assert !after.contains("fresh answer")
+        press(mut app, terminal.KEY_END)
+        let bottom = draw(mut t, mut app)
+        assert bottom.contains("fresh answer") && !bottom.contains("new messages")
+    }
+}
+
+test "the top of history asks for older once per cursor and does not move the view" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(100, 160), "c1", false))
+        let _ = draw(mut t, mut app)
+        assert !has(sent_commands(mut app), "older")
+        press(mut app, terminal.KEY_HOME)
+        let top = draw(mut t, mut app)
+        assert top.contains("message number 100")
+        let _ = draw(mut t, mut app)
+        let asked = sent_commands(mut app)
+        assert asked.len() == 1 && asked[0] == "older a1 c1"
+        assert draw(mut t, mut app).contains("loading older")
+
+        app.apply(page("a1", numbered(50, 100), "c2", true))
+        let after = draw(mut t, mut app)
+        // The first row is unchanged: older messages were added above it.
+        assert after.lines()[0] == top.lines()[0]
+        assert !has(sent_commands(mut app), "older")
+        press(mut app, terminal.KEY_PAGE_UP)
+        assert draw(mut t, mut app).contains("message number 9")
+    }
+}
+
+test "a failed older page is asked for again only after scrolling up" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(100, 160), "c1", false))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_HOME)
+        let _ = draw(mut t, mut app)
+        assert has(sent_commands(mut app), "older a1 c1")
+
+        app.apply(.OlderFailed(on("a1"), "the server is not responding"))
+        let failed = draw(mut t, mut app)
+        assert failed.contains("the server is not responding")
+        assert failed.contains("scroll up to retry") && !failed.contains("loading older")
+        let _ = draw(mut t, mut app)
+        assert !has(sent_commands(mut app), "older")
+        press(mut app, terminal.KEY_PAGE_DOWN)
+        let _ = draw(mut t, mut app)
+        assert !has(sent_commands(mut app), "older")
+
+        press(mut app, terminal.KEY_HOME)
+        assert draw(mut t, mut app).contains("loading older")
+        assert has(sent_commands(mut app), "older a1 c1")
+
+        app.apply(.OlderFailed(on("a1"), "the server is not responding"))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_PAGE_UP)
+        let _ = draw(mut t, mut app)
+        let asked = sent_commands(mut app)
+        assert asked.len() == 1 && asked[0] == "older a1 c1"
+
+        app.apply(.OlderFailed(on("a1"), "the server is not responding"))
+        let _ = draw(mut t, mut app)
+        let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, b"")
+        let _ = draw(mut t, mut app)
+        assert has(sent_commands(mut app), "older a1 c1")
+    }
+}
+
+test "turn: last step, duration, extra marker, and no animation when idle" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        let m = msg("m1", .Assistant, "see the attachment")
+        m.extra = "image: chart.png"
+        app.apply(page("a1", [move m], "", false))
+        let _ = draw(mut t, mut app)
+        assert app.wake_ms() == 0
+        app.set_now(1000)
+        app.apply(.TurnStarted(on("a1"), "t1"))
+        app.apply(.TurnSteps(on("a1"), [
+            obt_model.Step { call_id: "1", detail: "reading a file", error: "" },
+            obt_model.Step { call_id: "2", detail: "running tests", error: "" },
+        ]))
+        app.set_now(76_000)
+        let screen = draw(mut t, mut app)
+        assert app.wake_ms() == app.now_ms + 250
+        assert screen.contains("Working") && screen.contains("1 min 15 s")
+        assert screen.contains("running tests") && screen.contains("step 2")
+        assert !screen.contains("reading a file")
+        assert screen.contains("[image: chart.png]")
+
+        app.apply(.TurnCompleted(on("a1"), "completed"))
+        assert !draw(mut t, mut app).contains("Working")
+        assert app.wake_ms() == 0
+        // Another frame without changes writes nothing to the terminal.
+        let _ = t.draw { mut v => app.draw(mut v) }
+        assert t.ansi_len() == 0
+    }
+}
+
+test "turn: time from the host after a restart, and a status line over the steps" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.set_now(5000)
+    app.apply(.PageLoaded(obt_model.Page { chat: on("a1"), active_turn_id: "t1", revision: 2, messages: [], older_cursor: "", older: false, turn_age_ms: 90_000 }))
+    app.set_now(10_000)
+    assert draw(mut t, mut app).contains("1 min 35 s")
+
+    app.apply(.TurnSteps(on("a1"), [obt_model.Step { call_id: "1", detail: "reading a file", error: "" }]))
+    app.apply(.TurnProgress(on("a1"), "2 steps running"))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("2 steps running") && !screen.contains("reading a file")
+    app.apply(.TurnSteps(on("a1"), [obt_model.Step { call_id: "1", detail: "reading a file", error: "denied" }]))
+    app.apply(.TurnProgress(on("a1"), "reading a file"))
+    assert draw(mut t, mut app).contains("reading a file: denied")
+
+    // A start seen as it happened is not replaced by the host's clock.
+    app.apply(.TurnStarted(on("a1"), "t2"))
+    app.apply(.PageLoaded(obt_model.Page { chat: on("a1"), active_turn_id: "t2", revision: 3, messages: [], older_cursor: "", older: false, turn_age_ms: 600_000 }))
+    app.set_now(12_000)
+    assert draw(mut t, mut app).contains("Working · 2 s")
+}
+
+test "MarkRead with the last visible message, once" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", numbered(0, 4), "", false))
+    let _ = draw(mut t, mut app)
+    let _ = draw(mut t, mut app)
+    let out = sent_commands(mut app)
+    assert out.len() == 1 && out[0] == "read a1 m3"
+}
+
+test "queue: preview and cancel the selected message" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        type_text(mut app, "do this next")
+        press(mut app, terminal.KEY_ENTER)
+        app.apply(.Queue(on("a1"), [
+            obt_model.QueueItem { id: "k1", text: "do this next", status: "queued", error: "" },
+            obt_model.QueueItem { id: "k2", text: "and that at the end", status: "queued", error: "" },
+        ]))
+        // The message moved to the queue, so it left the conversation.
+        assert app.chats[0].entries.len() == 0
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Queued: 2") && screen.contains("do this next")
+        let _ = ctrl(mut app, 'o')
+        let _ = app.take_commands()
+        assert draw(mut t, mut app).contains("and that at the end")
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, 'x')
+        assert has(sent_commands(mut app), "cancel a1 k2")
+        press(mut app, terminal.KEY_ESCAPE)
+        assert app.panel == .None
+    }
+}
+
+test "the message the agent is working on is not listed as waiting" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "do it now")
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" }]))
+    let screen = draw(mut t, mut app)
+    assert !screen.contains("Queued") && screen.contains("› do it now")
+    app.apply(.Queue(on("a1"), [
+        obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" },
+        obt_model.QueueItem { id: "k2", text: "and then this", status: "queued", error: "" },
+    ]))
+    assert draw(mut t, mut app).contains("Queued: 1 · and then this")
+}
+
+test "a late page does not roll back newer text, older pages and a new connection still apply" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "start")], "c1", false))
+    app.apply(delta("a1", "m2", " and more", 9))
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "start")], "c1", false))
+    assert draw(mut t, mut app).contains("start and more")
+
+    app.apply(page("a1", [msg("m0", .User, "from long ago")], "", true))
+    assert draw(mut t, mut app).contains("from long ago")
+
+    app.apply(.Offline("gone", 1))
+    app.apply(.Online("home"))
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "counted anew")], "", false))
+    assert draw(mut t, mut app).contains("counted anew")
+}

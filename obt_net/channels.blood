@@ -1,0 +1,82 @@
+namespace obt_net
+
+// Channels (PROTOCOL-CHANNELS.md). Not served yet: every command is answered with a refusal.
+// engine.blood calls the functions below and nothing else.
+
+const NO_CHANNELS: str = "channels are not supported yet"
+
+/// What this part remembers of the selected server.
+@derive(Copy)
+pub struct ChannelsState {}
+
+pub fn ChannelsState.new() -> ChannelsState {
+    ChannelsState {}
+}
+
+/// Adds what the host can do, judged by its compatibility answer.
+fn Engine.channels_features(e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
+    features
+}
+
+/// The connection is ready: ask for what has to be known from the start.
+fn Engine.channels_online(mut e: Engine) fails { LinkError } {
+    e.flush_team()?
+}
+
+/// The connection dropped: replies of requests in flight never come.
+fn Engine.channels_offline(mut e: Engine) {}
+
+/// Another server is selected, or the user signed out.
+fn Engine.channels_forget(mut e: Engine) {}
+
+/// When `channels_tick` has something to do, in milliseconds; NEVER while it has not.
+fn Engine.channels_due(e: Engine) -> u64 {
+    NEVER
+}
+
+fn Engine.channels_tick(mut e: Engine, now: u64) fails { LinkError } {
+    e.flush_team()?
+}
+
+/// A command of the interface that `route_of` gave to this file.
+fn Engine.channels_command(mut e: Engine, command: obt_model.Command) {
+    match command {
+        .LoadOlder(chat, _) => e.emit(obt_model.Event.OlderFailed(chat.clone(), NO_CHANNELS)),
+        .Send(_, _, client_id) => e.emit(obt_model.Event.SendFailed(client_id.clone(), NO_CHANNELS)),
+        .Interrupt(_) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
+        .CancelQueued(_, _) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
+        .LoadThreads(owner) => e.emit(obt_model.Event.Threads(owner.clone(), [])),
+        .LoadArchived(owner, before, _) => {
+            e.emit(obt_model.Event.ArchivedThreads(obt_model.ArchivePage { owner: owner.clone(), threads: [], has_more: false, older: !before.is_empty() }))
+        },
+        .StartThread(_, _, client_id) => e.emit(obt_model.Event.SendFailed(client_id.clone(), NO_CHANNELS)),
+        .RenameThread(chat, _) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
+        .ArchiveThread(chat) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
+        .RestoreThread(chat) => e.emit(obt_model.Event.ThreadFailed(chat.clone(), NO_CHANNELS)),
+        .StopTask(_, _) => e.emit(obt_model.Event.Failure(NO_CHANNELS)),
+        .MarkAllRead(_) => e.emit(obt_model.Event.Refused(obt_model.ChatRef.main(""), "mark-read", "marking all as read is not supported yet")),
+        _ => (),
+    }
+}
+
+/// The reply to `Want.Channels`.
+fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str) fails { LinkError, std.json.Bad } {
+    // A reply that is not JSON is a broken frame like any other.
+    let _ = std.json.Cursor.new(body).kind()?
+    e.flush_team()?
+}
+
+fn Engine.channels_failed(mut e: Engine, op: str, key: str, why: str) {
+    e.emit(obt_model.Event.Failure(why.clone()))
+}
+
+/// A host event the engine does not read itself.
+fn Engine.channels_event(mut e: Engine, kind: str, payload: str) fails { LinkError } {
+    e.flush_team()?
+}
+
+/// The channel chat of a request that names an agent's execution thread of a channel; otherwise
+/// `chat` itself.
+fn Engine.channel_chat(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
+    chat.clone()
+}

@@ -35,3 +35,19 @@ pub fn save(dir: str, name: str, content: str) needs { std.sys.Fs } fails { Link
 pub fn erase(dir: str, name: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove("${dir}/${name}")?; true } catch { std.sys.IoError { .. } => false }
 }
+
+const STATE_FILE: str = "state.json"
+
+/// What the interface asked to remember; "" when nothing was saved. The network does not read it.
+pub fn load_state(dir: str) -> str needs { std.sys.Fs } {
+    load(dir, STATE_FILE) ?? ""
+}
+
+pub fn save_state(dir: str, content: str) needs { std.sys.Fs } fails { LinkError } {
+    save(dir, STATE_FILE, content)?
+}
+
+pub fn erase_state(dir: str) needs { std.sys.Fs } {
+    // Missing is fine.
+    let _ = erase(dir, STATE_FILE)
+}

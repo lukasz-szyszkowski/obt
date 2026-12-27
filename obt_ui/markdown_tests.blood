@@ -1,0 +1,65 @@
+namespace obt_ui
+
+test "markdown: headings, lists, code, table, link and bold" {
+    let text = "# Report\n\nA paragraph with **bold**, `code` and [a label](https://example.com/x).\n\n- first\n- second\n  1. nested\n\n> quote\n\n```\nfn main() {\n    return\n}\n```\n\n| Name | Count |\n|---|--:|\n| apples | 3 |\n| pears | 12 |\n"
+    let out: Vec<Line> = []
+    markdown(mut out, text, 80, .Unicode)
+    let plain = ""
+    for l in out {
+        plain.push(l.plain())
+        plain.push("\n")
+    }
+    assert plain.contains("Report") && !plain.contains("# Report")
+    assert plain.contains("A paragraph with bold, code and a label (https://example.com/x).")
+    assert !plain.contains("**")
+    assert plain.contains("• first\n• second\n  1. nested")
+    assert plain.contains("│ quote")
+    assert plain.contains("  fn main() {\n      return\n  }")
+    assert plain.contains("Name   │ Count")
+    assert plain.contains("apples │     3")
+    assert plain.contains("pears  │    12")
+    let bold = false
+    for l in out {
+        for sp in l.spans {
+            if sp.text == "bold" && sp.st.bold { bold = true }
+        }
+    }
+    assert bold
+}
+
+test "markdown: a wide table fits the window and turns into pairs when very narrow" {
+    let text = "| First column | Second column with a long description | Third |\n|---|---|---|\n| a very long value that goes on and on | ą ę ć 漢字 🎉 | x |\n"
+    for width in [20u64, 40u64, 58u64, 10u64] {
+        let out: Vec<Line> = []
+        markdown(mut out, text, width, .Unicode)
+        assert out.len() > 0
+        for l in out { assert l.cols(.Unicode) <= width }
+    }
+}
+
+test "markdown: single line breaks stay, also in lists and quotes" {
+    let out: Vec<Line> = []
+    markdown(mut out, "one\ntwo\nthree\n\n- item\n  more\n\n> said\n> again", 40, .Unicode)
+    let plain = ""
+    for l in out {
+        plain.push(l.plain())
+        plain.push("\n")
+    }
+    assert plain.contains("one\ntwo\nthree\n")
+    assert plain.contains("• item\n  more\n")
+    assert plain.contains("│ said\n│ again\n")
+}
+
+test "Polish letters, emoji and wide characters wrap inside every size" {
+    let words = "Zażółć gęślą jaźń 👨‍👩‍👧 漢字漢字漢字 ｆｕｌｌｗｉｄｔｈ 🎉🎉🎉 bardzodługiesłowobezspacjiktóremusisięzłamaćwśrodkubojestzadługienawiersz koniec."
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", [msg("m1", .Assistant, words)], "", false))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("koniec.")
+        let out: Vec<Line> = []
+        markdown(mut out, words, app.view_w - 2, app.wm)
+        for l in out { assert l.cols(app.wm) <= app.view_w - 2 }
+    }
+}

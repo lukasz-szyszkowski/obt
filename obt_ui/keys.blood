@@ -1,40 +1,44 @@
 namespace obt_ui
 
-// Keys, paste and the mouse wheel.
-
-// An approval accepts an answer this long after it appears. Longer than the usual delay before a
-// held key starts to repeat, and repeats closer together than REPEAT_MS never count.
-const ARM_MS: u64 = 1000
-const REPEAT_MS: u64 = 150
+// Keys, paste and the mouse: where each of them goes.
 
 @derive(Copy)
-priv struct Key {
-    priv code: u32
-    priv mods: u8
+pub struct Key {
+    pub code: u32
+    pub mods: u8
 }
 
-priv fn Key.plain(k: Key, code: u32) -> bool {
+pub fn Key.plain(k: Key, code: u32) -> bool {
     k.code == code && (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SHIFT)) == 0
 }
 
-priv fn Key.ctrl(k: Key, letter: u32) -> bool {
+pub fn Key.ctrl(k: Key, letter: u32) -> bool {
     (k.mods & terminal.MOD_CTRL) != 0 && (k.mods & terminal.MOD_ALT) == 0 && (k.code | 32) == letter
 }
 
-priv fn Key.shifted(k: Key, code: u32) -> bool {
+pub fn Key.shifted(k: Key, code: u32) -> bool {
     k.code == code && (k.mods & terminal.MOD_SHIFT) != 0
 }
 
-priv fn Key.alt(k: Key, code: u32) -> bool {
+pub fn Key.alt(k: Key, code: u32) -> bool {
     k.code == code && (k.mods & terminal.MOD_ALT) != 0
 }
 
-priv fn Key.typed(k: Key) -> bool {
+pub fn Key.typed(k: Key) -> bool {
     k.code >= 32 && k.code != 127 && k.code <= 0x10FFFF && (k.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
 }
 
-priv fn Key.event(k: Key) -> tui.KeyEvent {
+pub fn Key.event(k: Key) -> tui.KeyEvent {
     tui.KeyEvent { code: k.code, mods: k.mods }
+}
+
+/// What a window, the list or a card is given.
+pub enum Input {
+    Key(Key)
+    // Text with "\n" line ends.
+    Paste(str)
+    // Lines of the mouse wheel, negative towards the start.
+    Wheel(i64)
 }
 
 /// `rx` is the input buffer that holds the pasted bytes.
@@ -50,19 +54,51 @@ pub fn App.on_event(mut app: App, ev: terminal.Event, rx: [u8]) -> tui.Action {
             if to <= rx.len() { app.paste(std.text.from_utf8_lossy(rx[from..to])) }
             .Redraw
         },
-        .Mouse { kind, .. } => {
-            if app.screen != .Chats || app.panel != .None { return .None }
-            if kind == terminal.MOUSE_SCROLL_UP {
-                app.scroll(-3)
-                return .Redraw
-            }
-            if kind == terminal.MOUSE_SCROLL_DOWN {
-                app.scroll(3)
-                return .Redraw
-            }
+        .Mouse { kind, button, col, row, mods, .. } => {
+            if app.screen != .Chats { return .None }
+            app.gesture(app.mouse.event(MouseIn { kind, button, col: col.to_u64(), row: row.to_u64(), mods }, app.now_ms))
+        },
+        .Focus { gained } => {
+            if gained { app.mouse.focused(app.now_ms) }
+            app.card_disarm()
             .None
         },
         _ => .None,
+    }
+}
+
+priv fn App.gesture(mut app: App, gesture: Gesture) -> tui.Action {
+    match gesture {
+        .Nothing => .None,
+        .Redraw => .Redraw,
+        .Click(act) => app.perform(act.clone()),
+        .Context(act) => app.context_menu(act),
+        .Wheel(area, dy) => app.wheel(area, dy),
+        .Drag { phase, col, row, clicks } => app.select_drag(phase, col, row, clicks),
+        .SideWidth { cols, done: _ } => {
+            app.side.width = cols
+            .Redraw
+        },
+    }
+}
+
+/// The wheel moves what is under it; an open window takes it wherever the pointer is.
+priv fn App.wheel(mut app: App, area: Area, dy: i64) -> tui.Action {
+    if app.panel != .None { return app.panel_input(.Wheel(dy)) }
+    if area == .List { return app.sidebar_input(.Wheel(dy)) }
+    app.scroll(dy)
+    .Redraw
+}
+
+priv fn App.panel_input(mut app: App, input: Input) -> tui.Action {
+    match app.panel {
+        .Help => app.help_input(input),
+        .Palette => app.palette_input(input),
+        .Queue => app.queue_input(input),
+        .Menu => app.menu_input(input),
+        .Work => app.work_input(input),
+        .Agents => app.sidebar_input(input),
+        .None => .None,
     }
 }
 
@@ -72,53 +108,48 @@ pub fn App.paste(mut app: App, raw: str) {
     let text = raw.replace("\r\n", "\n").replace("\r", "\n")
     app.armed_quit = false
     app.armed_esc = false
+    app.card_disarm()
     if app.screen == .Email || app.screen == .Code {
         let _ = app.field.paste(text.trim())
         return
     }
     if app.screen != .Chats { return }
-    if app.panel == .Switcher {
-        let _ = app.finder.paste(text.trim())
-        app.pick = 0
+    if app.panel == .Palette {
+        let _ = app.palette_input(.Paste(move text))
         return
     }
     if app.panel != .None { return }
     let c = app.chat_at(app.current)
-    if app.chats[c].ask_focus && app.chats[c].asks.len() > 0 {
-        app.paste_answer(c, text)
-        return
-    }
+    if app.card_chat() is .Some(k) && app.card_input(k, .Paste(text.clone())) { return }
     let _ = app.chats[c].draft.paste(text)
     app.chats[c].history_at = .None
 }
 
-priv fn App.paste_answer(mut app: App, c: u64, text: str) {
-    if app.chats[c].asks[0].is_permit {
-        let _ = app.chats[c].draft.paste(text)
-    } else if typing(app.chats[c].asks[0].query) {
-        let _ = app.chats[c].asks[0].query.custom.paste(text.trim())
-    }
-}
-
 priv fn App.quit_key(mut app: App) -> tui.Action {
-    if app.armed_quit {
-        app.emit(.Quit)
-        return .Quit
-    }
+    if app.armed_quit { return app.quit() }
     app.armed_quit = true
     .Redraw
 }
 
+priv fn App.quit(mut app: App) -> tui.Action {
+    app.flush_state(true)
+    app.emit(.Quit)
+    .Quit
+}
+
 priv fn App.key(mut app: App, k: Key) -> tui.Action {
-    if k.ctrl('c') || k.code == 3 { return app.quit_key() }
+    if k.ctrl('c') || k.code == 3 {
+        // With a selection on screen Ctrl+C copies it.
+        if app.select_copy() { return .Redraw }
+        return app.quit_key()
+    }
     app.armed_quit = false
     match app.screen {
         .Email | .Code => app.login_key(k),
         .Servers => app.server_key(k),
         .Chats => app.chat_key(k),
         .Dead => if k.plain(terminal.KEY_ENTER) {
-            app.emit(.Quit)
-            .Quit
+            app.quit()
         } else {
             .Redraw
         },
@@ -169,50 +200,20 @@ priv fn App.server_key(mut app: App, k: Key) -> tui.Action {
     .Redraw
 }
 
-priv fn App.scroll(mut app: App, dy: i64) {
-    if app.current.is_empty() { return }
-    let c = app.chat_at(app.current)
-    if dy < 0 { app.chats[c].retry_older() }
-    app.chats[c].scroll(dy, app.view_w, app.wm, app.view_h.to_i64())
-}
-
 priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     let esc = k.code == terminal.KEY_ESCAPE
     if !esc { app.armed_esc = false }
     app.notice = ""
-    if app.panel != .None { return app.panel_key(k) }
-    if k.code == terminal.KEY_F1 { return app.open(.Help) }
-    if k.ctrl('k') {
-        app.finder = tui.TextInputState.single_line()
-        return app.open(.Switcher)
-    }
-    if k.ctrl('l') {
-        let _ = app.open(.Agents)
-        app.pick = app.agent_index(app.current) ?? 0
-        return .Redraw
-    }
-    if k.ctrl('r') {
-        if app.link != .Online { app.emit(.Reconnect) }
-        return .Redraw
-    }
-    if k.alt(terminal.KEY_UP) { return app.step_agent(false) }
-    if k.alt(terminal.KEY_DOWN) { return app.step_agent(true) }
-    if app.current.is_empty() { return .Redraw }
+    if app.panel != .None { return app.panel_input(.Key(k)) }
+    if esc && app.select_clear() { return .Redraw }
+    if !esc { let _ = app.select_clear() }
+    if app.key_act(k) is .Some(act) { return app.perform(act) }
+    if app.current.owner_id.is_empty() { return .Redraw }
 
     let c = app.chat_at(app.current)
-    let vh = app.view_h.to_i64()
-    let page = if app.view_h > 2 { vh - 1 } else { 1 }
-    if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
-        let up = k.code == terminal.KEY_PAGE_UP
-        let step = app.panel_step
-        if step > 0 {
-            if !up { app.chats[c].panel_scroll += step }
-            if up { app.chats[c].panel_scroll = app.chats[c].panel_scroll.saturating_sub(step) }
-        } else {
-            app.scroll(if up { 0 - page } else { page })
-        }
-        return .Redraw
-    }
+    // The list of names under "@" takes its keys first.
+    if app.mention_input(c, .Key(k)) { return .Redraw }
+    let page = if app.view_h > 2 { app.view_h.to_i64() - 1 } else { 1 }
     if k.shifted(terminal.KEY_UP) {
         app.scroll(-1)
         return .Redraw
@@ -221,46 +222,18 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
         app.scroll(1)
         return .Redraw
     }
-    if k.ctrl('o') {
-        if app.chats[c].queue.len() == 0 { app.notice = "The queue is empty." } else { let _ = app.open(.Queue) }
+    if app.card_chat() is .Some(card) && app.card_input(card, .Key(k)) { return .Redraw }
+    app.card_disarm()
+    if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
+        app.scroll(if k.code == terminal.KEY_PAGE_UP { 0 - page } else { page })
         return .Redraw
-    }
-
-    // Allow and deny have their own keys, which plain typing cannot produce.
-    if app.chats[c].asks.len() > 0 && app.chats[c].asks[0].is_permit {
-        if k.ctrl('y') || k.ctrl('n') {
-            let repeated = app.now_ms < app.decide_ms + REPEAT_MS
-            app.decide_ms = app.now_ms
-            // A key pressed before the request could be read must not answer it.
-            if repeated || app.chats[c].asks[0].request_id != app.shown_ask || app.now_ms < app.shown_ms + ARM_MS {
-                return .Redraw
-            }
-            let id = app.chats[c].asks[0].request_id.clone()
-            app.emit(.AnswerApproval(id.clone(), k.ctrl('y')))
-            app.remove_ask(c, id)
-            return .Redraw
-        }
-    }
-    if app.chats[c].asks.len() > 0 && !app.chats[c].asks[0].is_permit {
-        if k.plain(terminal.KEY_TAB) {
-            app.chats[c].ask_focus = !app.chats[c].ask_focus
-            return .Redraw
-        }
-        if app.chats[c].ask_focus && app.query_key(c, k) { return .Redraw }
     }
 
     if esc { return app.escape(c) }
     let empty = app.chats[c].draft.is_empty()
-    if empty && k.typed() && k.code == '?' { return app.open(.Help) }
-    if empty && k.plain(terminal.KEY_HOME) {
-        app.chats[c].retry_older()
-        app.chats[c].to_top(vh)
-        return .Redraw
-    }
-    if empty && k.plain(terminal.KEY_END) {
-        app.chats[c].to_bottom(vh)
-        return .Redraw
-    }
+    if empty && k.typed() && k.code == '?' { return app.open_help() }
+    if empty && k.plain(terminal.KEY_HOME) { return app.transcript_act(.ScrollStart) }
+    if empty && k.plain(terminal.KEY_END) { return app.transcript_act(.ScrollEnd) }
     if k.plain(terminal.KEY_UP) && app.history(c, true) { return .Redraw }
     if k.plain(terminal.KEY_DOWN) && app.history(c, false) { return .Redraw }
     match app.chats[c].draft.handle_key(k.event()) {
@@ -271,18 +244,96 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     .Redraw
 }
 
-priv fn App.open(mut app: App, panel: Panel) -> tui.Action {
-    app.panel = panel
-    app.pick = 0
-    .Redraw
+/// Carries out an action, whether it came from a key, a click or the palette.
+pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
+    match act {
+        .Palette(scope) => app.open_palette(scope),
+        .SelectServer(id) => {
+            for i in 0..app.servers.len() {
+                if app.servers[i].id == id {
+                    app.choose_server(i)
+                    break
+                }
+            }
+            .Redraw
+        },
+        .OpenChat(chat) => {
+            app.switch_to(chat)
+            .Redraw
+        },
+        .ToggleThreads(_) => app.sidebar_act(act),
+        .MoreThreads(_) => app.sidebar_act(act),
+        .ToggleFolder(_) => app.sidebar_act(act),
+        .Menu(target) => app.open_menu(target),
+        .MarkRead(_) => app.menu_act(act),
+        .MarkAllRead => app.menu_act(act),
+        .Pin(_) => app.menu_act(act),
+        .Unpin(_) => app.menu_act(act),
+        .MoveToFolder(_) => app.menu_act(act),
+        .NewFolder(_) => app.menu_act(act),
+        .RenameFolder(_) => app.menu_act(act),
+        .Undo => app.menu_act(act),
+        .Members => app.work_act(act),
+        .StopTask(_) => app.work_act(act),
+        .StopAll => app.work_act(act),
+        .PickMention(_) => app.mention_act(act),
+        .ShowArchived => app.sidebar_act(act),
+        .ToggleSidebar => app.sidebar_act(act),
+        .WiderSidebar => app.sidebar_act(act),
+        .NarrowerSidebar => app.sidebar_act(act),
+        .List => app.focus_list(),
+        .NewThread => app.new_thread(),
+        .RenameThread => app.palette_act(act),
+        .SignOut => app.palette_act(act),
+        .ArchiveThread => {
+            if app.features.threads && !app.current.is_main() && !app.current.is_draft() { app.emit(.ArchiveThread(app.current.clone())) }
+            .Redraw
+        },
+        .RestoreThread(chat) => {
+            if app.features.threads { app.emit(.RestoreThread(chat.clone())) }
+            .Redraw
+        },
+        .NextWaiting => app.next_waiting(),
+        .PrevChat => app.step_agent(false),
+        .NextChat => app.step_agent(true),
+        .Stop => app.stop(),
+        .Queue => app.open_queue(),
+        .CancelQueued(_) => app.transcript_act(act),
+        .ScrollStart => app.transcript_act(act),
+        .ScrollEnd => app.transcript_act(act),
+        .Expand(_) => app.transcript_act(act),
+        .CopyText(_) => app.copy_act(act),
+        .CopyReply => app.copy_act(act),
+        .CopyCode => app.copy_act(act),
+        .CopyBlock(_, _) => app.copy_act(act),
+        .Allow => app.card_act(act),
+        .Deny => app.card_act(act),
+        .Choose(_) => app.card_act(act),
+        .SendAnswer => app.card_act(act),
+        .Redo => app.card_act(act),
+        .Reconnect => {
+            if app.link != .Online { app.emit(.Reconnect) }
+            .Redraw
+        },
+        .ToggleMouse => {
+            app.mouse.on = !app.mouse.on
+            .Redraw
+        },
+        .SetTheme(mode) => {
+            app.theme.mode = mode
+            .Redraw
+        },
+        .Help => app.open_help(),
+        .Quit => app.quit(),
+    }
 }
 
 priv fn App.step_agent(mut app: App, down: bool) -> tui.Action {
     let n = app.agents.len()
     if n == 0 { return .Redraw }
-    let i = app.agent_index(app.current) ?? 0
+    let i = app.current_agent() ?? 0
     let to = if down { (i + 1) % n } else { (i + n - 1) % n }
-    app.switch_to(app.agents[to].id.clone())
+    app.switch_to(obt_model.ChatRef.main(app.agents[to].id))
     .Redraw
 }
 
@@ -291,7 +342,8 @@ priv fn App.escape(mut app: App, c: u64) -> tui.Action {
         // With a draft in the box the first Esc only warns: it is easy to hit while typing.
         if app.chats[c].draft.is_empty() || app.armed_esc {
             app.armed_esc = false
-            app.emit(.Interrupt(app.current.clone()))
+            // With several agents at work in a channel this asks which to stop.
+            let _ = app.stop()
         } else {
             app.armed_esc = true
         }
@@ -328,203 +380,4 @@ priv fn App.history(mut app: App, c: u64, older: bool) -> bool {
     app.chats[c].draft.set_text(sent[next].clone())
     app.chats[c].history_at = .Some(next)
     true
-}
-
-/// Whether keys go to the text field of the current question.
-pub fn typing(q: PromptState) -> bool {
-    let n = q.prompt.questions[q.at].choices.len()
-    if n == 0 { return true }
-    q.cursor is .Some(i) && i == n
-}
-
-pub fn is_checked(q: PromptState, i: u64) -> bool {
-    for x in q.checked {
-        if x == i { return true }
-    }
-    false
-}
-
-priv fn toggle(mut q: PromptState, i: u64) {
-    let kept: Vec<u64> = []
-    let had = false
-    for x in q.checked {
-        if x == i { had = true } else { kept.push(x) }
-    }
-    if !had { kept.push(i) }
-    q.checked = move kept
-}
-
-priv fn reset_question(mut q: PromptState) {
-    q.cursor = .None
-    q.checked = []
-    q.custom = tui.TextInputState.single_line()
-}
-
-/// Stores the answer to the current question. True when it was the last one.
-priv fn answer(mut q: PromptState, move values: Vec<str>) -> bool {
-    q.answers.push(obt_model.Answer { question_id: q.prompt.questions[q.at].id.clone(), values })
-    if q.at + 1 >= q.prompt.questions.len() { return true }
-    q.at += 1
-    reset_question(mut q)
-    false
-}
-
-@derive(Copy)
-priv enum Step {
-    Ignored
-    Used
-    Finished
-}
-
-priv fn query_step(mut q: PromptState, k: Key) -> Step {
-    let n = q.prompt.questions[q.at].choices.len()
-    let multi = q.prompt.questions[q.at].multi
-    let text_mode = typing(q)
-
-    if k.plain(terminal.KEY_ENTER) {
-        let values: Vec<str> = []
-        if multi {
-            for i in 0..n {
-                if is_checked(q, i) { values.push(q.prompt.questions[q.at].choices[i].label.clone()) }
-            }
-        } else if !text_mode && q.cursor is .Some(i) && i < n {
-            values.push(q.prompt.questions[q.at].choices[i].label.clone())
-        }
-        let own = q.custom.text().trim().clone()
-        if (text_mode || multi) && !own.is_empty() { values.push(move own) }
-        if values.len() == 0 { return .Used }
-        return if answer(mut q, move values) { .Finished } else { .Used }
-    }
-    if k.code == terminal.KEY_UP && n > 0 {
-        q.cursor = .Some(match q.cursor {
-            .Some(i) => if i > 0 { i - 1 } else { 0 },
-            .None => n,
-        })
-        return .Used
-    }
-    if k.code == terminal.KEY_DOWN && n > 0 {
-        q.cursor = .Some(match q.cursor {
-            .Some(i) => if i < n { i + 1 } else { n },
-            .None => 0,
-        })
-        return .Used
-    }
-    if text_mode {
-        // Esc in the own-answer field goes back to the list; without a list it works as usual.
-        if k.code == terminal.KEY_ESCAPE {
-            if n == 0 { return .Ignored }
-            q.cursor = .None
-            return .Used
-        }
-        if k.code == terminal.KEY_BACKSPACE && q.custom.is_empty() && q.at > 0 {
-            back(mut q)
-            return .Used
-        }
-        let _ = q.custom.handle_key(k.event())
-        return .Used
-    }
-    if k.code == terminal.KEY_ESCAPE { return .Ignored }
-    if (k.code == terminal.KEY_BACKSPACE || k.code == terminal.KEY_LEFT) && q.at > 0 {
-        back(mut q)
-        return .Used
-    }
-    if k.plain(' ') && multi && q.cursor is .Some(i) && i < n {
-        toggle(mut q, i)
-        return .Used
-    }
-    if k.typed() && k.code >= '1' && k.code <= '9' {
-        let i = (k.code - '1').to_u64()
-        if i <= n {
-            q.cursor = .Some(i)
-            if multi && i < n { toggle(mut q, i) }
-        }
-        return .Used
-    }
-    // Plain characters do nothing here and never slip into the message box.
-    if k.typed() { .Used } else { .Ignored }
-}
-
-priv fn back(mut q: PromptState) {
-    q.at -= 1
-    q.answers.truncate(q.at)
-    reset_question(mut q)
-}
-
-priv fn App.query_key(mut app: App, c: u64, k: Key) -> bool {
-    match query_step(mut app.chats[c].asks[0].query, k) {
-        .Ignored => false,
-        .Used => true,
-        .Finished => {
-            let id = app.chats[c].asks[0].request_id.clone()
-            app.emit(.AnswerPrompt(id.clone(), app.chats[c].asks[0].query.answers.clone()))
-            app.remove_ask(c, id)
-            true
-        },
-    }
-}
-
-/// Indexes of agents matching the quick-switch text, best first.
-pub fn App.matches(app: App) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let needle = app.finder.text()
-    if needle.is_empty() {
-        for i in 0..app.agents.len() { out.push(i) }
-        return out
-    }
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let scores: Vec<i64> = []
-    for i in 0..app.agents.len() {
-        if matcher.score_only(needle, app.agents[i].name) is .Some(score) {
-            let at = out.len()
-            while at > 0 && scores[at - 1] < score { at -= 1 }
-            out.insert(at, i) catch { std.NotFound { .. } => out.push(i) }
-            scores.insert(at, score) catch { std.NotFound { .. } => scores.push(score) }
-        }
-    }
-    out
-}
-
-priv fn App.panel_key(mut app: App, k: Key) -> tui.Action {
-    let esc = k.code == terminal.KEY_ESCAPE
-    let up = k.code == terminal.KEY_UP
-    let down = k.code == terminal.KEY_DOWN
-    match app.panel {
-        .Help => {
-            if esc || k.code == terminal.KEY_F1 || k.code == '?' || k.code == 'q' || k.plain(terminal.KEY_ENTER) { app.panel = .None }
-            if up && app.pick > 0 { app.pick -= 1 }
-            if down { app.pick += 1 }
-        },
-        .Switcher => {
-            let found = app.matches()
-            if esc || k.ctrl('k') {
-                app.panel = .None
-            } else if up {
-                if app.pick > 0 { app.pick -= 1 }
-            } else if down {
-                if app.pick + 1 < found.len() { app.pick += 1 }
-            } else if k.plain(terminal.KEY_ENTER) {
-                if app.pick < found.len() { app.switch_to(app.agents[found[app.pick]].id.clone()) }
-            } else if app.finder.handle_key(k.event()) == .Changed {
-                app.pick = 0
-            }
-        },
-        .Agents => {
-            if esc || k.ctrl('l') { app.panel = .None }
-            if up && app.pick > 0 { app.pick -= 1 }
-            if down && app.pick + 1 < app.agents.len() { app.pick += 1 }
-            if k.plain(terminal.KEY_ENTER) && app.pick < app.agents.len() { app.switch_to(app.agents[app.pick].id.clone()) }
-        },
-        .Queue => {
-            let c = app.chat_at(app.current)
-            let n = app.chats[c].queue.len()
-            if esc || k.ctrl('o') { app.panel = .None }
-            if up && app.pick > 0 { app.pick -= 1 }
-            if down && app.pick + 1 < n { app.pick += 1 }
-            if (k.code == terminal.KEY_DELETE || k.code == terminal.KEY_BACKSPACE || k.plain('x')) && app.pick < n {
-                app.emit(.CancelQueued(app.current.clone(), app.chats[c].queue[app.pick].id.clone()))
-            }
-        },
-        .None => {},
-    }
-    .Redraw
 }

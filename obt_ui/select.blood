@@ -1,0 +1,29 @@
+namespace obt_ui
+
+// Selecting text with the mouse.
+
+/// The selection. Nothing can be selected yet.
+@derive(Copy)
+pub struct Select {}
+
+pub fn Select.new() -> Select {
+    Select {}
+}
+
+/// A drag over the conversation, in screen coordinates.
+pub fn App.select_drag(mut app: App, phase: DragPhase, col: u64, row: u64, clicks: u64) -> tui.Action {
+    .None
+}
+
+/// Marks the selected text in the finished frame.
+pub fn App.select_paint(mut app: App, mut screen: Vec<Line>) {}
+
+/// Drops the selection. True when there was one.
+pub fn App.select_clear(mut app: App) -> bool {
+    false
+}
+
+/// Copies the selected text. False when nothing is selected.
+pub fn App.select_copy(mut app: App) -> bool {
+    false
+}

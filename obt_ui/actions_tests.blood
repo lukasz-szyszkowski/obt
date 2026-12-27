@@ -1,0 +1,30 @@
+namespace obt_ui
+
+test "the listed keys are distinct and the global ones resolve to their actions" {
+    let app = online()
+    let seen: Vec<str> = []
+    for spec in app.actions() {
+        if spec.keys.is_empty() { continue }
+        for k in seen { assert k != spec.keys }
+        seen.push(spec.keys.clone())
+    }
+    assert app.key_act(Key { code: terminal.KEY_F1, mods: 0 }) is .Some(a) && a == .Help
+    assert app.key_act(Key { code: 'k', mods: terminal.MOD_CTRL }) is .Some(b) && b == .Palette(.Agents)
+    assert app.key_act(Key { code: 'k', mods: 0 }).is_none()
+}
+
+test "an action does the same whoever asks for it" {
+    let app = online()
+    let _ = app.perform(.OpenChat(on("a2")))
+    assert app.current == on("a2") && has(sent_commands(mut app), "open a2")
+    let _ = app.perform(.NextChat)
+    assert app.current == on("a3")
+    let _ = app.perform(.Stop)
+    assert app.take_commands().len() == 1
+    app.apply(.TurnStarted(on("a3"), "t1"))
+    let _ = app.perform(.Stop)
+    assert has(sent_commands(mut app), "interrupt a3")
+    // Without thread support there is nothing to open.
+    let _ = app.perform(.NewThread)
+    assert app.current == on("a3") && app.take_commands().len() == 0
+}

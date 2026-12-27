@@ -1,0 +1,48 @@
+namespace obt_ui
+
+// "@Name" in the message box of a channel. No list is offered yet: the text goes as typed, and the
+// host reads names at its start.
+
+@derive(Copy)
+pub struct Mention {
+    pub pick: u64
+}
+
+pub fn Mention.new() -> Mention {
+    Mention { pick: 0 }
+}
+
+/// True when the list of names took the input, so nothing else must read it.
+pub fn App.mention_input(mut app: App, c: u64, input: Input) -> bool {
+    false
+}
+
+/// Draws the list of names over `body`, above its last `below` rows.
+pub fn App.mention_draw(app: App, c: u64, mut body: Vec<Line>, below: u64, width: u64) {}
+
+/// Who gets the message, for the right end of the box; "" when there is nothing to say.
+pub fn App.mention_to(app: App, chat: obt_model.ChatRef) -> str {
+    ""
+}
+
+/// The text as it is sent.
+pub fn App.mention_text(app: App, chat: obt_model.ChatRef, text: str) -> str {
+    text.clone()
+}
+
+/// Why the message cannot be sent; "" when it can.
+pub fn App.mention_refusal(app: App, chat: obt_model.ChatRef, text: str) -> str {
+    ""
+}
+
+/// `PickMention` puts the name into the box.
+pub fn App.mention_act(mut app: App, act: Act) -> tui.Action {
+    if act is .PickMention(id) && !app.current.owner_id.is_empty() {
+        let name = if id == "everyone" { "everyone" } else if app.agent_index(id) is .Some(a) { app.agents[a].name.clone() } else { "" }
+        if !name.is_empty() {
+            let c = app.chat_at(app.current)
+            let _ = app.chats[c].draft.paste("@$name ")
+        }
+    }
+    .Redraw
+}

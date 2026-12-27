@@ -1,0 +1,69 @@
+namespace obt_ui
+
+// Who works in a channel, and stopping them.
+
+@derive(Copy)
+pub struct Work {
+    pub pick: u64
+}
+
+pub fn Work.new() -> Work {
+    Work { pick: 0 }
+}
+
+/// Tasks of a channel that are not finished and not stopped.
+pub fn App.active_tasks(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.ChannelTask> {
+    let out: Vec<obt_model.ChannelTask> = []
+    let tasks = try { app.tasks.get(chat.owner_key())? } catch { std.NotFound { .. } => return out }
+    for t in tasks {
+        if t.state == .Queued || t.state == .Running || t.state == .Waiting { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The rows above the box: none unless someone works in the channel on screen. `with_card` says
+/// that a question or approval takes room too.
+pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> Vec<Line> {
+    if app.current.is_agent() { return [] }
+    let n = app.active_tasks(app.current).len()
+    if n == 0 { return [] }
+    [app.one("$n working", dim(), width)]
+}
+
+/// Asks before stopping several agents at once.
+pub fn App.stop_window(mut app: App) -> tui.Action {
+    app.panel = .Work
+    app.work.pick = 0
+    .Redraw
+}
+
+pub fn App.work_draw(app: App, mut screen: Vec<Line>) {
+    let area = app.layout
+    let n = app.active_tasks(app.current).len()
+    let rows: Vec<Line> = [
+        line("Stop all $n tasks", St { ink: .Accent, bold: true }),
+        app.one("Enter stop · Esc close", dim(), area.body_w),
+    ]
+    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+}
+
+pub fn App.work_input(mut app: App, input: Input) -> tui.Action {
+    if input is .Key(k) {
+        if k.plain(terminal.KEY_ENTER) {
+            app.panel = .None
+            app.emit(.Interrupt(app.current.root()))
+        }
+        if k.code == terminal.KEY_ESCAPE { app.panel = .None }
+    }
+    .Redraw
+}
+
+/// `Members` has no window yet.
+pub fn App.work_act(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .StopTask(id) => app.emit(.StopTask(app.current.root(), id.clone())),
+        .StopAll => app.emit(.Interrupt(app.current.root())),
+        _ => {},
+    }
+    .Redraw
+}

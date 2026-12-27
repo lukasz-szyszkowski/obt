@@ -1,0 +1,8 @@
+namespace obt_net
+
+test "without folder support a change is refused" {
+    let e = Engine.new("/tmp/obt-layout")
+    e.layout_command(.CreateFolder("Work", ""))
+    let events = e.take_events()
+    assert events.len() == 1 && events[0].event is .Refused(_, what, _) && what == "create-folder"
+}

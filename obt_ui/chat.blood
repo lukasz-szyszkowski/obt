@@ -24,42 +24,8 @@ pub struct Older {
     pub cursor: str
 }
 
-pub struct PromptState {
-    pub prompt: obt_model.Prompt
-    pub at: u64
-    // Nothing selected at first: a stray Enter must not send an answer.
-    pub cursor: Option<u64>
-    pub checked: Vec<u64>
-    pub answers: Vec<obt_model.Answer>
-    pub custom: tui.TextInputState
-}
-
-/// A pending question or approval, in arrival order. Only the field matching `is_permit` is used.
-pub struct Ask {
-    pub request_id: str
-    pub is_permit: bool
-    pub permit: obt_model.Approval
-    pub query: PromptState
-}
-
-pub fn Ask.approval(move permit: obt_model.Approval) -> Ask {
-    let id = permit.request_id.clone()
-    let none = obt_model.Prompt { request_id: "", agent_id: "", questions: [] }
-    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none) }
-}
-
-pub fn Ask.question(move prompt: obt_model.Prompt) -> Ask {
-    let id = prompt.request_id.clone()
-    let none = obt_model.Approval { request_id: "", agent_id: "", kind: "", command: "", cwd: "", reason: "", detail: "" }
-    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt) }
-}
-
-pub fn PromptState.new(move prompt: obt_model.Prompt) -> PromptState {
-    PromptState { prompt, at: 0, cursor: .None, checked: [], answers: [], custom: tui.TextInputState.single_line() }
-}
-
 pub struct Chat {
-    pub id: str
+    pub chat: obt_model.ChatRef
     pub entries: Vec<Entry>
     pub list: tui.VList
     pub loaded: bool
@@ -79,10 +45,7 @@ pub struct Chat {
     pub steps: Vec<obt_model.Step>
     pub draft: tui.TextInputState
     pub queue: Vec<obt_model.QueueItem>
-    pub asks: Vec<Ask>
-    // Whether keys go to the question or to the message box.
-    pub ask_focus: bool
-    pub panel_scroll: u64
+    pub cards: ChatCards
     pub new_below: bool
     pub marked_id: str
     pub history_at: Option<u64>
@@ -90,11 +53,11 @@ pub struct Chat {
     pub formatted: u64
 }
 
-pub fn Chat.new(id: str) -> Chat {
+pub fn Chat.new(chat: obt_model.ChatRef) -> Chat {
     let list = tui.VList.new(64)
     list.set_follow_tail(true, 0)
     Chat {
-        id: id.clone(),
+        chat: chat.clone(),
         entries: [],
         list,
         loaded: false,
@@ -111,9 +74,7 @@ pub fn Chat.new(id: str) -> Chat {
         steps: [],
         draft: tui.TextInputState.multiline(),
         queue: [],
-        asks: [],
-        ask_focus: false,
-        panel_scroll: 0,
+        cards: ChatCards.new(),
         new_below: false,
         marked_id: "",
         history_at: .None,
@@ -132,16 +93,6 @@ priv fn estimate(e: Entry, width: u64) -> i64 {
     let newlines = std.bytes.count_byte(bytes, 10u8)
     let room = if width > 4 { width - 2 } else { 2 }
     (newlines + e.msg.text.len() / room + 2).to_i64()
-}
-
-priv fn prefixed(mut out: Vec<Line>, move body: Vec<Line>, first: str, first_st: St) {
-    let head = true
-    for l in move body {
-        let spans: Vec<Span> = [span(if head { first } else { "  " }, first_st)]
-        for s in l.spans { spans.push(s.clone()) }
-        out.push(Line { spans })
-        head = false
-    }
 }
 
 priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod) -> Vec<Line> {
@@ -275,7 +226,7 @@ priv fn known(ids: Vec<str>, id: str) -> bool {
 /// An older page is prepended; the newest page replaces the tail of the conversation.
 pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i64) {
     let at = anchor(c, vh)
-    let obt_model.Page { agent_id: _, active_turn_id, revision, messages, older_cursor, older, turn_age_ms } = move page
+    let obt_model.Page { chat: _, active_turn_id, revision, messages, older_cursor, older, turn_age_ms } = move page
     if older {
         let fresh: Vec<Entry> = []
         for m in move messages {
@@ -382,7 +333,7 @@ pub fn Chat.delta(mut c: Chat, move d: obt_model.Delta, width: u64) {
     if !c.loaded { return }
     if d.revision != 0 && d.revision <= c.revision { return }
     if d.revision != 0 { c.revision = d.revision }
-    let obt_model.Delta { agent_id: _, turn_id, message_id, text, created_at, revision: _, item_type } = move d
+    let obt_model.Delta { chat: _, turn_id, message_id, text, created_at, revision: _, item_type } = move d
     let at = c.find(message_id) ?? c.entries.len()
     if at < c.entries.len() {
         c.entries[at].msg.text.push(text)
@@ -391,8 +342,10 @@ pub fn Chat.delta(mut c: Chat, move d: obt_model.Delta, width: u64) {
     } else {
         let msg = obt_model.Message {
             id: move message_id,
+            sequence: 0,
             turn_id: move turn_id,
             author: .Assistant,
+            sender_id: "",
             sender: "",
             text: move text,
             created_at: move created_at,

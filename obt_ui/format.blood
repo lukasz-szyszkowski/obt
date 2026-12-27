@@ -4,7 +4,12 @@ namespace obt_ui
 
 /// Colour role. The theme picks the colour at draw time, so cached lines do not depend on it.
 @derive(Copy, Eq)
-pub enum Ink { Plain, Dim, Title, Accent, Link, Code, Ok, Warn, Danger }
+/// `Author` is the colour of one of six writers in a channel, 0 to 5.
+pub enum Ink { Plain, Dim, Title, Accent, Link, Code, Ok, Warn, Danger, Rule, Author(u8) }
+
+/// What a span lies on.
+@derive(Copy, Eq)
+pub enum Ground { Base, Card, Select }
 
 @derive(Copy)
 pub struct St {
@@ -14,15 +19,22 @@ pub struct St {
     pub underline: bool = false
     pub strike: bool = false
     pub reverse: bool = false
+    pub ground: Ground = .Base
 }
 
 pub struct Span {
     pub text: str
     pub st: St
+    // What a click on this text does.
+    pub hit: Option<Act> = .None
+    // Frame, marker or padding: not part of the text when it is copied.
+    pub deco: bool = false
 }
 
 pub struct Line {
     pub spans: Vec<Span>
+    // Continues the line above: a break added by wrapping, not by the author.
+    pub joined: bool = false
 }
 
 pub fn span(text: str, st: St) -> Span {
@@ -51,6 +63,29 @@ pub fn Line.cols(l: Line, wm: ui.tokens.WidthMethod) -> u64 {
     let n: u64 = 0
     for s in l.spans { n += ui.tokens.str_width_with(s.text, wm) }
     n
+}
+
+pub fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+pub fn rule(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push("─") }
+    out
+}
+
+/// Appends `body` with `first` in front of its first line and two spaces in front of the others.
+pub fn prefixed(mut out: Vec<Line>, move body: Vec<Line>, first: str, first_st: St) {
+    let head = true
+    for l in move body {
+        let spans: Vec<Span> = [span(if head { first } else { "  " }, first_st)]
+        for s in l.spans { spans.push(s.clone()) }
+        out.push(Line { spans, joined: l.joined })
+        head = false
+    }
 }
 
 /// Network text without ANSI sequences and control characters. Newlines stay.

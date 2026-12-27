@@ -1,0 +1,58 @@
+namespace obt_ui
+
+// The menu of actions of a row, moving to a folder and folder names. So far the window only shows
+// what it is about.
+
+@derive(Eq)
+pub enum MenuTarget {
+    // The main conversation of an agent or channel, or a thread.
+    Chat(obt_model.ChatRef)
+    // folder id
+    Folder(str)
+}
+
+pub struct Menu {
+    pub target: Option<MenuTarget>
+    pub pick: u64
+}
+
+pub fn Menu.new() -> Menu {
+    Menu { target: .None, pick: 0 }
+}
+
+pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
+    app.menu.target = .Some(target.clone())
+    app.menu.pick = 0
+    app.panel = .Menu
+    .Redraw
+}
+
+/// The right button: the menu of what the left one would open there.
+pub fn App.context_menu(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .OpenChat(chat) => app.open_menu(.Chat(chat.clone())),
+        .ToggleFolder(id) => app.open_menu(.Folder(id.clone())),
+        _ => .None,
+    }
+}
+
+pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
+    let area = app.layout
+    let rows: Vec<Line> = [line("Actions", St { ink: .Accent, bold: true }), app.one("Esc close", dim(), area.body_w)]
+    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+}
+
+pub fn App.menu_input(mut app: App, input: Input) -> tui.Action {
+    if input is .Key(k) && k.code == terminal.KEY_ESCAPE { app.panel = .None }
+    .Redraw
+}
+
+/// Actions of the menu that are not carried out yet.
+pub fn App.menu_act(mut app: App, act: Act) -> tui.Action {
+    .Redraw
+}
+
+/// The host turned a change down; `what` is the word of `Event.Refused`.
+pub fn App.change_refused(mut app: App, chat: obt_model.ChatRef, what: str, reason: str) {
+    app.notice = clean_line(reason)
+}

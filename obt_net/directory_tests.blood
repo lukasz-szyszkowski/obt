@@ -24,7 +24,7 @@ priv fn signed_handover(old_seed: [u8; 32], new_seed: [u8; 32], signer: [u8; 32]
 }
 
 priv fn host_with(key: str, move handovers: Vec<Handover>) -> Host {
-    Host { id: "h", name: "n", online: true, key_pem: key.clone(), handovers }
+    Host { id: "h", name: "n", state: .Unknown, key_pem: key.clone(), handovers }
 }
 
 test "a changed host key needs a handover signed by the old key" {
@@ -40,7 +40,7 @@ test "a changed host key needs a handover signed by the old key" {
 
 test "the host list keeps keys and ignores unknown fields" {
     let hosts = decode_hosts(r#"{"hosts":[{"hostId":"h1","name":"Home","devicePublicKey":"K","role":"owner","x":{}}]}"#)?
-    assert hosts.len() == 1 && hosts[0].id == "h1" && hosts[0].name == "Home" && hosts[0].online && hosts[0].key_pem == "K"
+    assert hosts.len() == 1 && hosts[0].id == "h1" && hosts[0].name == "Home" && hosts[0].state == .Unknown && hosts[0].key_pem == "K"
 }
 
 /// A host list with two hosts; the first carries `handovers` as its key handover list.
@@ -108,4 +108,10 @@ test "a changed key stays refused when the handover list is broken" {
     w.end_object()
     let hosts = decode_hosts(w.finish())?
     assert hosts.len() == 1 && trusted_key(old, hosts[0]) == old
+}
+
+test "a server is online or offline only when the service says so" {
+    let hosts = decode_hosts(r#"{"hosts":[{"hostId":"h1","online":true},{"hostId":"h2","online":false},{"hostId":"h3","online":null},{"hostId":"h4"}]}"#)?
+    assert hosts[0].state == .Online && hosts[1].state == .Offline
+    assert hosts[2].state == .Unknown && hosts[3].state == .Unknown
 }

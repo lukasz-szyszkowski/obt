@@ -10,6 +10,8 @@ pub struct AgentInfo {
     pub model: str
     pub preview: str
     pub updated_at: str
+    /// The thread of the main chat; prompts and approvals of that chat name it.
+    pub thread_id: str
 }
 
 pub struct Ref {
@@ -46,6 +48,8 @@ pub enum Change {
     QueueSnapshot { agent_id: str, items: Vec<obt_model.QueueItem> }
     Runtime(Snapshot)
     Problem { message: str }
+    /// A kind the engine does not read itself; the parts that serve a feature get it whole.
+    Other { kind: str, payload: str }
     Ignored
 }
 
@@ -60,6 +64,15 @@ fn text_or(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
         if value.kind()? is .Str { return value.as_str()? }
     }
     ""
+}
+
+/// The chat of a prompt or an approval. They name the host thread; which one is the main chat
+/// only the agent list tells, so the engine maps it from there.
+fn asking_chat(c: std.json.Cursor) -> obt_model.ChatRef fails { std.json.Bad } {
+    let agent = agent_id_of(c)?
+    let thread = text_or(c, "threadId")?
+    let main = obt_model.ChatRef.main(agent)
+    if thread.is_empty() { main } else { obt_model.ChatRef.unknown(main, thread) }
 }
 
 /// Raw JSON of a field, e.g. `requestId`, which is sent back unchanged.
@@ -91,6 +104,7 @@ pub fn decode_agent_list(list: std.json.Cursor) -> Vec<AgentInfo> fails { std.js
             model: text_or(item, "model")?,
             preview: text_or(item, "preview")?,
             updated_at: text_or(item, "updatedAt")?,
+            thread_id: text_or(item, "threadId")?,
         })
     }
     out
@@ -140,8 +154,12 @@ pub fn decode_message(c: std.json.Cursor, names: Map<str, str>) -> obt_model.Mes
     let author = text_or(c, "author")?
     let status = text_or(c, "status")?
     let sender = ""
+    let sender_id = ""
     if c.opt_field("senderMember")? is .Some(member) {
-        if member.kind()? is .Object { sender = text_or(member, "name")? }
+        if member.kind()? is .Object {
+            sender = text_or(member, "name")?
+            sender_id = text_or(member, "id")?
+        }
     }
     let from = text_or(c, "senderAgentId")?
     let from_bot = text_or(c, "senderBotId")?
@@ -149,13 +167,16 @@ pub fn decode_message(c: std.json.Cursor, names: Map<str, str>) -> obt_model.Mes
     if sender.len() == 0 && sender_agent.len() > 0 {
         sender = names.get(sender_agent) ?? sender_agent.clone()
     }
+    if sender_id.is_empty() { sender_id = sender_agent.clone() }
     obt_model.Message {
         id: text_or(c, "id")?,
+        sequence: 0,
         turn_id: text_or(c, "turnId")?,
         author: if author == "user" { obt_model.Author.User }
             else if author == "assistant" { obt_model.Author.Assistant }
             else if author == "system" { obt_model.Author.System }
             else { obt_model.Author.Agent },
+        sender_id,
         sender,
         text: text_or(c, "text")?,
         created_at: text_or(c, "createdAt")?,
@@ -195,7 +216,7 @@ pub fn decode_page(body: str, older: bool, names: Map<str, str>, now_unix_ms: i6
         if info.bool_or("hasOlder", false)? { older_cursor = text_or(info, "olderCursor")? }
     }
     obt_model.Page {
-        agent_id: agent_id_of(c)?,
+        chat: obt_model.ChatRef.main(agent_id_of(c)?),
         active_turn_id,
         revision: c.u64_or("revision", 0)?,
         messages,
@@ -243,7 +264,8 @@ pub fn decode_prompt(c: std.json.Cursor) -> obt_model.Prompt fails { std.json.Ba
             choices,
         })
     }
-    obt_model.Prompt { request_id: raw_of(c, "requestId")?, agent_id: agent_id_of(c)?, questions }
+    obt_model.Prompt { request_id: raw_of(c, "requestId")?, chat: asking_chat(c)?,
+        agent_id: agent_id_of(c)?, questions }
 }
 
 pub fn decode_approval(c: std.json.Cursor) -> obt_model.Approval fails { std.json.Bad, LinkError } {
@@ -255,6 +277,7 @@ pub fn decode_approval(c: std.json.Cursor) -> obt_model.Approval fails { std.jso
     let detail = if root.len() > 0 { root } else { permissions }
     obt_model.Approval {
         request_id: raw_of(c, "requestId")?,
+        chat: asking_chat(c)?,
         agent_id: agent_id_of(c)?,
         kind: text_or(c, "kind")?,
         command: text_or(c, "command")?,
@@ -304,7 +327,7 @@ pub fn decode_event(payload: str) -> Change fails { std.json.Bad, LinkError } {
     let kind = text_or(c, "type")?
     if kind == "conversation-delta" {
         return Change.Text(obt_model.Delta {
-            agent_id: agent_id_of(c)?,
+            chat: obt_model.ChatRef.main(agent_id_of(c)?),
             turn_id: text_or(c, "turnId")?,
             message_id: text_or(c, "messageId")?,
             text: text_or(c, "delta")?,
@@ -348,7 +371,7 @@ pub fn decode_event(payload: str) -> Change fails { std.json.Bad, LinkError } {
         return Change.Runtime(Snapshot { turns, approvals, complete: snapshot.bool_or("attentionComplete", false)? })
     }
     if kind == "error" { return Change.Problem { message: text_or(c, "message")? } }
-    Change.Ignored
+    Change.Other { kind, payload: payload.clone() }
 }
 
 pub fn send_body(text: str, client_id: str) -> str {

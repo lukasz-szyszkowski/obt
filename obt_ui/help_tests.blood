@@ -1,0 +1,17 @@
+namespace obt_ui
+
+test "F1 and ? in an empty box show help" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        press(mut app, terminal.KEY_F1)
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Help") && screen.contains("Alt+Enter, Ctrl+J") && screen.contains("Ctrl+Y, Ctrl+N")
+        press(mut app, terminal.KEY_ESCAPE)
+        press(mut app, '?')
+        assert app.panel == .Help
+        press(mut app, '?')
+        type_text(mut app, "so?")
+        assert app.panel == .None && app.chats[0].draft.text() == "so?"
+    }
+}

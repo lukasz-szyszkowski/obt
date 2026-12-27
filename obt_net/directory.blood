@@ -18,7 +18,7 @@ const HANDOVER_LIMIT: u64 = 32
 pub struct Host {
     pub id: str
     pub name: str
-    pub online: bool
+    pub state: obt_model.ServerState
     pub key_pem: str
     pub handovers: Vec<Handover>
 }
@@ -35,8 +35,11 @@ pub fn decode_hosts(body: str) -> Vec<Host> fails { std.json.Bad } {
         out.push(Host {
             id: item.str_or("hostId", "")?,
             name: item.str_or("name", "")?,
-            // The list does not always report availability; a missing field means "may be up".
-            online: item.bool_or("online", true)?,
+            // The service does not report availability today, so a missing field is not "online".
+            state: match item.opt_bool("online")? {
+                .Some(up) => if up { obt_model.ServerState.Online } else { obt_model.ServerState.Offline },
+                .None => obt_model.ServerState.Unknown,
+            },
             key_pem: item.str_or("devicePublicKey", "")?,
             handovers,
         })

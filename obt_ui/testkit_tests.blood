@@ -1,0 +1,188 @@
+namespace obt_ui
+
+// What the test files of this package share: a terminal, keys, events and a signed-in app.
+
+@derive(Copy)
+pub struct Size {
+    pub cols: u16
+    pub rows: u16
+}
+
+priv fn sizes() -> Vec<Size> {
+    [Size { cols: 60, rows: 15 }, Size { cols: 80, rows: 24 }, Size { cols: 160, rows: 50 }]
+}
+
+priv fn draw(mut t: tui.TestApp<u8>, mut app: App) -> str {
+    let _ = t.draw { mut v => app.draw(mut v) }
+    t.text()
+}
+
+priv fn key(mut app: App, code: u32, mods: u8) -> tui.Action {
+    app.on_event(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"")
+}
+
+priv fn press(mut app: App, code: u32) {
+    let _ = key(mut app, code, 0)
+}
+
+priv fn ctrl(mut app: App, letter: u32) -> tui.Action {
+    key(mut app, letter, terminal.MOD_CTRL)
+}
+
+priv fn type_text(mut app: App, text: str) {
+    for c in text.chars() { press(mut app, c) }
+}
+
+/// Bytes as a terminal (tmux) sends them, through the same path as the terminal loop.
+priv fn wire(mut t: tui.TestApp<u8>, mut app: App, mut lf: LineFeeds, bytes: str) {
+    let out = std.bytes.Bytes.new()
+    lf.rewrite(std.bytes.of_str(bytes).view_of(), mut out)
+    let events = t.feed_bytes(out.view_of())
+    for ev in events {
+        let _ = app.on_event(ev, t.rt.rx.view_of())
+    }
+}
+
+priv fn on(agent_id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef.main(agent_id)
+}
+
+priv fn server(id: str, name: str, state: obt_model.ServerState) -> obt_model.Server {
+    obt_model.Server { id: id.clone(), name: name.clone(), state, unread: 0, waiting: [], seen_ms: 0 }
+}
+
+priv fn agent(id: str, name: str) -> obt_model.Agent {
+    obt_model.Agent { id: id.clone(), name: name.clone(), title: "", model: "model-x", preview: "", updated_at: "", busy: false, unread: 0, thread_unread: 0 }
+}
+
+priv fn msg(id: str, author: obt_model.Author, text: str) -> obt_model.Message {
+    obt_model.Message { id: id.clone(), sequence: 0, turn_id: "", author, sender_id: "", sender: "", text: text.clone(), created_at: "", status: .Completed, item_type: "", extra: "" }
+}
+
+priv fn page(agent_id: str, move messages: Vec<obt_model.Message>, older_cursor: str, older: bool) -> obt_model.Event {
+    .PageLoaded(obt_model.Page { chat: on(agent_id), active_turn_id: "", revision: 1, messages, older_cursor: older_cursor.clone(), older, turn_age_ms: 0 })
+}
+
+priv fn delta(agent_id: str, message_id: str, text: str, revision: u64) -> obt_model.Event {
+    .TextDelta(obt_model.Delta { chat: on(agent_id), turn_id: "t1", message_id: message_id.clone(), text: text.clone(), created_at: "", revision, item_type: "" })
+}
+
+priv fn numbered(from: u64, to: u64) -> Vec<obt_model.Message> {
+    let out: Vec<obt_model.Message> = []
+    for i in from..to {
+        out.push(msg("m$i", if i % 2 == 0 { .User } else { .Assistant }, "message number $i"))
+    }
+    out
+}
+
+/// A signed-in app with three agents and the first conversation loaded empty.
+priv fn online() -> App {
+    let app = App.new("test")
+    app.apply(.Servers([server("s1", "home", .Online)]))
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot"), agent("a3", "Chronicler")]))
+    app.apply(page("a1", [], "", false))
+    let _ = app.take_commands()
+    app
+}
+
+/// "agent" for a main chat, "agent/thread" for another one.
+priv fn where_of(chat: obt_model.ChatRef) -> str {
+    if chat.is_main() { chat.owner_id.clone() } else { "${chat.owner_id}/${chat.thread_id}" }
+}
+
+priv fn sent_commands(mut app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in app.take_commands() {
+        out.push(match c {
+            .RequestCode(email) => "code $email",
+            .VerifyCode(email, code) => "verify $email $code",
+            .Logout => "logout",
+            .SelectServer(id, epoch) => "server $id $epoch",
+            .RefreshAgents => "refresh",
+            .OpenChat(chat) => "open ${where_of(chat)}",
+            .LoadOlder(chat, cur) => "older ${where_of(chat)} $cur",
+            .Send(chat, text, id) => "send ${where_of(chat)} [$text] $id",
+            .Interrupt(chat) => "interrupt ${where_of(chat)}",
+            .MarkRead(chat, m) => "read ${where_of(chat)} $m",
+            .AnswerPrompt(id, answers) => {
+                let line = "answer $id"
+                for an in answers {
+                    line.push(" ${an.question_id}=")
+                    line.push(std.text.join(an.values, "|"))
+                }
+                line
+            },
+            .AnswerApproval(id, ok) => "approval $id $ok",
+            .CancelQueued(chat, id) => "cancel ${where_of(chat)} $id",
+            .MarkAllRead(chats) => "read all ${chats.len()}",
+            .LoadThreads(o) => "threads ${o.owner_id}",
+            .LoadArchived(o, _, _) => "archived ${o.owner_id}",
+            .StartThread(o, text, id) => "start ${o.owner_id} [$text] $id",
+            .RenameThread(chat, title) => "rename ${where_of(chat)} $title",
+            .ArchiveThread(chat) => "archive ${where_of(chat)}",
+            .RestoreThread(chat) => "restore ${where_of(chat)}",
+            .StopTask(chat, task) => "stop ${where_of(chat)} $task",
+            .CreateFolder(name, parent) => "new folder $name in [$parent]",
+            .RenameFolder(id, name) => "rename folder $id $name",
+            .DeleteFolder(id) => "delete folder $id",
+            .MoveFolder(id, parent, before) => "move folder $id in [$parent] before [$before]",
+            .PlaceChat(chat, folder, before) => "place ${where_of(chat)} in [$folder] before [$before]",
+            .SetPins(pins) => "pins ${pins.top.len()} ${pins.in_folder.len()}",
+            .SaveState(_) => "save",
+            .Reconnect => "reconnect",
+            .Quit => "quit",
+        })
+    }
+    out
+}
+
+priv fn has(list: Vec<str>, needle: str) -> bool {
+    for x in list {
+        if x.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn row_of(screen: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for l in screen.lines() {
+        if l.contains(needle) { return n }
+        n += 1
+    }
+    n
+}
+
+priv fn choice(label: str, description: str) -> obt_model.Choice {
+    obt_model.Choice { label: label.clone(), description: description.clone() }
+}
+
+priv fn question(id: str, text: str, secret: bool, multi: bool, move choices: Vec<obt_model.Choice>) -> obt_model.Question {
+    obt_model.Question { id: id.clone(), header: "Pick", text: text.clone(), detail: "", secret, multi, choices }
+}
+
+priv fn asked_in(chat: obt_model.ChatRef, request_id: str, move questions: Vec<obt_model.Question>) -> obt_model.Event {
+    .PromptAsked(obt_model.Prompt { request_id: request_id.clone(), chat: chat.clone(), agent_id: chat.owner_id.clone(), questions })
+}
+
+priv fn asked(agent_id: str, move questions: Vec<obt_model.Question>) -> obt_model.Event {
+    asked_in(on(agent_id), "\"r1\"", move questions)
+}
+
+priv fn request_in(chat: obt_model.ChatRef, request_id: str, command: str) -> obt_model.Event {
+    .ApprovalAsked(obt_model.Approval { request_id: request_id.clone(), chat: chat.clone(), agent_id: chat.owner_id.clone(), kind: "command", command: command.clone(), cwd: "/srv/app", reason: "cleanup", detail: "" })
+}
+
+priv fn request(agent_id: str, request_id: str, command: str) -> obt_model.Event {
+    request_in(on(agent_id), request_id, command)
+}
+
+priv fn approval(agent_id: str, command: str) -> obt_model.Event {
+    request(agent_id, "7", command)
+}
+
+/// Shows the screen and lets the time pass after which an approval can be answered.
+priv fn read_it(mut t: tui.TestApp<u8>, mut app: App) {
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 1500)
+}

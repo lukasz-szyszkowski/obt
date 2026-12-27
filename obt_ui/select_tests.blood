@@ -1,0 +1,10 @@
+namespace obt_ui
+
+test "with nothing selected Ctrl+C asks to quit and Esc still interrupts" {
+    let app = online()
+    assert !app.select_copy() && !app.select_clear()
+    app.apply(.TurnStarted(on("a1"), "t1"))
+    press(mut app, terminal.KEY_ESCAPE)
+    assert has(sent_commands(mut app), "interrupt a1")
+    assert ctrl(mut app, 'c') == .Redraw && app.armed_quit
+}

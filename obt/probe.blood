@@ -26,10 +26,20 @@ fn kind_of(event: obt_model.Event) -> str {
         .LoggedIn(_) => "LoggedIn",
         .LoggedOut => "LoggedOut",
         .Servers(_) => "Servers",
+        .ServerChanged(_) => "ServerChanged",
         .Connecting(_) => "Connecting",
         .Online(_) => "Online",
         .Offline(_, _) => "Offline",
+        .Supports(_) => "Supports",
         .Agents(_) => "Agents",
+        .Channels(_) => "Channels",
+        .ChannelTasks(_, _) => "ChannelTasks",
+        .Folders(_) => "Folders",
+        .Pins(_) => "Pins",
+        .Threads(_, _) => "Threads",
+        .ArchivedThreads(_) => "ArchivedThreads",
+        .ThreadStarted(_, _, _) => "ThreadStarted",
+        .ThreadFailed(_, _) => "ThreadFailed",
         .PageLoaded(_) => "PageLoaded",
         .OlderFailed(_, _) => "OlderFailed",
         .TextDelta(_) => "TextDelta",
@@ -43,6 +53,8 @@ fn kind_of(event: obt_model.Event) -> str {
         .Queue(_, _) => "Queue",
         .Sent(_) => "Sent",
         .SendFailed(_, _) => "SendFailed",
+        .StateLoaded(_) => "StateLoaded",
+        .Refused(_, _, _) => "Refused",
         .Failure(_) => "Failure",
         .Fatal(_) => "Fatal",
     }
@@ -53,10 +65,10 @@ fn order(commands: std.sync.Channel<obt_model.Command>, move command: obt_model.
 }
 
 /// The next event, or `None` after `deadline_ns`. Sleeps on the wake channel like the interface will.
-fn next_event(events: std.sync.Channel<obt_model.Event>, wake: terminal.WakeChannel, deadline_ns: u64) -> Option<obt_model.Event>
+fn next_event(events: std.sync.Channel<obt_model.Incoming>, wake: terminal.WakeChannel, deadline_ns: u64) -> Option<obt_model.Event>
     needs { std.sys.Clock, terminal.TermWakeCtlSys, std.os.Libc } {
     loop {
-        if events.try_recv() is .Ok(event) { return .Some(event.clone()) }
+        if events.try_recv() is .Ok(incoming) { return .Some(incoming.event.clone()) }
         let now = std.sys.Clock.now()
         if now >= deadline_ns { return .None }
         if wake.wait(-1i32, -1i32, (deadline_ns - now).to_i64()) < 0i32 { return .None }
@@ -72,10 +84,19 @@ fn pick_server(servers: Vec<obt_model.Server>) -> Option<str> needs { std.sys.En
         return .None
     }
     for i in 0..servers.len() {
-        if servers[i].online { return .Some(servers[i].id.clone()) }
+        if servers[i].state != .Offline { return .Some(servers[i].id.clone()) }
     }
     if servers.len() > 0 { return .Some(servers[0].id.clone()) }
     .None
+}
+
+fn state_name(state: obt_model.ServerState) -> str {
+    match state {
+        .Unknown => "unknown",
+        .Offline => "offline",
+        .Connecting => "connecting",
+        .Online => "online",
+    }
 }
 
 fn find_agent(agents: Vec<obt_model.Agent>, name: str) -> Option<u64> {
@@ -102,7 +123,7 @@ struct Job {
 fn drive(
     job: Job,
     commands: std.sync.Channel<obt_model.Command>,
-    events: std.sync.Channel<obt_model.Event>,
+    events: std.sync.Channel<obt_model.Incoming>,
     wake: terminal.WakeChannel,
 ) -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, terminal.TermWakeCtlSys, std.os.Libc } {
@@ -170,8 +191,7 @@ fn drive(
             .Servers(servers) => {
                 if job.command == "servers" {
                     for i in 0..servers.len() {
-                        let state = if servers[i].online { "online" } else { "offline" }
-                        say("${servers[i].name}  id=${servers[i].id} ${state}")
+                        say("${servers[i].name}  id=${servers[i].id} ${state_name(servers[i].state)}")
                     }
                     if servers.len() == 0 { say("no servers") }
                     return 0u8
@@ -181,7 +201,7 @@ fn drive(
                         say("no matching server")
                         return 1u8
                     }
-                    order(commands, obt_model.Command.SelectServer(id))
+                    order(commands, obt_model.Command.SelectServer(id, 1))
                 }
             },
             .Connecting(name) => say("${stamp(started)} connecting to ${name}"),
@@ -209,11 +229,11 @@ fn drive(
                     }
                     agent_id = agents[index].id.clone()
                     was_busy = agents[index].busy
-                    order(commands, obt_model.Command.OpenAgent(agent_id.clone()))
+                    order(commands, obt_model.Command.OpenChat(obt_model.ChatRef.main(agent_id)))
                 }
             },
             .PageLoaded(page) => {
-                if job.command == "send" && client_id.len() == 0 && page.agent_id == agent_id {
+                if job.command == "send" && client_id.len() == 0 && page.chat == obt_model.ChatRef.main(agent_id) {
                     let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => Vec.new() }
                     if bytes.len() != 16 {
                         say("no randomness from the system")
@@ -224,7 +244,7 @@ fn drive(
                     sent_at = std.sys.Clock.now()
                     deadline = sent_at + TURN_TIMEOUT_S * SEC_NS
                     say("${stamp(sent_at)} sending")
-                    order(commands, obt_model.Command.Send(agent_id.clone(), job.second.clone(), client_id.clone()))
+                    order(commands, obt_model.Command.Send(obt_model.ChatRef.main(agent_id), job.second.clone(), client_id.clone()))
                 }
             },
             .Sent(id) => {
@@ -236,29 +256,29 @@ fn drive(
                     return 1u8
                 }
             },
-            .TurnStarted(agent, _) => {
-                if client_id.len() > 0 && agent == agent_id {
+            .TurnStarted(chat, _) => {
+                if client_id.len() > 0 && chat == obt_model.ChatRef.main(agent_id) {
                     turn_seen = true
                     say("${stamp(sent_at)} turn started")
                 }
             },
             .TextDelta(delta) => {
-                if client_id.len() > 0 && delta.agent_id == agent_id {
+                if client_id.len() > 0 && delta.chat == obt_model.ChatRef.main(agent_id) {
                     say("${stamp(sent_at)} ${delta.text}")
                 }
             },
-            .TurnProgress(agent, detail) => {
-                if client_id.len() > 0 && agent == agent_id { say("${stamp(sent_at)} step: ${detail}") }
+            .TurnProgress(chat, detail) => {
+                if client_id.len() > 0 && chat == obt_model.ChatRef.main(agent_id) { say("${stamp(sent_at)} step: ${detail}") }
             },
             .PromptAsked(prompt) => {
-                if prompt.agent_id == agent_id { say("${stamp(sent_at)} the agent asks a question") }
+                if prompt.chat.of_agent(agent_id) { say("${stamp(sent_at)} the agent asks a question") }
             },
             .ApprovalAsked(approval) => {
-                if approval.agent_id == agent_id { say("${stamp(sent_at)} the agent asks for approval") }
+                if approval.chat.of_agent(agent_id) { say("${stamp(sent_at)} the agent asks for approval") }
             },
-            .TurnCompleted(agent, status) => {
+            .TurnCompleted(chat, status) => {
                 // A turn that was already running when we sent ends before ours starts.
-                if client_id.len() > 0 && agent == agent_id && (turn_seen || !was_busy) {
+                if client_id.len() > 0 && chat == obt_model.ChatRef.main(agent_id) && (turn_seen || !was_busy) {
                     say("${stamp(sent_at)} turn ${status}")
                     return 0u8
                 }
@@ -275,6 +295,18 @@ fn drive(
             .InputResolved(_, _) => (),
             .Queue(_, _) => (),
             .OlderFailed(_, _) => (),
+            .ServerChanged(_) => (),
+            .Supports(_) => (),
+            .Channels(_) => (),
+            .ChannelTasks(_, _) => (),
+            .Folders(_) => (),
+            .Pins(_) => (),
+            .Threads(_, _) => (),
+            .ArchivedThreads(_) => (),
+            .ThreadStarted(_, _, _) => (),
+            .ThreadFailed(_, _) => (),
+            .StateLoaded(_) => (),
+            .Refused(_, _, _) => (),
         }
     }
 }
@@ -299,7 +331,7 @@ pub fn main() -> u8 {
         }
         let commands = std.sync.Channel.unbounded<obt_model.Command>()
         defer std.sync.Channel.release(commands)
-        let events = std.sync.Channel.unbounded<obt_model.Event>()
+        let events = std.sync.Channel.unbounded<obt_model.Incoming>()
         defer std.sync.Channel.release(events)
         let wake = terminal.WakeChannel.open()
         let waker = wake.waker()

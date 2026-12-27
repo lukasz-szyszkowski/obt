@@ -1,0 +1,123 @@
+namespace obt_ui
+
+// Everything the user can ask for, and the keys that ask for it.
+
+@derive(Eq)
+pub enum Act {
+    Palette(Scope)
+    SelectServer(str)
+    OpenChat(obt_model.ChatRef)
+    // Show or hide the threads of an agent or channel; `More` shows all of them.
+    ToggleThreads(obt_model.ChatRef)
+    MoreThreads(obt_model.ChatRef)
+    // folder id
+    ToggleFolder(str)
+    // The menu of actions of a row: Alt+Enter and the right button.
+    Menu(MenuTarget)
+    MarkRead(obt_model.ChatRef)
+    MarkAllRead
+    Pin(obt_model.ChatRef)
+    Unpin(obt_model.ChatRef)
+    MoveToFolder(obt_model.ChatRef)
+    // parent folder id, "" for the top level
+    NewFolder(str)
+    // folder id
+    RenameFolder(str)
+    // Takes back the last move or archiving.
+    Undo
+    Members
+    // task id
+    StopTask(str)
+    StopAll
+    // agent id, or "everyone"
+    PickMention(str)
+    NewThread
+    RenameThread
+    ArchiveThread
+    RestoreThread(obt_model.ChatRef)
+    ShowArchived
+    NextWaiting
+    PrevChat
+    NextChat
+    // Move to the list of agents.
+    List
+    ToggleSidebar
+    WiderSidebar
+    NarrowerSidebar
+    Stop
+    Queue
+    // delivery id
+    CancelQueued(str)
+    Reconnect
+    ScrollStart
+    ScrollEnd
+    // id of the message or step to open or close
+    Expand(str)
+    CopyText(str)
+    CopyReply
+    CopyCode
+    // message id, number of the code block in it
+    CopyBlock(str, u64)
+    Allow
+    Deny
+    // index of the answer
+    Choose(u64)
+    SendAnswer
+    Redo
+    ToggleMouse
+    SetTheme(ThemeMode)
+    Help
+    SignOut
+    Quit
+}
+
+/// One entry of the list of actions, for the palette and the help.
+pub struct Spec {
+    pub act: Act
+    pub title: str
+    // More words the palette searches.
+    pub words: str
+    // "" when no key is bound.
+    pub keys: str
+}
+
+priv fn spec(move act: Act, title: str, words: str, keys: str) -> Spec {
+    Spec { act, title: title.clone(), words: words.clone(), keys: keys.clone() }
+}
+
+pub fn App.actions(app: App) -> Vec<Spec> {
+    [
+        spec(.Palette(.Agents), "Go to agent", "switch", "Ctrl+K"),
+        spec(.List, "Agent list", "sidebar", "Ctrl+L"),
+        spec(.PrevChat, "Previous agent", "up", "Alt+↑"),
+        spec(.NextChat, "Next agent", "down", "Alt+↓"),
+        spec(.Queue, "Message queue", "waiting messages", "Ctrl+O"),
+        spec(.Stop, "Interrupt the turn", "stop cancel", "Esc"),
+        spec(.Allow, "Allow", "approve yes", "Ctrl+Y"),
+        spec(.Deny, "Deny", "reject no", "Ctrl+N"),
+        spec(.ScrollStart, "Go to start of conversation", "top", "Home"),
+        spec(.ScrollEnd, "Go to end of conversation", "bottom", "End"),
+        spec(.Reconnect, "Reconnect", "connect again", "Ctrl+R"),
+        spec(.Help, "Help", "keys", "F1"),
+        spec(.Quit, "Quit", "exit", "Ctrl+C ×2"),
+    ]
+}
+
+/// The action of a key that works the same wherever the focus is.
+pub fn App.key_act(app: App, k: Key) -> Option<Act> {
+    if k.code == terminal.KEY_F1 { return .Some(.Help) }
+    if k.ctrl('k') { return .Some(.Palette(.Agents)) }
+    if k.ctrl('l') { return .Some(.List) }
+    if k.ctrl('r') { return .Some(.Reconnect) }
+    if k.alt(terminal.KEY_UP) { return .Some(.PrevChat) }
+    if k.alt(terminal.KEY_DOWN) { return .Some(.NextChat) }
+    if k.ctrl('o') { return .Some(.Queue) }
+    .None
+}
+
+/// The key hint at the right end of the status row.
+pub fn App.hint(app: App, cols: u64) -> str {
+    if app.armed_quit { return "Ctrl+C again to quit" }
+    if app.link == .Offline { return "Ctrl+R reconnect now" }
+    if cols < NARROW { "Ctrl+L agents · F1 help" } else { "Ctrl+K agent · F1 help" }
+}

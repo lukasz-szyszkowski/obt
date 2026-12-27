@@ -1,0 +1,15 @@
+namespace obt_ui
+
+test "works with tmux-256color and screen-256color capabilities" {
+    for term_name in ["tmux-256color", "screen-256color"] {
+        let t = tui.TestApp.new<u8>(80, 24)
+        let caps = terminal.caps_for_env(term_name, "", .None, .None, false)
+        t.rt = tui.Runtime.new<u8>(80, 24, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+        let app = online()
+        app.apply(page("a1", [msg("m1", .Assistant, "Zażółć **gęślą** 🎉 漢字")], "", false))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("gęślą") && screen.contains("漢字")
+        // No truecolor.
+        assert !t.ansi_str().contains("38;2;")
+    }
+}

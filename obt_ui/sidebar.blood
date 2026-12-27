@@ -1,0 +1,127 @@
+namespace obt_ui
+
+// The list at the left edge, or over the conversation on a narrow screen.
+
+const LIST_COLS: u64 = 26
+const MIN_COLS: u64 = 20
+const MAX_COLS: u64 = 60
+
+pub struct Sidebar {
+    // Columns it takes on a wide screen.
+    pub width: u64
+    pub hidden: bool
+    // `ChatRef.owner_key` of those whose threads are shown, and of those showing all of them.
+    pub expanded: Vec<str>
+    pub all_threads: Vec<str>
+    // Ids of closed folders.
+    pub collapsed: Vec<str>
+    // Text the list is narrowed to.
+    pub filter: tui.TextInputState
+    // Selected row while the list has the focus.
+    pub pick: u64
+}
+
+pub fn Sidebar.new() -> Sidebar {
+    Sidebar { width: LIST_COLS, hidden: false, expanded: [], all_threads: [], collapsed: [], filter: tui.TextInputState.single_line(), pick: 0 }
+}
+
+/// Columns of the list next to the conversation; 0 when it is not there.
+pub fn App.sidebar_width(app: App, cols: u64) -> u64 {
+    if app.side.hidden || cols < NARROW { 0 } else { app.side.width }
+}
+
+/// Draws the rows `tree_rows` gives.
+pub fn App.sidebar_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
+    let selecting = app.panel == .Agents
+    let out: Vec<Line> = [app.one(" Agents", dim(), width)]
+    let room = if height > 1 { height - 1 } else { 0 }
+    let rows = app.tree_rows()
+    let pick = if selecting { app.side.pick } else { current_row(rows) }
+    let from = window_start(rows.len(), room, pick)
+    for i in from..rows.len() {
+        if i >= from + room { break }
+        let current = rows[i].current
+        let marks = rows[i].marks
+        let flags: Vec<Span> = []
+        if marks.permit { flags.push(span(" !", St { ink: .Warn, bold: true })) }
+        if marks.question { flags.push(span(" ?", St { ink: .Accent, bold: true })) }
+        if marks.working { flags.push(span(" ●", St { ink: .Warn })) }
+        if marks.unread > 0 { flags.push(span(" ${marks.unread}", St { ink: .Accent, bold: true })) }
+        let flag_cols = Line { spans: flags.clone() }.cols(app.wm)
+        let room_name = if width > flag_cols + 3 { width - flag_cols - 3 } else { 1 }
+        let marked = selecting && i == app.side.pick
+        let l = line(if marked { "❯ " } else if current { "› " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(app.cut(rows[i].label, room_name), St { bold: current || marks.unread > 0, reverse: marked })
+        let used = l.cols(app.wm) + flag_cols
+        if width > used + 1 { l.add(spaces(width - used - 1), St {}) }
+        for f in flags { l.spans.push(f.clone()) }
+        out.push(move l)
+    }
+    out
+}
+
+/// The row of the conversation on screen, or the first one.
+priv fn current_row(rows: Vec<ListRow>) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].current { return i }
+    }
+    0
+}
+
+/// Gives the list the focus, on the current conversation.
+pub fn App.focus_list(mut app: App) -> tui.Action {
+    app.panel = .Agents
+    app.side.pick = current_row(app.tree_rows())
+    .Redraw
+}
+
+/// Keys while the list has the focus, and the wheel over it.
+pub fn App.sidebar_input(mut app: App, input: Input) -> tui.Action {
+    match input {
+        .Key(k) => {
+            let rows = app.tree_rows()
+            if k.code == terminal.KEY_ESCAPE || k.ctrl('l') { app.panel = .None }
+            if k.code == terminal.KEY_UP && app.side.pick > 0 { app.side.pick -= 1 }
+            if k.code == terminal.KEY_DOWN && app.side.pick + 1 < rows.len() { app.side.pick += 1 }
+            if k.plain(terminal.KEY_ENTER) && app.side.pick < rows.len() { return app.perform(rows[app.side.pick].act.clone()) }
+            .Redraw
+        },
+        .Paste(_) => .None,
+        // The list does not scroll on its own yet: the wheel moves the conversation.
+        .Wheel(dy) => {
+            if app.panel != .None { return .None }
+            app.scroll(dy)
+            .Redraw
+        },
+    }
+}
+
+pub fn App.sidebar_act(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .ToggleThreads(owner) => {
+            if flip(mut app.side.expanded, owner.owner_key()) { app.emit(.LoadThreads(owner.root())) }
+        },
+        .MoreThreads(owner) => { let _ = flip(mut app.side.all_threads, owner.owner_key()) },
+        .ToggleFolder(id) => { let _ = flip(mut app.side.collapsed, id) },
+        .ToggleSidebar => { app.side.hidden = !app.side.hidden },
+        .WiderSidebar => { app.side.width = std.num.min<u64>(app.side.width + 2, MAX_COLS) },
+        .NarrowerSidebar => { app.side.width = std.num.max<u64>(app.side.width - 2, MIN_COLS) },
+        .ShowArchived => {
+            if app.features.archived && !app.current.owner_id.is_empty() { app.emit(.LoadArchived(app.current.root(), "", "")) }
+        },
+        _ => {},
+    }
+    .Redraw
+}
+
+/// Adds `value` to the set or takes it out; true when it was added.
+priv fn flip(mut set: Vec<str>, value: str) -> bool {
+    let kept: Vec<str> = []
+    let had = false
+    for x in set {
+        if x == value { had = true } else { kept.push(x.clone()) }
+    }
+    if !had { kept.push(value.clone()) }
+    set = move kept
+    !had
+}

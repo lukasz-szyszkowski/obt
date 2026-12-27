@@ -1,0 +1,236 @@
+namespace obt_ui
+
+test "questions: single, multiple, own answer and a secret field in turn" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(asked("a1", [
+            question("q1", "Which colour?", false, false, [choice("red", "warm"), choice("green", "")]),
+            question("q2", "Which fruit?", false, true, [choice("apple", ""), choice("plum", "")]),
+            question("q3", "Anything else?", false, false, [choice("yes", "")]),
+            question("q4", "Database password", true, false, []),
+        ]))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Which colour?") && screen.contains("red") && screen.contains("(1/4)")
+        // With nothing selected Enter does nothing.
+        press(mut app, terminal.KEY_ENTER)
+        assert draw(mut t, mut app).contains("(1/4)")
+        press(mut app, '2')
+        press(mut app, terminal.KEY_ENTER)
+
+        assert draw(mut t, mut app).contains("[ ] apple")
+        press(mut app, '1')
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, ' ')
+        assert draw(mut t, mut app).contains("[x] plum")
+        press(mut app, terminal.KEY_ENTER)
+
+        press(mut app, '2')
+        type_text(mut app, "maybe")
+        assert draw(mut t, mut app).contains("maybe")
+        press(mut app, terminal.KEY_ENTER)
+
+        type_text(mut app, "hunter42")
+        let secret = draw(mut t, mut app)
+        assert secret.contains("••••••••") && !secret.contains("hunter42")
+        assert app.take_commands().len() == 0
+        press(mut app, terminal.KEY_ENTER)
+        let out = sent_commands(mut app)
+        assert has(out, "answer \"r1\" q1=green q2=apple|plum q3=maybe q4=hunter42")
+        assert !draw(mut t, mut app).contains("Database password")
+    }
+}
+
+test "a question does not take over a message being typed" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "typing")
+    app.apply(asked("a1", [question("q1", "Which?", false, false, [choice("a", "")])]))
+    assert draw(mut t, mut app).contains("Tab: answer")
+    type_text(mut app, " more")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send a1 [typing more]")
+    press(mut app, terminal.KEY_TAB)
+    press(mut app, '1')
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "answer \"r1\" q1=a")
+}
+
+test "approval needs its own key, Enter never grants it" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        type_text(mut app, "typing")
+        app.apply(approval("a1", "rm -rf build"))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Approval required") && screen.contains("$ rm -rf build")
+        assert screen.contains("directory: /srv/app") && screen.contains("reason: cleanup")
+        assert screen.contains("Ctrl+Y allow")
+        press(mut app, terminal.KEY_ENTER)
+        press(mut app, 'y')
+        press(mut app, terminal.KEY_ENTER)
+        let out = sent_commands(mut app)
+        assert !has(out, "approval")
+        read_it(mut t, mut app)
+        let _ = ctrl(mut app, 'y')
+        assert has(sent_commands(mut app), "approval 7 true")
+        assert !draw(mut t, mut app).contains("Approval required")
+
+        app.apply(approval("a1", "ls"))
+        read_it(mut t, mut app)
+        let _ = ctrl(mut app, 'n')
+        assert has(sent_commands(mut app), "approval 7 false")
+    }
+}
+
+test "a long command in an approval can be scrolled to its end" {
+    let t = tui.TestApp.new<u8>(60, 15)
+    let app = online()
+    let command = "echo start"
+    for i in 0..30u64 { command.push("\necho line$i") }
+    command.push("\necho LAST")
+    app.apply(approval("a1", command))
+    let first = draw(mut t, mut app)
+    assert first.contains("echo start") && first.contains("PgDn") && !first.contains("LAST")
+    for _ in 0..20u64 { press(mut app, terminal.KEY_PAGE_DOWN) }
+    assert draw(mut t, mut app).contains("LAST")
+}
+
+test "questions and approvals of other agents only mark them in the list" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(approval("a2", "rm -rf /"))
+        app.apply(asked("a3", [question("q1", "Hidden question", false, false, [choice("a", "")])]))
+        let screen = draw(mut t, mut app)
+        assert !screen.contains("Approval required") && !screen.contains("Hidden question")
+        let _ = ctrl(mut app, 'y')
+        assert !has(sent_commands(mut app), "approval")
+        if s.cols < 90 { let _ = ctrl(mut app, 'l') }
+        let list = draw(mut t, mut app)
+        assert list.lines()[row_of(list, "Release Bot")].contains("!")
+        assert list.lines()[row_of(list, "Chronicler")].contains("?")
+        app.apply(.InputResolved(on("a2"), "7"))
+        assert !draw(mut t, mut app).lines()[row_of(list, "Release Bot")].contains("!")
+    }
+}
+
+test "one key press answers at most one approval, and holding it does not reach the next" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo one"))
+    app.apply(request("a1", "2", "echo two"))
+    app.apply(request("a1", "3", "echo three"))
+    // Not drawn yet, and then not long enough on screen.
+    let _ = ctrl(mut app, 'y')
+    assert draw(mut t, mut app).contains("echo one")
+    app.set_now(400)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+
+    app.set_now(2000)
+    let _ = ctrl(mut app, 'y')
+    let _ = ctrl(mut app, 'y')
+    let _ = ctrl(mut app, 'n')
+    let out = sent_commands(mut app)
+    assert out.len() == 1 && out[0] == "approval 1 true"
+
+    // The key is held: the first repeat after half a second, then every 30 ms.
+    let _ = draw(mut t, mut app)
+    app.set_now(2500)
+    for _ in 0..100u64 {
+        let _ = ctrl(mut app, 'y')
+        let _ = draw(mut t, mut app)
+        app.set_now(app.now_ms + 30)
+    }
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 400)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 2 true")
+}
+
+test "a request replaced between two frames cannot be answered by the key meant for the old one" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo old"))
+    read_it(mut t, mut app)
+    app.apply(.InputResolved(on("a1"), "1"))
+    app.apply(request("a1", "2", "rm -rf build"))
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    assert draw(mut t, mut app).contains("rm -rf build")
+    app.set_now(app.now_ms + 200)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 1500)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 2 true")
+}
+
+test "every line of a long command can be reached even in a tiny panel" {
+    // Below the supported size the panel is left with a single line.
+    let tried = sizes()
+    tried.push(Size { cols: 60, rows: 10 })
+    for s in tried {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        // Activity, queue and a notice leave the panel as little room as it can get.
+        app.apply(.TurnStarted(on("a1"), "t1"))
+        app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "k", text: "later", status: "queued", error: "" }]))
+        app.apply(.Failure("something went wrong"))
+        let command = "echo line0"
+        for i in 1..60u64 { command.push("\necho line$i;") }
+        app.apply(approval("a1", command))
+        let seen = draw(mut t, mut app)
+        assert seen.contains("PgDn:") && seen.contains("more")
+        for _ in 0..80u64 {
+            press(mut app, terminal.KEY_PAGE_DOWN)
+            seen.push("\n")
+            seen.push(draw(mut t, mut app))
+        }
+        for i in 1..60u64 { assert seen.contains("echo line$i;") }
+    }
+}
+
+test "a request of an unlisted thread shows with the main chat and keeps what was typed when it moves" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    let side = obt_model.ChatRef.unknown(on("a1"), "th-9")
+    app.apply(asked_in(side, "\"r1\"", [question("q1", "Which one?", false, false, [choice("a", "")])]))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("Which one?") && screen.contains("another thread")
+    press(mut app, terminal.KEY_DOWN)
+    press(mut app, terminal.KEY_DOWN)
+    type_text(mut app, "half")
+    assert draw(mut t, mut app).contains("half")
+
+    app.apply(asked_in(on("a1"), "\"r1\"", [question("q1", "Which one?", false, false, [choice("a", "")])]))
+    let moved = draw(mut t, mut app)
+    assert moved.contains("Which one?") && moved.contains("half") && !moved.contains("another thread")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "answer \"r1\" q1=half")
+    assert app.waiting().len() == 0
+}
+
+test "a question of an unlisted thread does not take over a message being typed" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "typing")
+    app.apply(asked_in(obt_model.ChatRef.unknown(on("a1"), "th-9"), "\"r1\"", [question("q1", "Which?", false, false, [choice("a", "")])]))
+    assert draw(mut t, mut app).contains("Tab: answer")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "send a1 [typing]")
+}
+
+test "an approval from an unlisted thread is protected and answered like any other" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request_in(obt_model.ChatRef.unknown(on("a1"), "th-9"), "5", "echo side"))
+    let _ = app.perform(.Allow)
+    assert app.take_commands().len() == 0
+    read_it(mut t, mut app)
+    assert app.waiting().len() == 1
+    let _ = app.perform(.Allow)
+    assert has(sent_commands(mut app), "approval 5 true")
+    assert !draw(mut t, mut app).contains("Approval required")
+}

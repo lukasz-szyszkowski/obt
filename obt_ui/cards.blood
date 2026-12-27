@@ -1,0 +1,548 @@
+namespace obt_ui
+
+// Approvals and questions: what is waiting in each conversation, how it is drawn and answered.
+
+// An approval accepts an answer this long after it appears. Longer than the usual delay before a
+// held key starts to repeat, and repeats closer together than REPEAT_MS never count.
+const ARM_MS: u64 = 1000
+const REPEAT_MS: u64 = 150
+
+pub struct PromptState {
+    pub prompt: obt_model.Prompt
+    pub at: u64
+    // Nothing selected at first: a stray Enter must not send an answer.
+    pub cursor: Option<u64>
+    pub checked: Vec<u64>
+    pub answers: Vec<obt_model.Answer>
+    pub custom: tui.TextInputState
+}
+
+/// A pending question or approval, in arrival order. Only the field matching `is_permit` is used.
+pub struct Ask {
+    pub request_id: str
+    pub is_permit: bool
+    pub permit: obt_model.Approval
+    pub query: PromptState
+    // Wall clock of its arrival, in milliseconds.
+    pub since_ms: u64
+}
+
+pub fn Ask.approval(move permit: obt_model.Approval) -> Ask {
+    let id = permit.request_id.clone()
+    let none = obt_model.Prompt { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", questions: [] }
+    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none), since_ms: 0 }
+}
+
+pub fn Ask.question(move prompt: obt_model.Prompt) -> Ask {
+    let id = prompt.request_id.clone()
+    let none = obt_model.Approval { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", kind: "", command: "", cwd: "", reason: "", detail: "" }
+    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt), since_ms: 0 }
+}
+
+/// Id of the agent that asks.
+pub fn Ask.asker(a: Ask) -> str {
+    if a.is_permit { a.permit.agent_id.clone() } else { a.query.prompt.agent_id.clone() }
+}
+
+pub fn PromptState.new(move prompt: obt_model.Prompt) -> PromptState {
+    PromptState { prompt, at: 0, cursor: .None, checked: [], answers: [], custom: tui.TextInputState.single_line() }
+}
+
+/// The requests of one conversation.
+pub struct ChatCards {
+    pub asks: Vec<Ask>
+    // Whether keys go to the question or to the message box.
+    pub focus: bool
+    pub scroll: u64
+}
+
+pub fn ChatCards.new() -> ChatCards {
+    ChatCards { asks: [], focus: false, scroll: 0 }
+}
+
+/// What protects an approval from a key that was not meant for it.
+pub struct Cards {
+    // The approval last drawn and when it first appeared: only that one can be answered.
+    pub shown_ask: str
+    pub shown_ms: u64
+    pub decide_ms: u64
+    // Lines PgUp/PgDn move an approval panel that does not fit; 0 when it fits.
+    pub step: u64
+}
+
+pub fn Cards.new() -> Cards {
+    Cards { shown_ask: "", shown_ms: 0, decide_ms: 0, step: 0 }
+}
+
+// ---- the list of requests ----
+
+/// The chat of the agent or channel `owner` that holds the request.
+priv fn App.find_ask(app: App, owner: obt_model.ChatRef, request_id: str) -> Option<u64> {
+    for c in 0..app.chats.len() {
+        if !app.chats[c].chat.same_owner(owner) { continue }
+        for a in app.chats[c].cards.asks {
+            if a.request_id == request_id { return .Some(c) }
+        }
+    }
+    .None
+}
+
+priv fn App.take_ask(mut app: App, c: u64, request_id: str) -> Option<Ask> {
+    let taken: Option<Ask> = .None
+    let kept: Vec<Ask> = []
+    let at: u64 = 0
+    let first_gone = false
+    for a in move std.mem.replace(mut app.chats[c].cards.asks, []) {
+        if a.request_id == request_id {
+            if at == 0 { first_gone = true }
+            taken = .Some(move a)
+        } else {
+            kept.push(move a)
+        }
+        at += 1
+    }
+    app.chats[c].cards.asks = move kept
+    if first_gone {
+        app.chats[c].cards.scroll = 0
+        // The next question does not grab the keys when the message box already has text.
+        app.chats[c].cards.focus = app.composer_empty(c)
+    }
+    taken
+}
+
+/// Whether the box the user types into is empty while the card of chat `c` is on screen.
+priv fn App.composer_empty(app: App, c: u64) -> bool {
+    // A request of an unlisted thread is shown over the main conversation of its owner.
+    if app.chats[c].chat.is_unknown() {
+        if app.chat_index(app.chats[c].chat.root()) is .Some(main) { return app.chats[main].draft.is_empty() }
+    }
+    app.chats[c].draft.is_empty()
+}
+
+pub fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
+    if prompt.questions.len() == 0 { return }
+    let questions: Vec<obt_model.Question> = []
+    let obt_model.Prompt { request_id, chat, agent_id, questions: raw } = move prompt
+    for q in move raw {
+        let choices: Vec<obt_model.Choice> = []
+        // Labels go back to the host unchanged; they are cleaned only when drawn.
+        for ch in q.choices { choices.push(ch.clone()) }
+        questions.push(obt_model.Question {
+            id: q.id.clone(),
+            header: clean_line(q.header),
+            text: clean(q.text),
+            detail: clean(q.detail),
+            secret: q.secret,
+            multi: q.multi,
+            choices,
+        })
+    }
+    let shown = obt_model.Prompt { request_id: request_id.clone(), chat: chat.clone(), agent_id, questions }
+    let held = app.find_ask(chat, request_id)
+    if held is .Some(from) && app.chats[from].chat != chat {
+        // The network learned which thread it is: the card moves with what was typed into it.
+        let focused = app.chats[from].cards.asks[0].request_id == request_id && app.chats[from].cards.focus
+        let .Some(ask) = app.take_ask(from, request_id) else { return }
+        ask.query.prompt = move shown
+        let c = app.chat_at(chat)
+        if app.chats[c].cards.asks.len() == 0 { app.chats[c].cards.focus = focused }
+        app.chats[c].cards.asks.push(move ask)
+        return
+    }
+    let c = app.chat_at(chat)
+    let _ = app.take_ask(c, request_id)
+    let first = app.chats[c].cards.asks.len() == 0
+    let ask = Ask.question(move shown)
+    ask.since_ms = app.wall_ms
+    app.chats[c].cards.asks.push(move ask)
+    if first { app.chats[c].cards.focus = app.composer_empty(c) }
+}
+
+pub fn App.approval_asked(mut app: App, move approval: obt_model.Approval) {
+    let chat = approval.chat.clone()
+    let id = approval.request_id.clone()
+    let held = app.find_ask(chat, id)
+    let since = app.wall_ms
+    if held is .Some(from) {
+        if app.take_ask(from, id) is .Some(old) { since = old.since_ms }
+    }
+    let c = app.chat_at(chat)
+    let ask = Ask.approval(move approval)
+    ask.since_ms = since
+    app.chats[c].cards.asks.push(move ask)
+}
+
+/// Removes a request that was answered, wherever in the owner's conversations it is shown.
+pub fn App.input_resolved(mut app: App, owner: obt_model.ChatRef, request_id: str) {
+    while app.find_ask(owner, request_id) is .Some(c) {
+        let _ = app.take_ask(c, request_id)
+    }
+}
+
+/// Whether any conversation of the agent or channel waits for an approval, and for an answer.
+pub fn App.asking(app: App, owner: obt_model.ChatRef) -> (bool, bool) {
+    let permit = false
+    let question = false
+    for c in 0..app.chats.len() {
+        if !app.chats[c].chat.same_owner(owner) { continue }
+        for i in 0..app.chats[c].cards.asks.len() {
+            if app.chats[c].cards.asks[i].is_permit { permit = true } else { question = true }
+        }
+    }
+    (permit, question)
+}
+
+// ---- the card on screen ----
+
+/// The chat whose first request is shown with the current conversation. A request of an unlisted
+/// thread is shown with the main conversation of its owner, so that it never goes unseen.
+pub fn App.card_chat(app: App) -> Option<u64> {
+    if app.chat_index(app.current) is .Some(c) && app.chats[c].cards.asks.len() > 0 { return .Some(c) }
+    if !app.current.is_main() { return .None }
+    for c in 0..app.chats.len() {
+        if app.chats[c].chat.same_owner(app.current) && app.chats[c].chat.is_unknown() && app.chats[c].cards.asks.len() > 0 {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Whether keys go to the card rather than to the message box.
+pub fn App.card_focused(app: App, c: u64) -> bool {
+    app.chats[c].cards.asks.len() > 0 && !app.chats[c].cards.asks[0].is_permit && app.chats[c].cards.focus
+}
+
+/// The card of chat `c`, at most `room` lines.
+pub fn App.card_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
+    let rows = if app.chats[c].cards.asks[0].is_permit { app.permit_rows(c, width, room) } else { app.query_rows(c, width, room) }
+    if app.chats[c].chat.is_unknown() && rows.len() > 0 { rows[0].add("  (another thread)", dim()) }
+    rows
+}
+
+/// Header and footer stay; the middle scrolls from `from`.
+priv fn frame_rows(move head: Line, body: Vec<Line>, move foot: Line, room: u64, from: u64) -> Vec<Line> {
+    let out: Vec<Line> = [head]
+    let inner = if room > 2 { room - 2 } else { 0 }
+    for i in from..body.len() {
+        if i >= from + inner { break }
+        out.push(body[i].clone())
+    }
+    out.push(move foot)
+    out
+}
+
+priv fn App.permit_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
+    let body: Vec<Line> = []
+    let kind = clean_line(app.chats[c].cards.asks[0].permit.kind)
+    app.wrapped(mut body, kind, dim(), width, "  ")
+    let command = reveal(app.chats[c].cards.asks[0].permit.command)
+    if !command.is_empty() {
+        let code: Vec<Line> = []
+        hard_wrap(mut code, command, St { ink: .Code, bold: true }, width, app.wm, [span("    ", St {})])
+        if code.len() > 0 { code[0].spans[0] = span("  $ ", dim()) }
+        body.append_move(move code)
+    }
+    let cwd = reveal(app.chats[c].cards.asks[0].permit.cwd)
+    if !cwd.is_empty() { app.wrapped(mut body, "directory: $cwd", St {}, width, "  ") }
+    let reason = clean(app.chats[c].cards.asks[0].permit.reason)
+    if !reason.is_empty() { app.wrapped(mut body, "reason: $reason", St {}, width, "  ") }
+    app.wrapped(mut body, clean(app.chats[c].cards.asks[0].permit.detail), dim(), width, "  ")
+
+    let head = line("! Approval required", St { ink: .Warn, bold: true })
+    let waiting = app.chats[c].cards.asks.len()
+    if waiting > 1 { head.add("  (1 of $waiting)", dim()) }
+    let inner = if room > 2 { room - 2 } else { 0 }
+    let max_from = if body.len() > inner { body.len() - inner } else { 0 }
+    if app.chats[c].cards.scroll > max_from { app.chats[c].cards.scroll = max_from }
+    let from = app.chats[c].cards.scroll
+    // Never step over lines a small panel has not shown.
+    if max_from > 0 { app.cards.step = if inner >= 3 { 3 } else { 1 } }
+    if app.chats[c].cards.asks[0].request_id != app.cards.shown_ask {
+        app.cards.shown_ask = app.chats[c].cards.asks[0].request_id.clone()
+        app.cards.shown_ms = app.now_ms
+    }
+    let foot = line("  Ctrl+Y allow   Ctrl+N deny", St { bold: true })
+    if max_from > 0 {
+        let left = max_from - from
+        foot.add(if left > 0 { "  · PgDn: $left more" } else { "  · PgUp: back" }, St { ink: .Warn })
+    }
+    frame_rows(move head, body, move foot, room, from)
+}
+
+priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line> {
+    let focused = app.chats[c].cards.focus
+    let at = app.chats[c].cards.asks[0].query.at
+    let total = app.chats[c].cards.asks[0].query.prompt.questions.len()
+    let multi = app.chats[c].cards.asks[0].query.prompt.questions[at].multi
+    let secret = app.chats[c].cards.asks[0].query.prompt.questions[at].secret
+    let n = app.chats[c].cards.asks[0].query.prompt.questions[at].choices.len()
+    let cursor = app.chats[c].cards.asks[0].query.cursor
+
+    let header = app.chats[c].cards.asks[0].query.prompt.questions[at].header.clone()
+    let head = line(app.cut(if header.is_empty() { "? Question" } else { "? $header" }, if width > 10 { width - 8 } else { 4 }), St { ink: .Accent, bold: true })
+    if total > 1 { head.add("  (${at + 1}/$total)", dim()) }
+
+    let body: Vec<Line> = []
+    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].text, St { bold: true }, width, "  ")
+    app.wrapped(mut body, app.chats[c].cards.asks[0].query.prompt.questions[at].detail, dim(), width, "  ")
+    // The line that has to stay on screen.
+    let target: u64 = 0
+    for i in 0..n {
+        let on = cursor is .Some(x) && x == i
+        let label = clean_line(app.chats[c].cards.asks[0].query.prompt.questions[at].choices[i].label)
+        let about = clean_line(app.chats[c].cards.asks[0].query.prompt.questions[at].choices[i].description)
+        let mark = if multi { if is_checked(app.chats[c].cards.asks[0].query, i) { "[x] " } else { "[ ] " } } else { "" }
+        let flow = Flow.of("${i + 1}. $mark$label", St { bold: on })
+        if !about.is_empty() { flow.add(" · $about", dim()) }
+        if on { target = body.len() }
+        wrap(mut body, flow, width, app.wm, [span(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })], [span("     ", St {})])
+    }
+    let own = app.chats[c].cards.asks[0].query.custom.text()
+    let caret = app.chats[c].cards.asks[0].query.custom.caret()
+    let in_field = typing(app.chats[c].cards.asks[0].query)
+    if n > 0 {
+        let l = line(if in_field { "❯ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add("${n + 1}. Your own answer", St { bold: in_field })
+        if in_field { target = body.len() + 1 }
+        body.push(move l)
+    }
+    if in_field || !own.is_empty() {
+        if n == 0 { target = body.len() }
+        body.push(field_line(app, own, caret, secret, in_field && focused, width, "  › "))
+    }
+
+    let hint = if !focused {
+        "  Tab: answer the question"
+    } else if n == 0 {
+        "  Enter confirm · Tab to message"
+    } else if multi {
+        "  Space toggle · Enter confirm · Tab to message"
+    } else {
+        "  ↑↓ or digit · Enter confirm · Tab to message"
+    }
+    let foot = app.one(hint, dim(), width)
+    let inner = if room > 2 { room - 2 } else { 0 }
+    let from: u64 = if target + 1 > inner { target + 1 - inner } else { 0 }
+    frame_rows(move head, body, move foot, room, from)
+}
+
+// ---- answering ----
+
+/// Keys and pasted text meant for the card of chat `c`. False when the card does not take it.
+pub fn App.card_input(mut app: App, c: u64, input: Input) -> bool {
+    if app.chats[c].cards.asks.len() == 0 { return false }
+    match input {
+        .Key(k) => app.card_key(c, k),
+        .Paste(text) => {
+            if !app.chats[c].cards.focus || app.chats[c].cards.asks[0].is_permit { return false }
+            if typing(app.chats[c].cards.asks[0].query) {
+                let _ = app.chats[c].cards.asks[0].query.custom.paste(text.trim())
+            }
+            true
+        },
+        .Wheel(_) => false,
+    }
+}
+
+priv fn App.card_key(mut app: App, c: u64, k: Key) -> bool {
+    if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
+        let step = app.cards.step
+        if step == 0 { return false }
+        if k.code == terminal.KEY_PAGE_DOWN {
+            app.chats[c].cards.scroll += step
+        } else {
+            app.chats[c].cards.scroll = app.chats[c].cards.scroll.saturating_sub(step)
+        }
+        return true
+    }
+    if app.chats[c].cards.asks[0].is_permit {
+        // Allow and deny have their own keys, which plain typing cannot produce.
+        if !(k.ctrl('y') || k.ctrl('n')) { return false }
+        app.decide(c, k.ctrl('y'))
+        return true
+    }
+    if k.plain(terminal.KEY_TAB) {
+        app.chats[c].cards.focus = !app.chats[c].cards.focus
+        return true
+    }
+    app.chats[c].cards.focus && app.query_key(c, k)
+}
+
+priv fn App.decide(mut app: App, c: u64, allow: bool) {
+    let repeated = app.now_ms < app.cards.decide_ms + REPEAT_MS
+    app.cards.decide_ms = app.now_ms
+    // A key pressed before the request could be read must not answer it.
+    if repeated || app.chats[c].cards.asks[0].request_id != app.cards.shown_ask || app.now_ms < app.cards.shown_ms + ARM_MS {
+        return
+    }
+    let id = app.chats[c].cards.asks[0].request_id.clone()
+    app.emit(.AnswerApproval(id.clone(), allow))
+    let _ = app.take_ask(c, id)
+}
+
+/// Answering by action, with the same protection as the keys.
+pub fn App.card_act(mut app: App, act: Act) -> tui.Action {
+    let .Some(c) = app.card_chat() else { return .None }
+    let permit = app.chats[c].cards.asks[0].is_permit
+    match act {
+        .Allow => { if permit { app.decide(c, true) } },
+        .Deny => { if permit { app.decide(c, false) } },
+        .Choose(i) => {
+            if !permit {
+                let at = app.chats[c].cards.asks[0].query.at
+                let n = app.chats[c].cards.asks[0].query.prompt.questions[at].choices.len()
+                if i <= n {
+                    app.chats[c].cards.asks[0].query.cursor = .Some(i)
+                    if app.chats[c].cards.asks[0].query.prompt.questions[at].multi && i < n {
+                        toggle(mut app.chats[c].cards.asks[0].query, i)
+                    }
+                }
+            }
+        },
+        .SendAnswer => {
+            if !permit { let _ = app.query_key(c, Key { code: terminal.KEY_ENTER, mods: 0 }) }
+        },
+        .Redo => {
+            if !permit && app.chats[c].cards.asks[0].query.at > 0 { back(mut app.chats[c].cards.asks[0].query) }
+        },
+        _ => {},
+    }
+    .Redraw
+}
+
+/// Something else happened: a started confirmation does not survive it. One key confirms so far,
+/// so there is nothing to drop.
+pub fn App.card_disarm(mut app: App) {}
+
+/// Whether keys go to the text field of the current question.
+pub fn typing(q: PromptState) -> bool {
+    let n = q.prompt.questions[q.at].choices.len()
+    if n == 0 { return true }
+    q.cursor is .Some(i) && i == n
+}
+
+pub fn is_checked(q: PromptState, i: u64) -> bool {
+    for x in q.checked {
+        if x == i { return true }
+    }
+    false
+}
+
+priv fn toggle(mut q: PromptState, i: u64) {
+    let kept: Vec<u64> = []
+    let had = false
+    for x in q.checked {
+        if x == i { had = true } else { kept.push(x) }
+    }
+    if !had { kept.push(i) }
+    q.checked = move kept
+}
+
+priv fn reset_question(mut q: PromptState) {
+    q.cursor = .None
+    q.checked = []
+    q.custom = tui.TextInputState.single_line()
+}
+
+/// Stores the answer to the current question. True when it was the last one.
+priv fn answer(mut q: PromptState, move values: Vec<str>) -> bool {
+    q.answers.push(obt_model.Answer { question_id: q.prompt.questions[q.at].id.clone(), values })
+    if q.at + 1 >= q.prompt.questions.len() { return true }
+    q.at += 1
+    reset_question(mut q)
+    false
+}
+
+@derive(Copy)
+priv enum Step {
+    Ignored
+    Used
+    Finished
+}
+
+priv fn query_step(mut q: PromptState, k: Key) -> Step {
+    let n = q.prompt.questions[q.at].choices.len()
+    let multi = q.prompt.questions[q.at].multi
+    let text_mode = typing(q)
+
+    if k.plain(terminal.KEY_ENTER) {
+        let values: Vec<str> = []
+        if multi {
+            for i in 0..n {
+                if is_checked(q, i) { values.push(q.prompt.questions[q.at].choices[i].label.clone()) }
+            }
+        } else if !text_mode && q.cursor is .Some(i) && i < n {
+            values.push(q.prompt.questions[q.at].choices[i].label.clone())
+        }
+        let own = q.custom.text().trim().clone()
+        if (text_mode || multi) && !own.is_empty() { values.push(move own) }
+        if values.len() == 0 { return .Used }
+        return if answer(mut q, move values) { .Finished } else { .Used }
+    }
+    if k.code == terminal.KEY_UP && n > 0 {
+        q.cursor = .Some(match q.cursor {
+            .Some(i) => if i > 0 { i - 1 } else { 0 },
+            .None => n,
+        })
+        return .Used
+    }
+    if k.code == terminal.KEY_DOWN && n > 0 {
+        q.cursor = .Some(match q.cursor {
+            .Some(i) => if i < n { i + 1 } else { n },
+            .None => 0,
+        })
+        return .Used
+    }
+    if text_mode {
+        // Esc in the own-answer field goes back to the list; without a list it works as usual.
+        if k.code == terminal.KEY_ESCAPE {
+            if n == 0 { return .Ignored }
+            q.cursor = .None
+            return .Used
+        }
+        if k.code == terminal.KEY_BACKSPACE && q.custom.is_empty() && q.at > 0 {
+            back(mut q)
+            return .Used
+        }
+        let _ = q.custom.handle_key(k.event())
+        return .Used
+    }
+    if k.code == terminal.KEY_ESCAPE { return .Ignored }
+    if (k.code == terminal.KEY_BACKSPACE || k.code == terminal.KEY_LEFT) && q.at > 0 {
+        back(mut q)
+        return .Used
+    }
+    if k.plain(' ') && multi && q.cursor is .Some(i) && i < n {
+        toggle(mut q, i)
+        return .Used
+    }
+    if k.typed() && k.code >= '1' && k.code <= '9' {
+        let i = (k.code - '1').to_u64()
+        if i <= n {
+            q.cursor = .Some(i)
+            if multi && i < n { toggle(mut q, i) }
+        }
+        return .Used
+    }
+    // Plain characters do nothing here and never slip into the message box.
+    if k.typed() { .Used } else { .Ignored }
+}
+
+priv fn back(mut q: PromptState) {
+    q.at -= 1
+    q.answers.truncate(q.at)
+    reset_question(mut q)
+}
+
+priv fn App.query_key(mut app: App, c: u64, k: Key) -> bool {
+    match query_step(mut app.chats[c].cards.asks[0].query, k) {
+        .Ignored => false,
+        .Used => true,
+        .Finished => {
+            let id = app.chats[c].cards.asks[0].request_id.clone()
+            app.emit(.AnswerPrompt(id.clone(), app.chats[c].cards.asks[0].query.answers.clone()))
+            let _ = app.take_ask(c, id)
+            true
+        },
+    }
+}

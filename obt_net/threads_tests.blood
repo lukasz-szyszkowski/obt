@@ -1,0 +1,7 @@
+namespace obt_net
+
+test "without thread support a request keeps the chat it names" {
+    let e = Engine.new("/tmp/obt-threads")
+    let chat = obt_model.ChatRef.unknown(obt_model.ChatRef.main("a1"), "th-1")
+    assert e.thread_chat(chat) == chat && e.threads_due() == NEVER
+}

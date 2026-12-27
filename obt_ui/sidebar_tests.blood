@@ -1,0 +1,44 @@
+namespace obt_ui
+
+test "main view: agent list beside or behind a key, status at the bottom" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(.Agents([
+            agent("a1", "Tester"),
+            obt_model.Agent { id: "a2", name: "Release Bot", title: "", model: "", preview: "", updated_at: "", busy: true, unread: 3, thread_unread: 0 },
+        ]))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("home") && screen.contains("F1 help")
+        assert screen.contains("Message Tester")
+        if s.cols >= 90 {
+            assert screen.contains("Agents")
+            assert screen.contains("Release Bot")
+            assert screen.contains("● 3")
+            assert screen.contains("model-x")
+        } else {
+            assert !screen.contains("Release Bot")
+            let _ = ctrl(mut app, 'l')
+            let list = draw(mut t, mut app)
+            assert list.contains("Release Bot") && list.contains("● 3")
+            press(mut app, terminal.KEY_DOWN)
+            press(mut app, terminal.KEY_ENTER)
+            assert app.current == on("a2")
+            assert has(sent_commands(mut app), "open a2")
+        }
+    }
+}
+
+test "the list can be hidden and resized" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    assert draw(mut t, mut app).contains("Release Bot")
+    let _ = app.perform(.WiderSidebar)
+    assert app.sidebar_width(100) == 28 && app.sidebar_width(80) == 0
+    let _ = app.perform(.ToggleSidebar)
+    assert app.sidebar_width(100) == 0
+    assert !draw(mut t, mut app).contains("Release Bot")
+    // Hidden, it opens over the conversation like on a narrow screen.
+    let _ = ctrl(mut app, 'l')
+    assert draw(mut t, mut app).contains("Release Bot")
+}

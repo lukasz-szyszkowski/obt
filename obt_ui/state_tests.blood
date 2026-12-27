@@ -1,0 +1,35 @@
+namespace obt_ui
+
+priv fn two_servers() -> App {
+    let app = App.new("test")
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "office", .Unknown)]))
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    let _ = app.take_commands()
+    app
+}
+
+test "each server keeps its drafts and the conversation that was open" {
+    let app = two_servers()
+    app.switch_to(on("a2"))
+    type_text(mut app, "for home")
+    app.choose_server(1)
+    app.apply(.Online("office"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    assert app.current == on("a1") && app.chats[0].draft.text() == ""
+    type_text(mut app, "for office")
+
+    app.choose_server(0)
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    assert app.current == on("a2")
+    assert app.chat_index(on("a2")) is .Some(c) && app.chats[c].draft.text() == "for home"
+}
+
+test "signing out forgets everything" {
+    let app = two_servers()
+    type_text(mut app, "private")
+    app.choose_server(1)
+    app.apply(.LoggedOut)
+    assert app.saved.drafts.len() == 0 && app.saved.places.len() == 0
+}

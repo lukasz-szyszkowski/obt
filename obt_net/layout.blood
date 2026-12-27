@@ -1,0 +1,74 @@
+namespace obt_net
+
+// Sidebar folders and private pins (PROTOCOL-CHANNELS.md, chapter 3). Not served yet: every change
+// is refused. engine.blood calls the functions below and nothing else.
+
+const NO_LAYOUT: str = "folders and pins are not supported yet"
+
+/// What this part remembers of the selected server.
+@derive(Copy)
+pub struct LayoutState {}
+
+pub fn LayoutState.new() -> LayoutState {
+    LayoutState {}
+}
+
+/// Adds what the host can do, judged by its compatibility answer.
+fn Engine.layout_features(e: Engine, compatibility: str, features: obt_model.Features) -> obt_model.Features {
+    features
+}
+
+/// The connection is ready: ask for what has to be known from the start.
+fn Engine.layout_online(mut e: Engine) fails { LinkError } {
+    e.flush_team()?
+}
+
+/// The connection dropped: replies of requests in flight never come.
+fn Engine.layout_offline(mut e: Engine) {}
+
+/// Another server is selected, or the user signed out.
+fn Engine.layout_forget(mut e: Engine) {}
+
+/// When `layout_tick` has something to do, in milliseconds; NEVER while it has not.
+fn Engine.layout_due(e: Engine) -> u64 {
+    NEVER
+}
+
+fn Engine.layout_tick(mut e: Engine, now: u64) fails { LinkError } {
+    e.flush_team()?
+}
+
+/// Whether the server hides the agent from the list.
+fn Engine.layout_hidden(e: Engine, agent_id: str) -> bool {
+    false
+}
+
+/// A command of the interface that `route_of` gave to this file.
+fn Engine.layout_command(mut e: Engine, command: obt_model.Command) {
+    let none = obt_model.ChatRef.main("")
+    match command {
+        .CreateFolder(_, _) => e.emit(obt_model.Event.Refused(none, "create-folder", NO_LAYOUT)),
+        .RenameFolder(_, _) => e.emit(obt_model.Event.Refused(none, "rename-folder", NO_LAYOUT)),
+        .DeleteFolder(_) => e.emit(obt_model.Event.Refused(none, "delete-folder", NO_LAYOUT)),
+        .MoveFolder(_, _, _) => e.emit(obt_model.Event.Refused(none, "move-folder", NO_LAYOUT)),
+        .PlaceChat(chat, _, _) => e.emit(obt_model.Event.Refused(chat.clone(), "place", NO_LAYOUT)),
+        .SetPins(_) => e.emit(obt_model.Event.Refused(none, "pins", NO_LAYOUT)),
+        _ => (),
+    }
+}
+
+/// The reply to `Want.Layout`.
+fn Engine.layout_answer(mut e: Engine, op: str, key: str, body: str) fails { LinkError, std.json.Bad } {
+    // A reply that is not JSON is a broken frame like any other.
+    let _ = std.json.Cursor.new(body).kind()?
+    e.flush_team()?
+}
+
+fn Engine.layout_failed(mut e: Engine, op: str, key: str, why: str) {
+    e.emit(obt_model.Event.Failure(why.clone()))
+}
+
+/// A host event the engine does not read itself.
+fn Engine.layout_event(mut e: Engine, kind: str, payload: str) fails { LinkError } {
+    e.flush_team()?
+}

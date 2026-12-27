@@ -1,0 +1,7 @@
+namespace obt_net
+
+test "without channel support a command is answered and nothing is scheduled" {
+    let e = Engine.new("/tmp/obt-channels")
+    e.channels_command(.StopTask(obt_model.ChatRef.channel("c1"), "t1"))
+    assert e.take_events().len() == 1 && e.channels_due() == NEVER
+}

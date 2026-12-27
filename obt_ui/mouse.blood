@@ -1,0 +1,108 @@
+namespace obt_ui
+
+// What is under the pointer and what the buttons and the wheel ask for.
+
+const WHEEL_LINES: i64 = 3
+
+/// A mouse report of the terminal; `kind` is one of the `terminal.MOUSE_*` values.
+@derive(Copy)
+pub struct MouseIn {
+    pub kind: u8
+    pub button: u8
+    pub col: u64
+    pub row: u64
+    pub mods: u8
+}
+
+@derive(Copy, Eq)
+pub enum Area { Header, List, Chat, Card, Composer, Footer, Window }
+
+@derive(Copy)
+pub struct Rect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+fn Rect.has(r: Rect, col: u64, row: u64) -> bool {
+    col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h
+}
+
+@derive(Copy, Eq)
+pub enum DragPhase { Start, Move, End }
+
+/// What the interface should do about a mouse report.
+pub enum Gesture {
+    Nothing
+    // Only the look changed, e.g. the hovered element.
+    Redraw
+    Click(Act)
+    // The right button, with what the left one would do there.
+    Context(Act)
+    // Lines to scroll, negative towards the start, in the area under the pointer.
+    Wheel(Area, i64)
+    // Selecting text. `clicks` is 1, 2 or 3.
+    Drag { phase: DragPhase, col: u64, row: u64, clicks: u64 }
+    // The edge of the list was dragged; `done` when the button was released.
+    SideWidth { cols: u64, done: bool }
+}
+
+priv struct Region {
+    priv area: Area
+    priv rect: Rect
+    // What a click anywhere in the region does.
+    priv act: Option<Act>
+}
+
+pub struct Mouse {
+    // Whether the program takes the mouse from the terminal.
+    pub on: bool
+    // What the terminal was last told.
+    priv reporting: bool
+    priv regions: Vec<Region>
+}
+
+pub fn Mouse.new() -> Mouse {
+    Mouse { on: true, reporting: true, regions: [] }
+}
+
+/// Forgets the regions of the previous frame.
+pub fn Mouse.begin(mut m: Mouse) {
+    m.regions.truncate(0)
+}
+
+/// Declares a part of the frame being drawn. A later region lies on top of an earlier one.
+pub fn Mouse.region(mut m: Mouse, area: Area, rect: Rect, move act: Option<Act>) {
+    m.regions.push(Region { area, rect, act })
+}
+
+/// Takes the finished frame: the place to remember clickable spans and to mark the hovered one.
+pub fn Mouse.map(mut m: Mouse, mut screen: Vec<Line>, wm: ui.tokens.WidthMethod) {}
+
+fn Mouse.area_at(m: Mouse, col: u64, row: u64) -> Area {
+    let i = m.regions.len()
+    while i > 0 {
+        i -= 1
+        if m.regions[i].rect.has(col, row) { return m.regions[i].area }
+    }
+    .Chat
+}
+
+pub fn Mouse.event(mut m: Mouse, ev: MouseIn, now_ms: u64) -> Gesture {
+    if !m.on { return .Nothing }
+    if ev.kind == terminal.MOUSE_SCROLL_UP { return .Wheel(m.area_at(ev.col, ev.row), -WHEEL_LINES) }
+    if ev.kind == terminal.MOUSE_SCROLL_DOWN { return .Wheel(m.area_at(ev.col, ev.row), WHEEL_LINES) }
+    .Nothing
+}
+
+/// The terminal window got the focus; the click that did it should not act.
+pub fn Mouse.focused(mut m: Mouse, now_ms: u64) {}
+
+/// Sequences to write to the terminal after `on` changed.
+pub fn Mouse.switch_bytes(mut m: Mouse) -> Option<str> {
+    if m.on == m.reporting { return .None }
+    m.reporting = m.on
+    let set = if m.on { "h" } else { "l" }
+    .Some("\u{1b}[?1000$set\u{1b}[?1002$set\u{1b}[?1003$set\u{1b}[?1006$set")
+}

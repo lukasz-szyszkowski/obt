@@ -1,0 +1,28 @@
+namespace obt_ui
+
+fn running(id: str, agent_id: str) -> obt_model.ChannelTask {
+    obt_model.ChannelTask {
+        id: id.clone(), parent_id: "", agent_id: agent_id.clone(), state: .Running, starting: false,
+        request_message_id: "m1", requested_at: "", instruction: "draft", error: "",
+    }
+}
+
+test "stopping one busy agent of a channel is direct, several are asked about first" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let channel = obt_model.ChatRef.channel("c1")
+    app.switch_to(channel)
+    app.apply(.ChannelTasks(channel.clone(), [running("t1", "a1")]))
+    let _ = app.take_commands()
+    let _ = app.stop()
+    assert has(sent_commands(mut app), "interrupt c1")
+    app.apply(.ChannelTasks(channel.clone(), [running("t1", "a1"), running("t2", "a2")]))
+    assert draw(mut t, mut app).contains("2 working")
+    let _ = app.stop()
+    assert app.panel == .Work && sent_commands(mut app).len() == 0
+    assert draw(mut t, mut app).contains("Stop all 2 tasks")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.panel == .None && has(sent_commands(mut app), "interrupt c1")
+    let _ = app.perform(.StopTask("t2"))
+    assert has(sent_commands(mut app), "stop c1 t2")
+}

@@ -5,6 +5,7 @@ namespace obt_net
 
 const TEST_DIR: str = "/cfg/obt"
 const TEST_HOST: str = "host-1"
+const OTHER_HOST: str = "host-2"
 const TEST_HOST_SEED: u8 = 21u8
 const TEST_RELAY_SECRET: u8 = 22u8
 /// What the account service answers for a session that is over.
@@ -30,6 +31,10 @@ priv struct FakeHost {
     /// Event sent when the client asks for a runtime snapshot; empty: none.
     snapshot: str
     events: Vec<str>
+    /// "server epoch" of each entry of `events`.
+    sources: Vec<str>
+    /// What the agent list answers.
+    agents: str
 }
 
 priv fn fake_host() -> FakeHost {
@@ -44,6 +49,8 @@ priv fn fake_host() -> FakeHost {
         prompts: r#"{"prompts":[]}"#,
         snapshot: "",
         events: [],
+        sources: [],
+        agents: AGENTS_REPLY,
     }
 }
 
@@ -55,6 +62,11 @@ priv fn hosts_body() -> str {
     w.begin_object()
     w.field_str("hostId", TEST_HOST)
     w.field_str("name", "Server")
+    w.field_str("devicePublicKey", pem_of_key(std.crypto.ed25519_public([TEST_HOST_SEED; 32])))
+    w.end_object()
+    w.begin_object()
+    w.field_str("hostId", OTHER_HOST)
+    w.field_str("name", "Other")
     w.field_str("devicePublicKey", pem_of_key(std.crypto.ed25519_public([TEST_HOST_SEED; 32])))
     w.end_object()
     w.end_array()
@@ -110,7 +122,7 @@ priv fn reply_for(h: FakeHost, path: str) -> str {
     if path.contains("/v1/agent-approvals/read") {
         return r#"{"approval":{"requestId":7,"agentId":"a1","kind":"command","command":"ls"}}"#
     }
-    if path == "/v1/agents" { return AGENTS_REPLY }
+    if path == "/v1/agents" { return h.agents.clone() }
     "{}"
 }
 
@@ -140,7 +152,7 @@ priv fn host_message(mut e: Engine, mut h: FakeHost, channel: u8, text: str) fai
     }
     if kind == "auth-init" {
         let auth = Auth {
-            host_id: TEST_HOST,
+            host_id: e.server.clone(),
             session_id: "session-1",
             ticket: h.ticket.clone(),
             client_pem: json_text(text, "clientPublicKey"),
@@ -175,34 +187,61 @@ priv fn queue_event(mut h: FakeHost, payload: str) fails { LinkError } {
     host_send(mut h, CHANNEL_EVENTS, "{\"version\":2,\"type\":\"event\",\"sequence\":${h.sequence},\"payload\":${payload}}")?
 }
 
-priv fn note(mut h: FakeHost, event: obt_model.Event) {
-    let line = match event {
+priv fn main_chat(agent_id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef.main(agent_id)
+}
+
+/// "agent" for a main chat, "agent/thread" for another one.
+priv fn where_of(chat: obt_model.ChatRef) -> str {
+    if chat.is_main() { chat.owner_id.clone() } else { "${chat.owner_id}/${chat.thread_id}" }
+}
+
+/// Nothing for a request of a main chat, the chat otherwise.
+priv fn elsewhere(chat: obt_model.ChatRef) -> str {
+    if chat.is_main() { "" } else { " in ${where_of(chat)}" }
+}
+
+priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
+    h.sources.push("${incoming.server_id} ${incoming.epoch}")
+    let line = match incoming.event {
         .NeedEmail => "NeedEmail",
         .CodeSent(_) => "CodeSent",
         .LoggedIn(_) => "LoggedIn",
         .LoggedOut => "LoggedOut",
         .Servers(_) => "Servers",
+        .ServerChanged(_) => "ServerChanged",
         .Connecting(_) => "Connecting",
         .Online(_) => "Online",
         .Offline(_, seconds) => "Offline ${seconds}",
+        .Supports(features) => "Supports ${features.threads} ${features.rename} ${features.archived} ${features.thread_reads} ${features.older_pages}",
         .Agents(list) => "Agents ${list.len()}",
-        .PageLoaded(page) => if page.older { "OlderPage ${page.agent_id} ${page.messages.len()}" } else { "PageLoaded ${page.agent_id}" },
-        .TextDelta(delta) => "TextDelta ${delta.agent_id}",
-        .OlderFailed(agent, why) => "OlderFailed ${agent} ${why}",
-        .TurnStarted(agent, _) => "TurnStarted ${agent}",
-        .TurnProgress(agent, what) => "TurnProgress ${agent} ${what}",
-        .TurnSteps(agent, steps) => {
+        .Channels(list) => "Channels ${list.len()}",
+        .ChannelTasks(chat, list) => "ChannelTasks ${where_of(chat)} ${list.len()}",
+        .Folders(layout) => "Folders ${layout.folders.len()}",
+        .Pins(pins) => "Pins ${pins.top.len()}",
+        .Threads(owner, list) => "Threads ${owner.owner_id} ${list.len()}",
+        .ArchivedThreads(page) => "ArchivedThreads ${page.owner.owner_id} ${page.threads.len()} ${page.older}",
+        .ThreadStarted(id, _, _) => "ThreadStarted ${id}",
+        .ThreadFailed(chat, why) => "ThreadFailed ${where_of(chat)} ${why}",
+        .PageLoaded(page) => if page.older { "OlderPage ${where_of(page.chat)} ${page.messages.len()}" } else { "PageLoaded ${where_of(page.chat)}" },
+        .TextDelta(delta) => "TextDelta ${where_of(delta.chat)}",
+        .OlderFailed(chat, why) => "OlderFailed ${where_of(chat)} ${why}",
+        .TurnStarted(chat, _) => "TurnStarted ${where_of(chat)}",
+        .TurnProgress(chat, what) => "TurnProgress ${where_of(chat)} ${what}",
+        .TurnSteps(chat, steps) => {
             let lines: Vec<str> = []
             for i in 0..steps.len() { lines.push(steps[i].detail.clone()) }
-            "TurnSteps ${agent} ${std.text.join(lines, "|")}"
+            "TurnSteps ${where_of(chat)} ${std.text.join(lines, "|")}"
         },
-        .TurnCompleted(agent, _) => "TurnCompleted ${agent}",
-        .PromptAsked(prompt) => "PromptAsked ${prompt.request_id}",
-        .ApprovalAsked(approval) => "ApprovalAsked ${approval.request_id}",
-        .InputResolved(_, request) => "InputResolved ${request}",
-        .Queue(agent, _) => "Queue ${agent}",
+        .TurnCompleted(chat, _) => "TurnCompleted ${where_of(chat)}",
+        .PromptAsked(prompt) => "PromptAsked ${prompt.request_id}${elsewhere(prompt.chat)}",
+        .ApprovalAsked(approval) => "ApprovalAsked ${approval.request_id}${elsewhere(approval.chat)}",
+        .InputResolved(chat, request) => "InputResolved ${request}${elsewhere(chat)}",
+        .Queue(chat, _) => "Queue ${where_of(chat)}",
         .Sent(id) => "Sent ${id}",
         .SendFailed(id, _) => "SendFailed ${id}",
+        .StateLoaded(content) => "StateLoaded ${content}",
+        .Refused(chat, what, why) => "Refused ${where_of(chat)} $what $why",
         .Failure(why) => "Failure ${why}",
         .Fatal(why) => "Fatal ${why}",
     }
@@ -295,7 +334,7 @@ priv fn connected(mut h: FakeHost) -> Engine
     saved_session()?
     let e = Engine.new(TEST_DIR)
     e.start()
-    command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+    command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
     pass(mut e, mut h, 0)?
     assert e.phase == Phase.Online
     e
@@ -348,6 +387,7 @@ priv fn forget_seen(mut h: FakeHost) {
     h.bodies = []
     h.ids = []
     h.events = []
+    h.sources = []
 }
 
 test "sign-in reaches Online and loads the agents" {
@@ -402,7 +442,7 @@ test "after reconnecting the agent list and the open conversation are fetched ag
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
         let e = connected(mut h)?
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         assert count(h.events, "PageLoaded a1") == 1
         forget_seen(mut h)
         drop_and_return(mut e, mut h)?
@@ -428,7 +468,7 @@ test "a message of unknown fate is sent again with the same id" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         h.muted = ""
         drop_and_return(mut e, mut h)?
         assert count(h.requests, "POST /v1/agents/a1/messages") == 2
@@ -444,7 +484,7 @@ test "without an answer a message fails after 120 s, not before" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         let id = h.ids[h.ids.len() - 1].clone()
         pass(mut e, mut h, 115000)?
         assert count_containing(h.events, "SendFailed") == 0
@@ -464,7 +504,7 @@ test "an answer that arrives after 90 s still counts" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         let id = h.ids[h.ids.len() - 1].clone()
         pass(mut e, mut h, 90000)?
         respond(mut h, id, "{}")?
@@ -479,13 +519,13 @@ test "a message is given up after 120 s also while offline" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         http.ClientStubCtrl.clear_routes()
         e.socket_failed("the connection broke", 0)
         pump(mut e, mut h)?
         pass(mut e, mut h, 125000)?
         assert count(h.events, "SendFailed client-1") == 1
-        command(mut e, mut h, obt_model.Command.Send("a1", "again", "client-2"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "again", "client-2"))?
         assert count(h.events, "SendFailed client-2") == 1
     }
 }
@@ -495,7 +535,7 @@ test "an expired account session signs out and stops retrying" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         http.ClientStubCtrl.clear_routes()
         let expired = r#"{"error":{"code":"access_token_expired","message":"expired"}}"#
         http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, expired)
@@ -561,7 +601,7 @@ test "conversation-invalidated and event-reset fetch the data again" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
         let e = connected(mut h)?
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         forget_seen(mut h)
         host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a1"}"#)?
         assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50") == 1
@@ -590,7 +630,7 @@ test "changes during a page load cause exactly one more load" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/conversation-page"
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         let id = h.ids[0].clone()
         for i in 0..h.requests.len() {
             if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
@@ -611,7 +651,7 @@ test "events of other agents do not load their history" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
         let e = connected(mut h)?
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         forget_seen(mut h)
         host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a2","turnId":"t2"}"#)?
         host_event(mut e, mut h, r#"{"type":"conversation-delta","agentId":"a2","turnId":"t2","messageId":"m","delta":"x"}"#)?
@@ -655,7 +695,7 @@ test "an event before the version check does not make the loop spin" {
         h.muted = "/v1/compatibility"
         let e = Engine.new(TEST_DIR)
         e.start()
-        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         assert e.phase == Phase.Auth
         host_event(mut e, mut h, r#"{"type":"agents-changed"}"#)?
@@ -695,10 +735,10 @@ test "only a running turn can be interrupted" {
         let h = fake_host()
         let e = connected(mut h)?
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.Interrupt("a1"))?
+        command(mut e, mut h, obt_model.Command.Interrupt(main_chat("a1")))?
         assert h.requests.len() == 0 && count_containing(h.events, "Failure") == 1
         host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#)?
-        command(mut e, mut h, obt_model.Command.Interrupt("a1"))?
+        command(mut e, mut h, obt_model.Command.Interrupt(main_chat("a1")))?
         assert body_of(h, "POST /v1/agents/a1/interrupt") == r#"{"turnId":"t1"}"#
     }
 }
@@ -708,7 +748,7 @@ test "a queued message is cancelled and the queue read again" {
         let h = fake_host()
         let e = connected(mut h)?
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.CancelQueued("a1", "d1"))?
+        command(mut e, mut h, obt_model.Command.CancelQueued(main_chat("a1"), "d1"))?
         assert body_of(h, "POST /v1/agents/a1/queue/cancel") == r#"{"deliveryId":"d1"}"#
         assert count(h.requests, "GET /v1/agents/a1/queue") == 1 && count(h.events, "Queue a1") == 1
     }
@@ -718,9 +758,9 @@ test "older messages are loaded from the cursor" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
         let e = connected(mut h)?
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c 1&x"))?
+        command(mut e, mut h, obt_model.Command.LoadOlder(main_chat("a1"), "c 1&x"))?
         assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50&before=c%201%26x") == 1
         assert count(h.events, "OlderPage a1 1") == 1 && count(h.events, "PageLoaded a1") == 0
     }
@@ -730,10 +770,10 @@ test "a failed older page is reported for its agent and asked for again only on 
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
         let e = connected(mut h)?
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         h.muted = "&before="
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c1"))?
+        command(mut e, mut h, obt_model.Command.LoadOlder(main_chat("a1"), "c1"))?
         let id = ""
         for i in 0..h.requests.len() {
             if h.requests[i].contains("&before=") { id = h.ids[i].clone() }
@@ -744,7 +784,7 @@ test "a failed older page is reported for its agent and asked for again only on 
         assert count_containing(h.events, "Failure") == 0
         assert count_containing(h.requests, "&before=") == 1
 
-        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c1"))?
+        command(mut e, mut h, obt_model.Command.LoadOlder(main_chat("a1"), "c1"))?
         assert count_containing(h.requests, "&before=") == 2
         pass(mut e, mut h, 130000)?
         assert count(h.events, "OlderFailed a1 the server is not responding") == 1
@@ -772,7 +812,7 @@ test "go-away reconnects before the server leaves, without an error" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/messages"
-        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
         h.muted = ""
         forget_seen(mut h)
         e.signal_text(r#"{"type":"go-away","withinMs":10000}"#)
@@ -853,7 +893,7 @@ test "a refusal for a new relay session alone does not sign out" {
         let h = fake_host()
         let e = Engine.new(TEST_DIR)
         e.start()
-        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         assert count(h.events, "LoggedOut") == 0 && count_containing(h.events, "Offline") == 1
         assert load(TEST_DIR, "session") is .Some(_)
@@ -918,7 +958,7 @@ test "progress events build the turn's step list and running calls fill the gaps
 
         // A page read during the turn is followed by its steps.
         h.muted = "/conversation-page"
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         let id = ""
         for i in 0..h.requests.len() {
             if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
@@ -940,7 +980,7 @@ test "an unreadable page reply does not block the conversation" {
         let h = fake_host()
         let e = connected(mut h)?
         h.muted = "/conversation-page"
-        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
         let id = ""
         for i in 0..h.requests.len() {
             if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
@@ -965,5 +1005,183 @@ test "a host without the prompt list connects without an error" {
         let e = connected(mut h)?
         assert count_containing(h.requests, "/v1/agent-prompts/list") == 1
         assert count_containing(h.events, "Failure") == 0 && e.phase == Phase.Online
+    }
+}
+
+/// The "server epoch" the event `line` was tagged with.
+priv fn source_of(h: FakeHost, line: str) -> str {
+    for i in 0..h.events.len() {
+        if h.events[i] == line { return h.sources[i].clone() }
+    }
+    "no such event"
+}
+
+test "switching servers closes the connection, fails what was unfinished and connects to the other one" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send(main_chat("a1"), "hello", "client-1"))?
+        let old_request = h.ids[h.ids.len() - 1].clone()
+        h.muted = ""
+        forget_seen(mut h)
+
+        command(mut e, mut h, obt_model.Command.SelectServer(OTHER_HOST, 2))?
+        // The old connection is gone before the new one is dialled.
+        assert e.phase == Phase.Idle && h.link is .None
+        assert count(h.events, "SendFailed client-1") == 1
+        assert source_of(h, "SendFailed client-1") == "host-1 1"
+        assert source_of(h, "Connecting") == "host-2 2"
+        pass(mut e, mut h, 0)?
+        assert e.phase == Phase.Online
+        assert source_of(h, "Online") == "host-2 2" && source_of(h, "Agents 2") == "host-2 2"
+        // Nothing of the old server is asked of the new one: not the message, the chat or the turn.
+        assert count_containing(h.requests, "/messages") == 0
+        assert count_containing(h.requests, "conversation-page") == 0
+        command(mut e, mut h, obt_model.Command.Interrupt(main_chat("a1")))?
+        assert count_containing(h.requests, "interrupt") == 0
+
+        // A late answer to the old request changes nothing, and the failure is reported once.
+        forget_seen(mut h)
+        respond(mut h, old_request, "{}")?
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 130000)?
+        assert count_containing(h.events, "Sent ") == 0 && count_containing(h.events, "SendFailed") == 0
+    }
+}
+
+test "switching servers in the middle of connecting drops the first attempt" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        saved_session()?
+        let h = fake_host()
+        h.muted = "/v1/compatibility"
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
+        pass(mut e, mut h, 0)?
+        assert e.phase == Phase.Auth
+        h.muted = ""
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.SelectServer(OTHER_HOST, 2))?
+        assert e.phase == Phase.Idle && h.link is .None
+        pass(mut e, mut h, 0)?
+        assert e.phase == Phase.Online && count(h.events, "Online") == 1
+        assert source_of(h, "Online") == "host-2 2"
+        assert count_containing(h.events, "Offline") == 0
+
+        // Two choices in a row, before anything was dialled.
+        forget_seen(mut h)
+        let _ = e.command(obt_model.Command.SelectServer(TEST_HOST, 3))
+        let _ = e.command(obt_model.Command.SelectServer(OTHER_HOST, 4))
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 0)?
+        assert e.phase == Phase.Online && count(h.events, "Online") == 1
+        assert source_of(h, "Online") == "host-2 4"
+    }
+}
+
+test "a request of a thread nobody listed is reported as such and the list is asked for again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.agents = r#"[{"id":"a1","name":"Alpha","threadId":"th-main"}]"#
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-main","requestId":"m","questions":[]}"#)?
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-side","requestId":"s","questions":[]}"#)?
+        host_event(mut e, mut h, r#"{"type":"approval","approval":{"agentId":"a1","threadId":"th-side","requestId":9}}"#)?
+        assert count(h.events, "PromptAsked \"m\"") == 1
+        assert count(h.events, "PromptAsked \"s\" in a1/host:th-side") == 1
+        assert count(h.events, "ApprovalAsked 9 in a1/host:th-side") == 1
+        pass(mut e, mut h, 1000)?
+        assert count(h.requests, "GET /v1/agents") == 1
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"agent-input-resolved","agentId":"a1","requestId":9}"#)?
+        assert count(h.events, "InputResolved 9 in a1/host:th-side") == 1
+    }
+}
+
+test "a request that came before the agent list moves to the main chat" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        saved_session()?
+        let h = fake_host()
+        h.agents = r#"[{"id":"a1","name":"Alpha","threadId":"th-main"}]"#
+        h.muted = "/v1/compatibility"
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
+        pass(mut e, mut h, 0)?
+        let compatibility = h.ids[h.ids.len() - 1].clone()
+        h.muted = ""
+        host_event(mut e, mut h, r#"{"type":"prompt","agentId":"a1","threadId":"th-main","requestId":"m","questions":[]}"#)?
+        assert count(h.events, "PromptAsked \"m\" in a1/host:th-main") == 1
+        respond(mut h, compatibility, r#"{"protocol":{"minimum":9,"maximum":9}}"#)?
+        pump(mut e, mut h)?
+        assert count(h.events, "PromptAsked \"m\"") == 1
+        // Without threads nothing else is promised.
+        assert count(h.events, "Supports false false false false false") == 1
+    }
+}
+
+test "thread commands are answered while threads are not supported" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        let side = obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: "task-1" }
+        command(mut e, mut h, obt_model.Command.Send(side.clone(), "hello", "client-1"))?
+        command(mut e, mut h, obt_model.Command.StartThread(obt_model.ChatRef.main("a1"), "hello", "client-2"))?
+        command(mut e, mut h, obt_model.Command.LoadThreads(obt_model.ChatRef.main("a1")))?
+        command(mut e, mut h, obt_model.Command.LoadArchived(obt_model.ChatRef.main("a1"), "", ""))?
+        command(mut e, mut h, obt_model.Command.LoadOlder(side.clone(), "c"))?
+        command(mut e, mut h, obt_model.Command.RenameThread(side.clone(), "new name"))?
+        command(mut e, mut h, obt_model.Command.ArchiveThread(side.clone()))?
+        command(mut e, mut h, obt_model.Command.RestoreThread(side.clone()))?
+        command(mut e, mut h, obt_model.Command.OpenChat(side.clone()))?
+        command(mut e, mut h, obt_model.Command.Interrupt(side.clone()))?
+        command(mut e, mut h, obt_model.Command.MarkRead(side.clone(), "m1"))?
+        command(mut e, mut h, obt_model.Command.CancelQueued(side.clone(), "d1"))?
+        assert h.requests.len() == 0
+        assert count(h.events, "SendFailed client-1") == 1 && count(h.events, "SendFailed client-2") == 1
+        assert count(h.events, "Threads a1 0") == 1 && count(h.events, "ArchivedThreads a1 0 false") == 1
+        assert count_containing(h.events, "OlderFailed a1/task-1") == 1
+        assert count_containing(h.events, "ThreadFailed a1/task-1") == 3
+        assert count_containing(h.events, "Failure ") == 2
+
+        // A channel with the id of an agent is still not that agent.
+        forget_seen(mut h)
+        let channel = obt_model.ChatRef.channel("a1")
+        command(mut e, mut h, obt_model.Command.OpenChat(channel.clone()))?
+        command(mut e, mut h, obt_model.Command.Send(channel.clone(), "hello", "client-3"))?
+        command(mut e, mut h, obt_model.Command.Interrupt(channel.clone()))?
+        command(mut e, mut h, obt_model.Command.MarkRead(channel.clone(), "m1"))?
+        assert h.requests.len() == 0
+        assert count(h.events, "SendFailed client-3") == 1 && count_containing(h.events, "Failure ") == 1
+
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.StopTask(channel.clone(), "t1"))?
+        command(mut e, mut h, obt_model.Command.CreateFolder("Work", ""))?
+        command(mut e, mut h, obt_model.Command.PlaceChat(channel.clone(), "f1", ""))?
+        command(mut e, mut h, obt_model.Command.SetPins(obt_model.PinSet { top: [channel.clone()], in_folder: [] }))?
+        command(mut e, mut h, obt_model.Command.MarkAllRead([obt_model.ChatRef.main("a1"), channel.clone()]))?
+        assert h.requests.len() == 0 && count_containing(h.events, "Failure ") == 1
+        assert count_containing(h.events, "Refused ") == 4 && count_containing(h.events, "Refused a1 place ") == 1
+    }
+}
+
+test "the state file is read at start, written on request and erased at sign-out" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        saved_session()?
+        save_state(TEST_DIR, r#"{"v":1}"#)?
+        let h = fake_host()
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        pump(mut e, mut h)?
+        assert h.events[0] == "StateLoaded {\"v\":1}"
+        command(mut e, mut h, obt_model.Command.SaveState(r#"{"v":2}"#))?
+        assert load_state(TEST_DIR) == r#"{"v":2}"#
+        command(mut e, mut h, obt_model.Command.Logout)?
+        assert load_state(TEST_DIR) == ""
     }
 }

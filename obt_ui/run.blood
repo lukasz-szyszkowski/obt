@@ -31,6 +31,11 @@ priv fn forward(mut app: App, commands: std.sync.Channel<obt_model.Command>) {
     }
 }
 
+/// The earlier of two times, where 0 means never.
+priv fn earliest(a: u64, b: u64) -> u64 {
+    if a == 0 || (b > 0 && b < a) { b } else { a }
+}
+
 /// Legacy terminals (tmux) send Ctrl+J as a bare LF and Enter as CR, but the decoder reads both as
 /// Enter. This rewrites a bare LF outside a paste into the CSI u form of Ctrl+J.
 @derive(Copy)
@@ -83,11 +88,13 @@ priv fn LineFeeds.track(mut f: LineFeeds, b: u32) {
 /// Returns 0 after a normal exit, 1 without a terminal or after losing it.
 pub fn run(
     wake: terminal.WakeChannel,
-    events: std.sync.Channel<obt_model.Event>,
+    events: std.sync.Channel<obt_model.Incoming>,
     commands: std.sync.Channel<obt_model.Command>,
-) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random } {
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let config = tui.RunConfig { title: "obt" }
-    let rt = tui.Runtime.new<NoMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    let mux = caps.mux
+    let rt = tui.Runtime.new<NoMsg>(80, 24, ui.tokens.Theme.Dark, caps, config)
     let h = tui.open_host(config)
     if !h.is_tty() {
         let _ = terminal.Host.close(move h)
@@ -105,29 +112,29 @@ pub fn run(
     let input: Vec<terminal.Event> = []
     let status: i32 = 0
     let quit = false
-    let drawn_at: u64 = 0
 
     while !quit && h.is_tty() {
         app.set_now(h.now() / 1_000_000)
+        app.set_wall((std.time.wall_ns() / 1_000_000).to_u64())
         let taken: u64 = 0
         while taken < EVENT_BATCH {
             let got = events.try_recv()
             match move got {
-                .Ok(ev) => {
-                    app.apply(move ev)
+                .Ok(incoming) => {
+                    app.receive(move incoming)
                     rt.mark_dirty()
                     taken += 1
                 },
                 .Err(_) => break,
             }
         }
+        app.flush_state(false)
         forward(mut app, commands)
 
-        let tick = app.tick_ms() * 1_000_000
-        if tick > 0 && h.now() >= drawn_at + tick { rt.mark_dirty() }
+        if app.wake_ms() > 0 && h.now() / 1_000_000 >= app.wake_ms() { rt.mark_dirty() }
         if rt.is_dirty() {
-            drawn_at = h.now()
-            let _ = rt.render(drawn_at, |mut v| { app.draw(mut v) })
+            app.theme.setup(mut rt)
+            let _ = rt.render(h.now(), |mut v| { app.draw(mut v) })
             if !rt.flush(mut h) {
                 status = 1
                 break
@@ -136,7 +143,7 @@ pub fn run(
             forward(mut app, commands)
         }
 
-        let next_frame: u64 = if tick > 0 { drawn_at + tick } else { 0 }
+        let next_frame = earliest(app.wake_ms(), app.state_wake_ms()) * 1_000_000
         let deadline = rt.keys.wait_deadline(next_frame)
         // A full batch: more may be waiting in the channel, so do not sleep.
         if taken == EVENT_BATCH { deadline = 1 }
@@ -167,6 +174,11 @@ pub fn run(
             if quit { break }
         }
         forward(mut app, commands)
+        if app.mouse.switch_bytes() is .Some(bytes) { let _ = h.write(bytes) }
+        if app.take_copy() is .Some(text) {
+            let sequence = clipboard_export(text, mux)
+            if !sequence.is_empty() { let _ = h.write(sequence) }
+        }
     }
     let closed = terminal.Host.close(move h)
     if closed != 0 { closed } else { status }

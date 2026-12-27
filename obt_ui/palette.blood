@@ -1,0 +1,125 @@
+namespace obt_ui
+
+// The window that finds things by typing. So far it switches agents.
+
+const RECENT: u64 = 20
+
+/// What the window searches.
+@derive(Copy, Eq)
+pub enum Scope { All, Agents, Channels, Threads, Servers, Actions }
+
+pub struct Palette {
+    pub finder: tui.TextInputState
+    pub pick: u64
+    pub scope: Scope
+    // Last choices, newest first, in a form only the palette reads.
+    pub recent: Vec<str>
+}
+
+pub fn Palette.new() -> Palette {
+    Palette { finder: tui.TextInputState.single_line(), pick: 0, scope: .All, recent: [] }
+}
+
+pub fn App.open_palette(mut app: App, scope: Scope) -> tui.Action {
+    app.panel = .Palette
+    app.palette.finder = tui.TextInputState.single_line()
+    app.palette.pick = 0
+    app.palette.scope = scope
+    .Redraw
+}
+
+/// Indexes of agents matching the typed text, best first.
+pub fn App.matches(app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = app.palette.finder.text()
+    if needle.is_empty() {
+        for i in 0..app.agents.len() { out.push(i) }
+        return out
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scores: Vec<i64> = []
+    for i in 0..app.agents.len() {
+        if matcher.score_only(needle, app.agents[i].name) is .Some(score) {
+            let at = out.len()
+            while at > 0 && scores[at - 1] < score { at -= 1 }
+            out.insert(at, i) catch { std.NotFound { .. } => out.push(i) }
+            scores.insert(at, score) catch { std.NotFound { .. } => scores.push(score) }
+        }
+    }
+    out
+}
+
+priv fn App.palette_rows(app: App, width: u64, height: u64) -> Vec<Line> {
+    let out: Vec<Line> = [line("Go to agent", St { ink: .Accent, bold: true })]
+    out.push(field_line(app, app.palette.finder.text(), app.palette.finder.caret(), false, true, width, "› "))
+    let found = app.matches()
+    let room = if height > 4 { height - 4 } else { 1 }
+    let from = window_start(found.len(), room, app.palette.pick)
+    for i in from..found.len() {
+        if i >= from + room { break }
+        let a = found[i]
+        let on = i == app.palette.pick
+        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(app.cut(app.agents[a].name, if width > 4 { width - 4 } else { 1 }), St { reverse: on })
+        let used = l.cols(app.wm)
+        if !app.agents[a].title.is_empty() && width > used + 6 { l.add(app.cut("  ${app.agents[a].title}", width - used), dim()) }
+        out.push(move l)
+    }
+    if found.len() == 0 { out.push(line("  No matches.", dim())) }
+    out.push(blank())
+    out.push(app.one("↑↓ select · Enter open · Esc close", dim(), width))
+    out
+}
+
+pub fn App.palette_draw(app: App, mut screen: Vec<Line>) {
+    let area = app.layout
+    let rows = app.palette_rows(area.body_w, area.body_h)
+    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+}
+
+priv fn App.remember(mut app: App, choice: str) {
+    let recent: Vec<str> = [choice.clone()]
+    for r in app.palette.recent {
+        if r != choice && recent.len() < RECENT { recent.push(r.clone()) }
+    }
+    app.palette.recent = move recent
+}
+
+pub fn App.palette_input(mut app: App, input: Input) -> tui.Action {
+    match input {
+        .Key(k) => {
+            let found = app.matches()
+            if k.code == terminal.KEY_ESCAPE || k.ctrl('k') {
+                app.panel = .None
+            } else if k.code == terminal.KEY_UP {
+                if app.palette.pick > 0 { app.palette.pick -= 1 }
+            } else if k.code == terminal.KEY_DOWN {
+                if app.palette.pick + 1 < found.len() { app.palette.pick += 1 }
+            } else if k.plain(terminal.KEY_ENTER) {
+                if app.palette.pick < found.len() {
+                    let id = app.agents[found[app.palette.pick]].id.clone()
+                    app.remember("@$id")
+                    app.switch_to(obt_model.ChatRef.main(id))
+                }
+            } else if app.palette.finder.handle_key(k.event()) == .Changed {
+                app.palette.pick = 0
+            }
+            .Redraw
+        },
+        .Paste(text) => {
+            let _ = app.palette.finder.paste(text.trim())
+            app.palette.pick = 0
+            .Redraw
+        },
+        .Wheel(_) => .None,
+    }
+}
+
+/// Actions that open a window of their own.
+pub fn App.palette_act(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .SignOut => app.emit(.Logout),
+        _ => {},
+    }
+    .Redraw
+}
