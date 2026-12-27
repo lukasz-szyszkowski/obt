@@ -1,0 +1,37 @@
+namespace obt_net
+
+// Client files in ~/.config/obt. `std.sys.Fs.write` creates a new file with mode 0600
+// from the start (temporary file + rename), so the token is never readable by others.
+
+/// `~/.config/obt`. The caller reads it before starting the network task, because the
+/// environment service cannot cross into another task.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.config/obt"
+}
+
+pub fn load(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text("${dir}/${name}")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn make_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir_mode(path, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn save(dir: str, name: str, content: str) needs { std.sys.Fs } fails { LinkError } {
+    // "Directory exists" is normal here; anything else shows up when writing.
+    let parent = dir[0..dir.rfind("/") ?? 0].clone()
+    let _ = make_dir(parent)
+    let _ = make_dir(dir)
+    try { std.sys.Fs.write("${dir}/${name}", std.bytes.of_str(content))? } catch {
+        std.sys.IoError { .. } => fail LinkError { why: "cannot write ${dir}/${name}" },
+    }
+}
+
+/// `false` when there was nothing to remove or the file could not be removed.
+pub fn erase(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove("${dir}/${name}")?; true } catch { std.sys.IoError { .. } => false }
+}

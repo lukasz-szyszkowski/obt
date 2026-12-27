@@ -1,0 +1,91 @@
+namespace obt_net
+
+// Server list and host key pinning: the key seen first stays, and only a handover
+// signed by both the old and the new key can change it.
+
+pub struct Handover {
+    pub host_id: str
+    /// The number exactly as it arrived in JSON.
+    pub issued_at: u64
+    pub previous_key: str
+    pub next_key: str
+    pub previous_signature: str
+    pub next_signature: str
+}
+
+pub struct Host {
+    pub id: str
+    pub name: str
+    pub online: bool
+    pub key_pem: str
+    pub handovers: Vec<Handover>
+}
+
+pub fn decode_hosts(body: str) -> Vec<Host> fails { std.json.Bad } {
+    let out: Vec<Host> = []
+    let list = std.json.Cursor.new(body).field("hosts")?
+    while list.next_elem()? is .Some(item) {
+        let handovers: Vec<Handover> = []
+        if item.opt_field("keyHandovers")? is .Some(steps) {
+            if steps.kind()? is .Array {
+                let walk = steps
+                while walk.next_elem()? is .Some(step) {
+                    handovers.push(Handover {
+                        host_id: step.str_or("hostId", "")?,
+                        issued_at: step.u64_or("issuedAt", 0)?,
+                        previous_key: step.str_or("previousPublicKey", "")?,
+                        next_key: step.str_or("publicKey", "")?,
+                        previous_signature: step.str_or("previousSignature", "")?,
+                        next_signature: step.str_or("signature", "")?,
+                    })
+                }
+            }
+        }
+        out.push(Host {
+            id: item.str_or("hostId", "")?,
+            name: item.str_or("name", "")?,
+            // The list does not always report availability; a missing field means "may be up".
+            online: item.bool_or("online", true)?,
+            key_pem: item.str_or("devicePublicKey", "")?,
+            handovers,
+        })
+    }
+    out
+}
+
+fn same_key(a: str, b: str) -> bool {
+    let .Some(left) = key_of_pem(a) else { return false }
+    let .Some(right) = key_of_pem(b) else { return false }
+    std.enc.hex_str(left) == std.enc.hex_str(right)
+}
+
+fn handover_statement(h: Handover) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str("openbot-host-key-handover-v1")
+    w.str(h.host_id)
+    w.u64(h.issued_at)
+    w.str(h.previous_key)
+    w.str(h.next_key)
+    w.end_array()
+    w.finish()
+}
+
+/// The key the client should trust. Without a complete signature chain from the pinned key
+/// the pinned one stays, so signing in to a substituted host fails.
+pub fn trusted_key(pinned: str, host: Host) -> str {
+    let current = pinned.clone()
+    for i in 0..host.handovers.len() {
+        if same_key(current, host.key_pem) { break }
+        if host.handovers[i].host_id != host.id || !same_key(host.handovers[i].previous_key, current) { continue }
+        let statement = handover_statement(host.handovers[i])
+        let .Some(old) = key_of_pem(host.handovers[i].previous_key) else { return pinned.clone() }
+        let .Some(new) = key_of_pem(host.handovers[i].next_key) else { return pinned.clone() }
+        if !verify_b64url_signature(old, statement, host.handovers[i].previous_signature)
+            || !verify_b64url_signature(new, statement, host.handovers[i].next_signature) {
+            return pinned.clone()
+        }
+        current = host.handovers[i].next_key.clone()
+    }
+    if same_key(current, host.key_pem) { host.key_pem.clone() } else { pinned.clone() }
+}

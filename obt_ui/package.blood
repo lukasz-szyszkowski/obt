@@ -1,0 +1,13 @@
+Package {
+    name: "obt_ui"
+    caps: [.Env, .Random]
+    deps: [
+        Dep { name: "obt_model" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

@@ -1,0 +1,173 @@
+namespace obt_ui
+
+// Terminal loop. Own loop instead of `tui.run`: the animation ticks only during a turn and an
+// idle process sleeps until a key or `waker.wake()`.
+
+/// The UI uses no tui widgets, so the view carries no messages.
+@derive(Copy)
+priv enum NoMsg { Unused }
+
+const EVENT_BATCH: u64 = 256
+
+priv fn random_prefix() -> str needs { std.sys.Random } {
+    let out = "tui-"
+    let digits = "0123456789abcdef"
+    let bytes = try std.sys.Random.bytes(8)
+    if bytes is .Ok(seed) {
+        for b in seed {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15).to_u64()
+            out.push(digits[hi..hi + 1].clone())
+            out.push(digits[lo..lo + 1].clone())
+        }
+    }
+    out
+}
+
+priv fn forward(mut app: App, commands: std.sync.Channel<obt_model.Command>) {
+    for c in move app.take_commands() {
+        // A closed channel means the network side is gone; nobody is left to take the command.
+        let _ = commands.send(move c)
+    }
+}
+
+/// Legacy terminals (tmux) send Ctrl+J as a bare LF and Enter as CR, but the decoder reads both as
+/// Enter. This rewrites a bare LF outside a paste into the CSI u form of Ctrl+J.
+@derive(Copy)
+struct LineFeeds {
+    // Bytes of `ESC [ 2 0 x ~` seen so far; a marker may be split across reads.
+    seen: u64 = 0,
+    opening: bool = false,
+    paste: bool = false,
+}
+
+fn LineFeeds.rewrite(mut f: LineFeeds, bytes: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u32()
+        // ESC LF in one read is Alt+Enter. A lone Esc from an earlier read must not turn the next
+        // Ctrl+J into Enter, which would send the draft.
+        let after_esc = i > 0 && bytes[i - 1].to_u32() == 27
+        if b == '\n' && !f.paste && !after_esc {
+            out.push_bytes(std.bytes.of_str("\u{1b}[106;5u").view_of())
+        } else {
+            out.push_byte(bytes[i])
+        }
+        f.track(b)
+    }
+}
+
+priv fn LineFeeds.track(mut f: LineFeeds, b: u32) {
+    let fits = match f.seen {
+        0 => b == 27,
+        1 => b == '[',
+        2 => b == '2',
+        3 => b == '0',
+        4 => b == '0' || b == '1',
+        _ => b == '~',
+    }
+    if !fits {
+        f.seen = if b == 27 { 1 } else { 0 }
+        return
+    }
+    if f.seen == 4 { f.opening = b == '0' }
+    f.seen += 1
+    if f.seen == 6 {
+        f.paste = f.opening
+        f.seen = 0
+    }
+}
+
+/// Runs the UI until the user quits. Call from the main thread.
+/// The event producer calls `wake.waker().wake()` after every `events.send`.
+/// `commands` should be unbounded so that sending never blocks the screen.
+/// Returns 0 after a normal exit, 1 without a terminal or after losing it.
+pub fn run(
+    wake: terminal.WakeChannel,
+    events: std.sync.Channel<obt_model.Event>,
+    commands: std.sync.Channel<obt_model.Command>,
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Random } {
+    let config = tui.RunConfig { title: "obt" }
+    let rt = tui.Runtime.new<NoMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        return 1
+    }
+    let size = h.size()
+    if size.ws_col > 0 && size.ws_row > 0 {
+        rt.resize(size.ws_col, size.ws_row)
+        rt.note_host_size(size)
+    }
+
+    let app = App.new(random_prefix())
+    let line_feeds = LineFeeds {}
+    let scratch: [u8; 4096] = [0; 4096]
+    let input: Vec<terminal.Event> = []
+    let status: i32 = 0
+    let quit = false
+    let drawn_at: u64 = 0
+
+    while !quit && h.is_tty() {
+        app.set_now(h.now() / 1_000_000)
+        let taken: u64 = 0
+        while taken < EVENT_BATCH {
+            let got = events.try_recv()
+            match move got {
+                .Ok(ev) => {
+                    app.apply(move ev)
+                    rt.mark_dirty()
+                    taken += 1
+                },
+                .Err(_) => break,
+            }
+        }
+        forward(mut app, commands)
+
+        let tick = app.tick_ms() * 1_000_000
+        if tick > 0 && h.now() >= drawn_at + tick { rt.mark_dirty() }
+        if rt.is_dirty() {
+            drawn_at = h.now()
+            let _ = rt.render(drawn_at, |mut v| { app.draw(mut v) })
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+            // Drawing also issues commands (LoadOlder, MarkRead).
+            forward(mut app, commands)
+        }
+
+        let next_frame: u64 = if tick > 0 { drawn_at + tick } else { 0 }
+        let deadline = rt.keys.wait_deadline(next_frame)
+        // A full batch: more may be waiting in the channel, so do not sleep.
+        if taken == EVENT_BATCH { deadline = 1 }
+        rt.compact_rx()
+        let kept = rt.rx.len()
+        let ready = rt.poll_host(mut h, wake, deadline, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        if rt.rx.len() > kept {
+            let next = std.bytes.Bytes.new()
+            next.push_bytes(rt.rx.view_of()[0..kept])
+            line_feeds.rewrite(rt.rx.view_of()[kept..rt.rx.len()], mut next)
+            rt.rx = move next
+        }
+        input.clear()
+        rt.step_bytes(b"", h.now(), mut input)
+        h.sync_input_deadline(rt.keys.deadline)
+        app.set_now(h.now() / 1_000_000)
+        for ev in input {
+            let _ = rt.route_event(ev)
+            match app.on_event(ev, rt.rx.view_of()) {
+                .Quit => { quit = true },
+                .Redraw => rt.mark_dirty(),
+                .None => {},
+            }
+            if quit { break }
+        }
+        forward(mut app, commands)
+    }
+    let closed = terminal.Host.close(move h)
+    if closed != 0 { closed } else { status }
+}

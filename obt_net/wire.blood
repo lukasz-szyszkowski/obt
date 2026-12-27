@@ -1,0 +1,384 @@
+namespace obt_net
+
+// Host JSON <-> obt_model types. Events and some routes still say "bot",
+// newer additions say "agent", so both spellings are read. Unknown fields are skipped.
+
+pub struct AgentInfo {
+    pub id: str
+    pub name: str
+    pub title: str
+    pub model: str
+    pub preview: str
+    pub updated_at: str
+}
+
+pub struct Ref {
+    pub agent_id: str
+    pub request_id: str
+}
+
+pub struct Turn {
+    pub agent_id: str
+    pub turn_id: str
+}
+
+pub struct Snapshot {
+    pub turns: Vec<Turn>
+    pub approvals: Vec<Ref>
+    /// `false`: the host truncated the approval list, so absence from it resolves nothing.
+    pub complete: bool
+}
+
+pub enum Change {
+    Text(obt_model.Delta)
+    Started(Turn)
+    Completed { turn: Turn, status: str }
+    Progress { agent_id: str, detail: str }
+    Steps { agent_id: str, steps: Vec<obt_model.Step> }
+    Asked(obt_model.Prompt)
+    Approve(obt_model.Approval)
+    Resolved(Ref)
+    AgentsChanged
+    Invalidated { agent_id: str }
+    QueueInvalidated { agent_id: str }
+    QueueSnapshot { agent_id: str, items: Vec<obt_model.QueueItem> }
+    Runtime(Snapshot)
+    Problem { message: str }
+    Ignored
+}
+
+fn agent_id_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.opt_str("agentId")? is .Some(id) { return id }
+    c.str_or("botId", "")?
+}
+
+/// A string that may also be `null` or missing.
+fn text_or(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(value) {
+        if value.kind()? is .Str { return value.as_str()? }
+    }
+    ""
+}
+
+/// Raw JSON of a field, e.g. `requestId`, which is sent back unchanged.
+fn raw_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad, LinkError } {
+    if c.opt_field(key)? is .Some(value) { return utf8(value.raw()?)? }
+    ""
+}
+
+/// Array elements under a key as separate JSON strings; a missing field or `null` is an empty list.
+fn items(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad, LinkError } {
+    let out: Vec<str> = []
+    if c.opt_field(key)? is .Some(list) {
+        if list.kind()? is .Array {
+            let walk = list
+            while walk.next_elem()? is .Some(item) { out.push(utf8(item.raw()?)?) }
+        }
+    }
+    out
+}
+
+pub fn decode_agent_list(list: std.json.Cursor) -> Vec<AgentInfo> fails { std.json.Bad } {
+    let out: Vec<AgentInfo> = []
+    let walk = list
+    while walk.next_elem()? is .Some(item) {
+        out.push(AgentInfo {
+            id: text_or(item, "id")?,
+            name: text_or(item, "name")?,
+            title: text_or(item, "title")?,
+            model: text_or(item, "model")?,
+            preview: text_or(item, "preview")?,
+            updated_at: text_or(item, "updatedAt")?,
+        })
+    }
+    out
+}
+
+/// `agentId -> unread count`.
+pub fn decode_reads(body: str) -> Map<str, u64> fails { std.json.Bad, LinkError } {
+    let out: Map<str, u64> = Map.new()
+    let object = std.json.Cursor.new(body)
+    while object.next_field()? is .Some(field) {
+        let id = utf8(field.key_raw)?
+        let count = field.value.u64_or("unreadCount", 0)?
+        out.insert(id, count)
+    }
+    out
+}
+
+fn attachment_names(c: std.json.Cursor) -> str fails { std.json.Bad, LinkError } {
+    let names = ""
+    for item_json in items(c, "attachments")? {
+        let item = std.json.Cursor.new(item_json)
+        if names.len() > 0 { names.push(", ") }
+        names.push(text_or(item, "name")?)
+    }
+    names
+}
+
+fn extra_of(c: std.json.Cursor) -> str fails { std.json.Bad, LinkError } {
+    let parts: Vec<str> = []
+    let attached = attachment_names(c)?
+    if attached.len() > 0 { parts.push("attachment: ${attached}") }
+    if c.opt_field("voiceRecording")? is .Some(_) { parts.push("voice recording") }
+    if c.opt_field("imageGeneration")? is .Some(_) { parts.push("image") }
+    if c.opt_field("videoGeneration")? is .Some(_) { parts.push("video") }
+    if c.opt_field("uiBlock")? is .Some(_) { parts.push("UI block") }
+    if c.opt_field("plan")? is .Some(_) { parts.push("plan") }
+    if c.opt_field("questionPrompt")? is .Some(_) { parts.push("question") }
+    let out = ""
+    for part in parts {
+        if out.len() > 0 { out.push("; ") }
+        out.push(part)
+    }
+    out
+}
+
+pub fn decode_message(c: std.json.Cursor, names: Map<str, str>) -> obt_model.Message fails { std.json.Bad, LinkError } {
+    let author = text_or(c, "author")?
+    let status = text_or(c, "status")?
+    let sender = ""
+    if c.opt_field("senderMember")? is .Some(member) {
+        if member.kind()? is .Object { sender = text_or(member, "name")? }
+    }
+    let from = text_or(c, "senderAgentId")?
+    let from_bot = text_or(c, "senderBotId")?
+    let sender_agent = if from.len() > 0 { from } else { from_bot }
+    if sender.len() == 0 && sender_agent.len() > 0 {
+        sender = names.get(sender_agent) ?? sender_agent.clone()
+    }
+    obt_model.Message {
+        id: text_or(c, "id")?,
+        turn_id: text_or(c, "turnId")?,
+        author: if author == "user" { obt_model.Author.User }
+            else if author == "assistant" { obt_model.Author.Assistant }
+            else if author == "system" { obt_model.Author.System }
+            else { obt_model.Author.Agent },
+        sender,
+        text: text_or(c, "text")?,
+        created_at: text_or(c, "createdAt")?,
+        status: if status == "streaming" { obt_model.MessageStatus.Streaming }
+            else if status == "failed" { obt_model.MessageStatus.Failed }
+            else if status == "interrupted" { obt_model.MessageStatus.Interrupted }
+            else { obt_model.MessageStatus.Completed },
+        item_type: text_or(c, "itemType")?,
+        extra: extra_of(c)?,
+    }
+}
+
+pub fn decode_page(body: str, older: bool, names: Map<str, str>) -> obt_model.Page fails { std.json.Bad, LinkError } {
+    let c = std.json.Cursor.new(body)
+    let messages: Vec<obt_model.Message> = []
+    for item_json in items(c, "messages")? {
+        let item = std.json.Cursor.new(item_json)
+        messages.push(decode_message(item, names)?)
+    }
+    let older_cursor = ""
+    if c.opt_field("pageInfo")? is .Some(info) {
+        if info.bool_or("hasOlder", false)? { older_cursor = text_or(info, "olderCursor")? }
+    }
+    obt_model.Page {
+        agent_id: agent_id_of(c)?,
+        active_turn_id: text_or(c, "activeTurnId")?,
+        revision: c.u64_or("revision", 0)?,
+        messages,
+        older_cursor,
+        older,
+    }
+}
+
+pub fn decode_queue(c: std.json.Cursor) -> Vec<obt_model.QueueItem> fails { std.json.Bad, LinkError } {
+    let out: Vec<obt_model.QueueItem> = []
+    for item_json in items(c, "deliveries")? {
+        let item = std.json.Cursor.new(item_json)
+        let status = text_or(item, "status")?
+        if status == "completed" || status == "cancelled" { continue }
+        out.push(obt_model.QueueItem {
+            id: text_or(item, "id")?,
+            text: text_or(item, "text")?,
+            status,
+            error: text_or(item, "error")?,
+        })
+    }
+    out
+}
+
+pub fn decode_prompt(c: std.json.Cursor) -> obt_model.Prompt fails { std.json.Bad, LinkError } {
+    let questions: Vec<obt_model.Question> = []
+    for item_json in items(c, "questions")? {
+        let item = std.json.Cursor.new(item_json)
+        let choices: Vec<obt_model.Choice> = []
+        for option_json in items(item, "options")? {
+            let option = std.json.Cursor.new(option_json)
+            choices.push(obt_model.Choice {
+                label: text_or(option, "label")?,
+                description: text_or(option, "description")?,
+            })
+        }
+        questions.push(obt_model.Question {
+            id: text_or(item, "id")?,
+            header: text_or(item, "header")?,
+            text: text_or(item, "question")?,
+            detail: text_or(item, "detail")?,
+            secret: item.bool_or("isSecret", false)?,
+            multi: item.bool_or("multiSelect", false)?,
+            choices,
+        })
+    }
+    obt_model.Prompt { request_id: raw_of(c, "requestId")?, agent_id: agent_id_of(c)?, questions }
+}
+
+pub fn decode_approval(c: std.json.Cursor) -> obt_model.Approval fails { std.json.Bad, LinkError } {
+    let root = text_or(c, "grantRoot")?
+    let permissions = ""
+    if c.opt_field("permissions")? is .Some(value) {
+        if !(value.kind()? is .Null) { permissions = utf8(value.raw()?)? }
+    }
+    let detail = if root.len() > 0 { root } else { permissions }
+    obt_model.Approval {
+        request_id: raw_of(c, "requestId")?,
+        agent_id: agent_id_of(c)?,
+        kind: text_or(c, "kind")?,
+        command: text_or(c, "command")?,
+        cwd: text_or(c, "cwd")?,
+        reason: text_or(c, "reason")?,
+        detail,
+    }
+}
+
+fn decode_steps(c: std.json.Cursor) -> Vec<obt_model.Step> fails { std.json.Bad, LinkError } {
+    let out: Vec<obt_model.Step> = []
+    for item_json in items(c, "steps")? {
+        let item = std.json.Cursor.new(item_json)
+        out.push(obt_model.Step {
+            call_id: text_or(item, "callId")?,
+            detail: text_or(item, "detail")?,
+            error: text_or(item, "error")?,
+        })
+    }
+    out
+}
+
+fn turn_of(c: std.json.Cursor) -> Turn fails { std.json.Bad } {
+    Turn { agent_id: agent_id_of(c)?, turn_id: text_or(c, "turnId")? }
+}
+
+pub fn decode_event(payload: str) -> Change fails { std.json.Bad, LinkError } {
+    let c = std.json.Cursor.new(payload)
+    let kind = text_or(c, "type")?
+    if kind == "conversation-delta" {
+        return Change.Text(obt_model.Delta {
+            agent_id: agent_id_of(c)?,
+            turn_id: text_or(c, "turnId")?,
+            message_id: text_or(c, "messageId")?,
+            text: text_or(c, "delta")?,
+            created_at: text_or(c, "createdAt")?,
+            revision: c.u64_or("revision", 0)?,
+            item_type: text_or(c, "itemType")?,
+        })
+    }
+    if kind == "turn-started" { return Change.Started(turn_of(c)?) }
+    if kind == "turn-completed" {
+        return Change.Completed { turn: turn_of(c)?, status: text_or(c, "status")? }
+    }
+    if kind == "turn-progress" {
+        return Change.Progress { agent_id: agent_id_of(c)?, detail: text_or(c, "detail")? }
+    }
+    if kind == "running-turn-steps" {
+        return Change.Steps { agent_id: agent_id_of(c)?, steps: decode_steps(c)? }
+    }
+    if kind == "prompt" { return Change.Asked(decode_prompt(c)?) }
+    if kind == "approval" { return Change.Approve(decode_approval(c.field("approval")?)?) }
+    if kind == "agent-input-resolved" || kind == "bot-input-resolved" {
+        return Change.Resolved(Ref { agent_id: agent_id_of(c)?, request_id: raw_of(c, "requestId")? })
+    }
+    if kind == "agents-changed" || kind == "bots-changed" { return Change.AgentsChanged }
+    if kind == "conversation-invalidated" { return Change.Invalidated { agent_id: agent_id_of(c)? } }
+    if kind == "queue-invalidated" { return Change.QueueInvalidated { agent_id: agent_id_of(c)? } }
+    if kind == "queue-changed" {
+        let snapshot = c.field("snapshot")?
+        return Change.QueueSnapshot { agent_id: agent_id_of(snapshot)?, items: decode_queue(snapshot)? }
+    }
+    if kind == "runtime-snapshot" {
+        let snapshot = c.field("snapshot")?
+        let turns: Vec<Turn> = []
+        for item_json in items(snapshot, "activeTurns")? {
+            let item = std.json.Cursor.new(item_json)
+            turns.push(turn_of(item)?)
+        }
+        let approvals: Vec<Ref> = []
+        for item_json in items(snapshot, "pendingApprovals")? {
+            let item = std.json.Cursor.new(item_json)
+            approvals.push(Ref { agent_id: agent_id_of(item)?, request_id: raw_of(item, "requestId")? })
+        }
+        return Change.Runtime(Snapshot { turns, approvals, complete: snapshot.bool_or("attentionComplete", false)? })
+    }
+    if kind == "error" { return Change.Problem { message: text_or(c, "message")? } }
+    Change.Ignored
+}
+
+pub fn send_body(text: str, client_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", text)
+    w.key("attachmentDraftIds")
+    w.begin_array()
+    w.end_array()
+    w.field_str("clientMessageId", client_id)
+    w.field_null("replyToMessageId")
+    w.end_object()
+    w.finish()
+}
+
+/// A body with a single string field.
+pub fn one_field(key: str, value: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(key, value)
+    w.end_object()
+    w.finish()
+}
+
+pub fn answers_body(request_id: str, answers: Vec<obt_model.Answer>) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requestId")
+    w.raw(request_id)?
+    w.key("answers")
+    w.begin_object()
+    for i in 0..answers.len() {
+        w.key(answers[i].question_id)
+        w.begin_array()
+        for j in 0..answers[i].values.len() { w.str(answers[i].values[j]) }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn approval_body(request_id: str, accept: bool) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requestId")
+    w.raw(request_id)?
+    w.field_str("decision", if accept { "accept" } else { "decline" })
+    w.end_object()
+    w.finish()
+}
+
+pub fn approval_read_body(r: Ref) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("agentId", r.agent_id)
+    w.key("requestId")
+    w.raw(r.request_id)?
+    w.end_object()
+    w.finish()
+}
+
+pub fn path_part(value: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, value, .Component)
+    out
+}

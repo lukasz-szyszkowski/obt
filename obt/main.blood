@@ -1,0 +1,27 @@
+namespace obt
+
+// The network runs in its own task. The interface owns the terminal and this thread.
+
+pub fn main() -> u8 {
+    provide {
+        http.Client.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        let config_dir = obt_net.config_dir()
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let events = std.sync.Channel.unbounded<obt_model.Event>()
+        defer std.sync.Channel.release(events)
+        let commands = std.sync.Channel.unbounded<obt_model.Command>()
+        defer std.sync.Channel.release(commands)
+        let waker = wake.waker()
+        scope {
+            let network = fork { obt_net.run(commands, events, waker, config_dir) }
+            let status = obt_ui.run(wake, events, commands)
+            std.sync.Channel.close(commands)
+            std.sync.Channel.close(events)
+            let _ = network.join_ok()
+            if status == 0 { 0 } else { 1 }
+        }
+    }
+}

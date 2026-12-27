@@ -1,0 +1,224 @@
+namespace obt_net
+
+// Team protocol v2 inside the encrypted relay: mutual sign-in with signatures,
+// `http.request` RPC and a numbered event channel.
+
+// Only what the client really handles. "long-capability-lists-v1" and "open-providers-v1"
+// make the host settle on protocol 9.
+const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1"
+
+pub struct Auth {
+    pub host_id: str
+    pub session_id: str
+    pub ticket: str
+    pub client_pem: str
+    /// The host key pinned by the client, not the one offered by this connection.
+    pub host_key: [u8; 32]
+    pub client_fp: str
+    pub host_fp: str
+}
+
+pub fn Auth.transcript(a: Auth, client_nonce: str, host_nonce: str) -> str {
+    json_strings([
+        "openbot-team-v2-auth",
+        a.host_id.clone(),
+        a.session_id.clone(),
+        a.ticket.clone(),
+        a.client_pem.clone(),
+        client_nonce.clone(),
+        host_nonce.clone(),
+        a.client_fp.clone(),
+        a.host_fp.clone(),
+    ])
+}
+
+@derive(Copy, Eq)
+pub enum Verb { Get, Post }
+
+@derive(Copy, Eq)
+pub enum Stage { AwaitReady, AwaitConfirmed, Open }
+
+pub enum Incoming {
+    Authenticated
+    Response { id: str, status: u64, body: str }
+    Failed { id: str, message: str }
+    Event { payload: str }
+    // The host lost event continuity, so data must be fetched again.
+    Reset
+}
+
+pub struct Team {
+    link: Link
+    auth: Auth
+    client_nonce: str
+    host_nonce: str
+    stage: Stage
+    seen: u64
+    ack_due: bool
+}
+
+pub fn Team.start(move link: Link, move auth: Auth, seed: [u8; 32], client_nonce: str) -> Team fails { LinkError } {
+    let signature = sign_b64url(seed, auth.transcript(client_nonce, ""))
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 2)
+    w.field_str("type", "auth-init")
+    w.field_str("ticket", auth.ticket)
+    w.field_str("clientPublicKey", auth.client_pem)
+    w.field_str("clientNonce", client_nonce)
+    w.field_str("signature", signature)
+    w.end_object()
+    link.send_text(CHANNEL_RPC, w.finish())?
+    Team {
+        link,
+        auth,
+        client_nonce: client_nonce.clone(),
+        host_nonce: "",
+        stage: Stage.AwaitReady,
+        seen: 0,
+        ack_due: false,
+    }
+}
+
+pub fn Team.is_open(t: Team) -> bool { t.stage == Stage.Open }
+
+pub fn Team.tick(mut t: Team, now_ms: u64) fails { LinkError } { t.link.tick(now_ms)? }
+
+pub fn Team.next_tick(t: Team) -> u64 { t.link.next_tick() }
+
+/// Frames to send. The event acknowledgement is added once per batch.
+pub fn Team.take_out(mut t: Team) -> Vec<Vec<u8>> fails { LinkError } {
+    if t.ack_due {
+        t.ack_due = false
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("version", 2)
+        w.field_str("type", "event-ack")
+        w.field_u64("throughSequence", t.seen)
+        w.end_object()
+        t.link.send_text(CHANNEL_EVENTS, w.finish())?
+    }
+    t.link.take_out()
+}
+
+pub fn Team.request(mut t: Team, id: str, verb: Verb, path: str, body: str) fails { LinkError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 2)
+    w.field_str("type", "request")
+    w.field_str("requestId", id)
+    w.field_str("operation", "http.request")
+    w.key("payload")
+    w.begin_object()
+    w.field_str("method", if verb == Verb.Get { "GET" } else { "POST" })
+    w.field_str("path", path)
+    w.key("body")
+    try {
+        w.raw(if body.len() == 0 { "{}" } else { body })?
+    } catch { _ => fail LinkError { why: "bad request body" } }
+    w.key("capabilities")
+    w.begin_array()
+    for name in CAPABILITIES.split(" ") { w.str(name) }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    t.link.send_text(CHANNEL_RPC, w.finish())?
+}
+
+pub fn Team.ask_runtime_snapshot(mut t: Team) fails { LinkError } {
+    t.link.send_text(CHANNEL_EVENTS, r#"{"version":2,"type":"event-control","control":{"type":"runtime-snapshot-request"}}"#)?
+}
+
+pub fn Team.receive(mut t: Team, frame: [u8], now_ms: u64, mut out: Vec<Incoming>) fails { LinkError } {
+    let .Some(message) = t.link.receive(frame, now_ms)? else { return }
+    try {
+        if message.channel == CHANNEL_RPC {
+            t.rpc(message.text, mut out)?
+        } else if message.channel == CHANNEL_EVENTS {
+            t.event(message.text, mut out)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail LinkError { why: "the host sent invalid JSON" },
+        _ => ?,
+    }
+}
+
+fn Team.rpc(mut t: Team, text: str, mut out: Vec<Incoming>) fails { LinkError, std.json.Bad } {
+    let json = std.json.Cursor.new(text)
+    let kind = json.str_or("type", "")?
+    if kind == "response" {
+        // Until the host signature is verified, trust nothing but `auth-ready`.
+        if t.stage != Stage.Open { return }
+        let id = json.str_or("requestId", "")?
+        if json.opt_field("error")? is .Some(error) {
+            out.push(Incoming.Failed { id, message: error.str_or("message", "the host refused the request")? })
+            return
+        }
+        let result = json.field("result")?
+        let status = result.u64_or("status", 0)?
+        let body = if result.opt_field("body")? is .Some(b) {
+            utf8(b.raw()?)?
+        } else { "null" }
+        out.push(Incoming.Response { id, status, body })
+        return
+    }
+    if kind == "auth-ready" {
+        if t.stage != Stage.AwaitReady { fail LinkError { why: "unexpected sign-in from the host" } }
+        if json.str_or("clientNonce", "")? != t.client_nonce { fail LinkError { why: "the host answered a different sign-in" } }
+        let host_nonce = json.str_or("hostNonce", "")?
+        let signature = json.str_or("signature", "")?
+        let transcript = t.auth.transcript(t.client_nonce, host_nonce)
+        if host_nonce.len() == 0 || !verify_b64url_signature(t.auth.host_key, transcript, signature) {
+            fail LinkError { why: "the host signature does not match the known key" }
+        }
+        t.host_nonce = host_nonce
+        t.send_auth_complete()?
+        t.stage = Stage.AwaitConfirmed
+        return
+    }
+    if kind == "auth-confirmed" {
+        if t.stage != Stage.AwaitConfirmed || json.str_or("clientNonce", "")? != t.client_nonce
+            || json.str_or("hostNonce", "")? != t.host_nonce {
+            fail LinkError { why: "bad sign-in confirmation" }
+        }
+        t.stage = Stage.Open
+        t.ack_due = true
+        out.push(Incoming.Authenticated)
+        return
+    }
+    if kind == "auth-error" || kind == "error" {
+        fail LinkError { why: "the host refused the sign-in" }
+    }
+}
+
+fn Team.send_auth_complete(mut t: Team) fails { LinkError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("version", 2)
+    w.field_str("type", "auth-complete")
+    w.field_str("clientNonce", t.client_nonce)
+    w.field_str("hostNonce", t.host_nonce)
+    w.end_object()
+    t.link.send_text(CHANNEL_RPC, w.finish())?
+}
+
+fn Team.event(mut t: Team, text: str, mut out: Vec<Incoming>) fails { LinkError, std.json.Bad } {
+    if t.stage == Stage.AwaitReady { return }
+    let json = std.json.Cursor.new(text)
+    let kind = json.str_or("type", "")?
+    if kind == "event-reset" {
+        let next = json.u64_or("nextSequence", 1)?
+        t.seen = if next > 0 { next - 1 } else { 0 }
+        t.ack_due = true
+        out.push(Incoming.Reset)
+        return
+    }
+    if kind != "event" { return }
+    let sequence = json.u64_or("sequence", 0)?
+    if sequence <= t.seen { return }
+    if sequence != t.seen + 1 { fail LinkError { why: "a server event was lost" } }
+    t.seen = sequence
+    t.ack_due = true
+    let payload = utf8(json.field("payload")?.raw()?)?
+    out.push(Incoming.Event { payload })
+}

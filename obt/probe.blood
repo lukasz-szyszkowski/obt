@@ -1,0 +1,316 @@
+namespace obt.probe
+
+// Command line check of the network layer, without an interface. Prints no secrets.
+
+const USAGE: str = "usage: probe login EMAIL | verify CODE | servers | agents | send \"AGENT NAME\" \"TEXT\" | watch SECONDS\nOBT_SERVER selects a server by name or id (default: the first one that is online)."
+const SEC_NS: u64 = 1000000000
+const STEP_TIMEOUT_S: u64 = 60
+const TURN_TIMEOUT_S: u64 = 900
+
+fn say(text: str) needs { std.sys.Stdio } {
+    // A closed standard output leaves nothing to report to.
+    let _ = try { std.sys.Stdio.write_out("${text}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn stamp(since_ns: u64) -> str needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - since_ns) / 1000000
+    let tail = ms % 1000
+    let pad = if tail < 10 { "00" } else if tail < 100 { "0" } else { "" }
+    "[+${ms / 1000}.${pad}${tail}s]"
+}
+
+fn kind_of(event: obt_model.Event) -> str {
+    match event {
+        .NeedEmail => "NeedEmail",
+        .CodeSent(_) => "CodeSent",
+        .LoggedIn(_) => "LoggedIn",
+        .LoggedOut => "LoggedOut",
+        .Servers(_) => "Servers",
+        .Connecting(_) => "Connecting",
+        .Online(_) => "Online",
+        .Offline(_, _) => "Offline",
+        .Agents(_) => "Agents",
+        .PageLoaded(_) => "PageLoaded",
+        .TextDelta(_) => "TextDelta",
+        .TurnStarted(_, _) => "TurnStarted",
+        .TurnProgress(_, _) => "TurnProgress",
+        .TurnSteps(_, _) => "TurnSteps",
+        .TurnCompleted(_, _) => "TurnCompleted",
+        .PromptAsked(_) => "PromptAsked",
+        .ApprovalAsked(_) => "ApprovalAsked",
+        .InputResolved(_, _) => "InputResolved",
+        .Queue(_, _) => "Queue",
+        .Sent(_) => "Sent",
+        .SendFailed(_, _) => "SendFailed",
+        .Failure(_) => "Failure",
+        .Fatal(_) => "Fatal",
+    }
+}
+
+fn order(commands: std.sync.Channel<obt_model.Command>, move command: obt_model.Command) {
+    let _ = commands.send(command)
+}
+
+/// The next event, or `None` after `deadline_ns`. Sleeps on the wake channel like the interface will.
+fn next_event(events: std.sync.Channel<obt_model.Event>, wake: terminal.WakeChannel, deadline_ns: u64) -> Option<obt_model.Event>
+    needs { std.sys.Clock, terminal.TermWakeCtlSys, std.os.Libc } {
+    loop {
+        if events.try_recv() is .Ok(event) { return .Some(event.clone()) }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .None }
+        if wake.wait(-1i32, -1i32, (deadline_ns - now).to_i64()) < 0i32 { return .None }
+    }
+}
+
+fn pick_server(servers: Vec<obt_model.Server>) -> Option<str> needs { std.sys.Env } {
+    let wanted = std.sys.Env.var("OBT_SERVER") ?? ""
+    if wanted.len() > 0 {
+        for i in 0..servers.len() {
+            if servers[i].id == wanted || servers[i].name == wanted { return .Some(servers[i].id.clone()) }
+        }
+        return .None
+    }
+    for i in 0..servers.len() {
+        if servers[i].online { return .Some(servers[i].id.clone()) }
+    }
+    if servers.len() > 0 { return .Some(servers[0].id.clone()) }
+    .None
+}
+
+fn find_agent(agents: Vec<obt_model.Agent>, name: str) -> Option<u64> {
+    for i in 0..agents.len() {
+        if agents[i].name == name || agents[i].id == name { return .Some(i) }
+    }
+    .None
+}
+
+fn print_agents(agents: Vec<obt_model.Agent>) needs { std.sys.Stdio } {
+    for i in 0..agents.len() {
+        let busy = if agents[i].busy { " busy" } else { "" }
+        say("${agents[i].name}  id=${agents[i].id} model=${agents[i].model} unread=${agents[i].unread}${busy}")
+    }
+}
+
+struct Job {
+    command: str
+    first: str
+    second: str
+}
+
+/// Runs one subcommand against the events of the network task and returns the exit code.
+fn drive(
+    job: Job,
+    commands: std.sync.Channel<obt_model.Command>,
+    events: std.sync.Channel<obt_model.Event>,
+    wake: terminal.WakeChannel,
+) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, terminal.TermWakeCtlSys, std.os.Libc } {
+    let started = std.sys.Clock.now()
+    let seconds: u64 = if job.command == "watch" { std.text.parse_u64(job.first) ?? 0u64 } else { STEP_TIMEOUT_S }
+    let deadline = started + seconds * SEC_NS
+    let agents: Vec<obt_model.Agent> = []
+    let online = false
+    let agent_id = ""
+    let client_id = ""
+    let sent_at = 0u64
+    let was_busy = false
+    let turn_seen = false
+    let logging_in = job.command == "login" || job.command == "verify"
+    let code_submitted = false
+    loop {
+        let .Some(event) = next_event(events, wake, deadline) else {
+            if job.command == "watch" { return 0u8 }
+            // The second agent list (with unread counts) may still be on the way.
+            if job.command == "agents" && agents.len() > 0 {
+                print_agents(agents)
+                return 0u8
+            }
+            say("timed out")
+            return 1u8
+        }
+        if job.command == "watch" { say("${stamp(started)} ${kind_of(event)}") }
+        match event {
+            .NeedEmail => {
+                if job.command == "login" {
+                    order(commands, obt_model.Command.RequestCode(job.first.clone()))
+                } else if job.command == "verify" {
+                    code_submitted = true
+                    order(commands, obt_model.Command.VerifyCode("", job.first.clone()))
+                } else {
+                    say("not logged in; run: probe login EMAIL")
+                    return 1u8
+                }
+            },
+            .LoggedIn(email) => {
+                if job.command == "login" {
+                    // Fired at start when a session already exists; a fresh code is still wanted.
+                    order(commands, obt_model.Command.RequestCode(job.first.clone()))
+                } else if job.command == "verify" {
+                    // The first one at start is the old session; the next one answers our code.
+                    if code_submitted {
+                        say("logged in as ${email}")
+                        return 0u8
+                    }
+                    code_submitted = true
+                    order(commands, obt_model.Command.VerifyCode("", job.first.clone()))
+                }
+            },
+            .CodeSent(email) => {
+                say("code sent to ${email}; finish with: probe verify CODE")
+                return 0u8
+            },
+            .LoggedOut => {
+                // A stale session does not stop a new login: the code request is already queued.
+                if !logging_in {
+                    say("the account session is no longer valid; run: probe login EMAIL")
+                    return 1u8
+                }
+            },
+            .Servers(servers) => {
+                if job.command == "servers" {
+                    for i in 0..servers.len() {
+                        let state = if servers[i].online { "online" } else { "offline" }
+                        say("${servers[i].name}  id=${servers[i].id} ${state}")
+                    }
+                    if servers.len() == 0 { say("no servers") }
+                    return 0u8
+                }
+                if job.command == "agents" || job.command == "send" || job.command == "watch" {
+                    let .Some(id) = pick_server(servers) else {
+                        say("no matching server")
+                        return 1u8
+                    }
+                    order(commands, obt_model.Command.SelectServer(id))
+                }
+            },
+            .Connecting(name) => say("${stamp(started)} connecting to ${name}"),
+            .Online(name) => {
+                online = true
+                say("${stamp(started)} online: ${name}")
+            },
+            .Offline(reason, retry) => say("${stamp(started)} offline: ${reason} (retry in ${retry}s)"),
+            .Agents(list) => {
+                agents = list.clone()
+                if job.command == "agents" && online {
+                    // Wait briefly for the unread counts before printing.
+                    let settle = std.sys.Clock.now() + SEC_NS
+                    loop {
+                        let .Some(later) = next_event(events, wake, settle) else { break }
+                        if later is .Agents(newer) { agents = newer.clone() }
+                    }
+                    print_agents(agents)
+                    return 0u8
+                }
+                if job.command == "send" && agent_id.len() == 0 {
+                    let .Some(index) = find_agent(agents, job.first) else {
+                        say("no agent named ${job.first}")
+                        return 1u8
+                    }
+                    agent_id = agents[index].id.clone()
+                    was_busy = agents[index].busy
+                    order(commands, obt_model.Command.OpenAgent(agent_id.clone()))
+                }
+            },
+            .PageLoaded(page) => {
+                if job.command == "send" && client_id.len() == 0 && page.agent_id == agent_id {
+                    let bytes = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => Vec.new() }
+                    if bytes.len() != 16 {
+                        say("no randomness from the system")
+                        return 1u8
+                    }
+                    client_id = std.enc.hex_str(bytes.view_of())
+                    was_busy = was_busy || page.active_turn_id.len() > 0
+                    sent_at = std.sys.Clock.now()
+                    deadline = sent_at + TURN_TIMEOUT_S * SEC_NS
+                    say("${stamp(sent_at)} sending")
+                    order(commands, obt_model.Command.Send(agent_id.clone(), job.second.clone(), client_id.clone()))
+                }
+            },
+            .Sent(id) => {
+                if id == client_id { say("${stamp(sent_at)} accepted by the server") }
+            },
+            .SendFailed(id, reason) => {
+                if id == client_id {
+                    say("send failed: ${reason}")
+                    return 1u8
+                }
+            },
+            .TurnStarted(agent, _) => {
+                if client_id.len() > 0 && agent == agent_id {
+                    turn_seen = true
+                    say("${stamp(sent_at)} turn started")
+                }
+            },
+            .TextDelta(delta) => {
+                if client_id.len() > 0 && delta.agent_id == agent_id {
+                    say("${stamp(sent_at)} ${delta.text}")
+                }
+            },
+            .TurnProgress(agent, detail) => {
+                if client_id.len() > 0 && agent == agent_id { say("${stamp(sent_at)} step: ${detail}") }
+            },
+            .PromptAsked(prompt) => {
+                if prompt.agent_id == agent_id { say("${stamp(sent_at)} the agent asks a question") }
+            },
+            .ApprovalAsked(approval) => {
+                if approval.agent_id == agent_id { say("${stamp(sent_at)} the agent asks for approval") }
+            },
+            .TurnCompleted(agent, status) => {
+                // A turn that was already running when we sent ends before ours starts.
+                if client_id.len() > 0 && agent == agent_id && (turn_seen || !was_busy) {
+                    say("${stamp(sent_at)} turn ${status}")
+                    return 0u8
+                }
+            },
+            .Failure(reason) => {
+                say("error: ${reason}")
+                if logging_in { return 1u8 }
+            },
+            .Fatal(reason) => {
+                say("fatal: ${reason}")
+                return 1u8
+            },
+            .TurnSteps(_, _) => (),
+            .InputResolved(_, _) => (),
+            .Queue(_, _) => (),
+        }
+    }
+}
+
+fn valid(job: Job) -> bool {
+    if job.command == "servers" || job.command == "agents" { return true }
+    if job.command == "send" { return job.first.len() > 0 && job.second.len() > 0 }
+    if job.command == "watch" { return (std.text.parse_u64(job.first) ?? 0u64) > 0u64 }
+    (job.command == "login" || job.command == "verify") && job.first.len() > 0
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let job = Job {
+            command: std.sys.Env.arg(0) ?? "",
+            first: std.sys.Env.arg(1) ?? "",
+            second: std.sys.Env.arg(2) ?? "",
+        }
+        if !valid(job) {
+            say(USAGE)
+            return 2u8
+        }
+        let commands = std.sync.Channel.unbounded<obt_model.Command>()
+        defer std.sync.Channel.release(commands)
+        let events = std.sync.Channel.unbounded<obt_model.Event>()
+        defer std.sync.Channel.release(events)
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let config_dir = obt_net.config_dir()
+        let code = 0u8
+        scope {
+            let network = fork { obt_net.run(commands, events, waker, config_dir) }
+            code = drive(job, commands, events, wake)
+            order(commands, obt_model.Command.Quit)
+            std.sync.Channel.close(commands)
+            let _ = network.join_ok()
+        }
+        terminal.WakeChannel.close(move wake)
+        code
+    }
+}

@@ -1,0 +1,253 @@
+namespace obt_net
+
+// Encrypted relay records: numbering, byte acknowledgements, window, ping and chunk reassembly.
+// The caller passes the time (ms), so all of this is testable without a network.
+
+pub const CHANNEL_RPC: u8 = 0u8
+pub const CHANNEL_EVENTS: u8 = 1u8
+
+pub const RECORD_ACK: u8 = 255u8
+pub const RECORD_PING: u8 = 254u8
+pub const RECORD_PONG: u8 = 253u8
+const RECORD_TEXT: u8 = 128u8
+
+// A 32768-byte frame minus the AEAD tag and the header byte.
+pub const MAX_PAYLOAD: u64 = 32751
+pub const WINDOW_BYTES: u64 = 524288
+pub const ACK_BYTES: u64 = 16384
+pub const PING_AFTER_MS: u64 = 20000
+pub const DEAD_AFTER_MS: u64 = 40000
+
+const CHUNK_MAGIC: u32 = 0x4f425732u32
+const CHUNK_HEADER: u64 = 17
+const MAX_MESSAGE: u64 = 2097152
+const MAX_BUFFERED: u64 = 8388608
+const MAX_ASSEMBLIES: u64 = 16
+
+pub struct LinkError { pub why: str }
+
+pub fn utf8(bytes: [u8]) -> str fails { LinkError } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => fail LinkError { why: "text is not valid UTF-8" },
+    }
+}
+
+pub struct Cipher {
+    pub key: [u8; 32]
+    pub seq: u32
+}
+
+fn nonce_of(seq: u32) -> [u8; 12] {
+    let nonce = [0u8; 12]
+    nonce[8] = ((seq >> 24u32) & 255u32).to_u8()
+    nonce[9] = ((seq >> 16u32) & 255u32).to_u8()
+    nonce[10] = ((seq >> 8u32) & 255u32).to_u8()
+    nonce[11] = (seq & 255u32).to_u8()
+    nonce
+}
+
+pub fn Cipher.seal(mut c: Cipher, plain: [u8]) -> Vec<u8> fails { LinkError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        std.crypto.chacha20_poly1305_seal(c.key, nonce_of(c.seq), b"", plain, mut out)?
+    } catch { _ => fail LinkError { why: "encryption failed" } }
+    if c.seq == std.u32.MAX { fail LinkError { why: "record numbering exhausted" } }
+    c.seq += 1u32
+    out.into_vec()
+}
+
+pub fn Cipher.open(mut c: Cipher, sealed: [u8]) -> Vec<u8> fails { LinkError } {
+    let out = std.bytes.Bytes.new()
+    try {
+        std.crypto.chacha20_poly1305_open(c.key, nonce_of(c.seq), b"", sealed, mut out)?
+    } catch { _ => fail LinkError { why: "cannot decrypt a record" } }
+    if c.seq == std.u32.MAX { fail LinkError { why: "record numbering exhausted" } }
+    c.seq += 1u32
+    out.into_vec()
+}
+
+struct Assembly {
+    channel: u8
+    id: u32
+    total: u64
+    kind: u8
+    data: std.bytes.Bytes
+}
+
+pub struct Link {
+    tx: Cipher
+    rx: Cipher
+    outstanding: u64
+    received: u64
+    waiting: Vec<Vec<u8>>
+    out: Vec<Vec<u8>>
+    assemblies: Vec<Assembly>
+    heard_at: u64
+    pinged: bool
+    next_message: u32
+}
+
+pub fn Link.new(tx_key: [u8; 32], rx_key: [u8; 32], now_ms: u64) -> Link {
+    Link {
+        tx: Cipher { key: tx_key, seq: 0u32 },
+        rx: Cipher { key: rx_key, seq: 0u32 },
+        outstanding: 0,
+        received: 0,
+        waiting: [],
+        out: [],
+        assemblies: [],
+        heard_at: now_ms,
+        pinged: false,
+        next_message: 1u32,
+    }
+}
+
+/// Frames ready to be sent, in sequence order.
+pub fn Link.take_out(mut l: Link) -> Vec<Vec<u8>> {
+    std.mem.replace(mut l.out, [])
+}
+
+pub fn Link.outstanding_bytes(l: Link) -> u64 { l.outstanding }
+
+fn Link.control(mut l: Link, record: [u8]) fails { LinkError } {
+    l.out.push(l.tx.seal(record)?)
+}
+
+fn Link.pump(mut l: Link) fails { LinkError } {
+    if l.waiting.len() == 0 { return }
+    let queued = std.mem.replace(mut l.waiting, [])
+    for i in 0..queued.len() {
+        let size = queued[i].len()
+        if l.waiting.len() == 0 && l.outstanding + size <= WINDOW_BYTES {
+            l.out.push(l.tx.seal(queued[i].view_of())?)
+            l.outstanding += size
+        } else {
+            l.waiting.push(queued[i].clone())
+        }
+    }
+}
+
+pub fn Link.send_text(mut l: Link, channel: u8, text: str) fails { LinkError } {
+    let total = text.len()
+    if total > MAX_MESSAGE { fail LinkError { why: "message is too large" } }
+    if total <= MAX_PAYLOAD {
+        let record = std.bytes.Bytes.with_capacity(total + 1)
+        record.push_byte(channel | RECORD_TEXT)
+        record.push_str(text)
+        l.waiting.push(record.into_vec())
+    } else {
+        let id = l.next_message
+        l.next_message = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+        let step = MAX_PAYLOAD - CHUNK_HEADER
+        let offset: u64 = 0
+        while offset < total {
+            let size = std.num.min<u64>(step, total - offset)
+            let record = std.bytes.Bytes.with_capacity(size + CHUNK_HEADER + 1)
+            record.push_byte(channel)
+            record.push_u32_be(CHUNK_MAGIC)
+            record.push_u32_be(id)
+            record.push_u32_be(total.to_u32())
+            record.push_u32_be(offset.to_u32())
+            record.push_byte(1u8)
+            record.push_str_range(text, offset, size)
+            l.waiting.push(record.into_vec())
+            offset += size
+        }
+    }
+    l.pump()?
+}
+
+pub struct Inbound {
+    pub channel: u8
+    pub text: str
+}
+
+/// Accepts one binary frame. Returns a whole message if this frame completed one.
+pub fn Link.receive(mut l: Link, frame: [u8], now_ms: u64) -> Option<Inbound> fails { LinkError } {
+    let plain = l.rx.open(frame)?
+    if plain.len() == 0 { fail LinkError { why: "empty record" } }
+    l.heard_at = now_ms
+    l.pinged = false
+    let header = plain[0]
+    if header == RECORD_ACK {
+        if plain.len() != 5 { fail LinkError { why: "bad acknowledgement" } }
+        let count = std.bytes.load_u32_be(plain.view_of(), 1).to_u64()
+        if count < ACK_BYTES || count > l.outstanding { fail LinkError { why: "bad acknowledgement" } }
+        l.outstanding -= count
+        l.pump()?
+        return .None
+    }
+    if header == RECORD_PING {
+        l.control([RECORD_PONG])?
+        return .None
+    }
+    if header == RECORD_PONG { return .None }
+    l.received += plain.len()
+    if l.received >= ACK_BYTES {
+        let ack = std.bytes.Bytes.new()
+        ack.push_byte(RECORD_ACK)
+        ack.push_u32_be(l.received.to_u32())
+        l.control(ack.view_of())?
+        l.received = 0
+    }
+    let channel = header & 127u8
+    if (header & RECORD_TEXT) != 0u8 {
+        let text = utf8(plain.view_of()[1..plain.len()])?
+        return .Some(Inbound { channel, text })
+    }
+    l.assemble(channel, plain.view_of()[1..plain.len()])?
+}
+
+fn Link.assemble(mut l: Link, channel: u8, chunk: [u8]) -> Option<Inbound> fails { LinkError } {
+    if chunk.len() < CHUNK_HEADER || std.bytes.load_u32_be(chunk, 0) != CHUNK_MAGIC {
+        fail LinkError { why: "bad chunk" }
+    }
+    let id = std.bytes.load_u32_be(chunk, 4)
+    let total = std.bytes.load_u32_be(chunk, 8).to_u64()
+    let offset = std.bytes.load_u32_be(chunk, 12).to_u64()
+    let kind = chunk[16]
+    let data = chunk[CHUNK_HEADER..chunk.len()]
+    if total > MAX_MESSAGE || offset + data.len() > total { fail LinkError { why: "bad chunk size" } }
+    let at: Option<u64> = .None
+    let buffered: u64 = 0
+    for i in 0..l.assemblies.len() {
+        buffered += l.assemblies[i].data.len()
+        if l.assemblies[i].channel == channel && l.assemblies[i].id == id { at = .Some(i) }
+    }
+    if buffered + data.len() > MAX_BUFFERED { fail LinkError { why: "too much unassembled data" } }
+    let index = if at is .Some(i) {
+        if offset == 0 {
+            l.assemblies[i] = Assembly { channel, id, total, kind, data: std.bytes.Bytes.new() }
+        }
+        i
+    } else {
+        if offset != 0 || l.assemblies.len() >= MAX_ASSEMBLIES { fail LinkError { why: "chunk without a start" } }
+        l.assemblies.push(Assembly { channel, id, total, kind, data: std.bytes.Bytes.new() })
+        l.assemblies.len() - 1
+    }
+    if offset != l.assemblies[index].data.len() || total != l.assemblies[index].total {
+        fail LinkError { why: "chunks do not fit together" }
+    }
+    l.assemblies[index].data.push_bytes(data)
+    if l.assemblies[index].data.len() < total { return .None }
+    let done = l.assemblies.remove(index) ?? fail LinkError { why: "bad chunk" }
+    // Only uncompressed JSON is advertised, so other types are skipped.
+    if done.kind > 2u8 { return .None }
+    let text = try { done.data.to_str()? } catch { _ => fail LinkError { why: "text is not valid UTF-8" } }
+    .Some(Inbound { channel, text })
+}
+
+/// Sends a ping after 20 s of silence and fails after 40 s.
+pub fn Link.tick(mut l: Link, now_ms: u64) fails { LinkError } {
+    let silent = if now_ms > l.heard_at { now_ms - l.heard_at } else { 0 }
+    if silent >= DEAD_AFTER_MS { fail LinkError { why: "the server has been silent for 40 s" } }
+    if silent >= PING_AFTER_MS && !l.pinged {
+        l.control([RECORD_PING])?
+        l.pinged = true
+    }
+}
+
+/// The latest moment at which [[Link.tick]] must run again.
+pub fn Link.next_tick(l: Link) -> u64 {
+    l.heard_at + if l.pinged { DEAD_AFTER_MS } else { PING_AFTER_MS }
+}

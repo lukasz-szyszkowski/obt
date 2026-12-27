@@ -1,0 +1,515 @@
+namespace obt_ui
+
+// UI state and its reaction to network events. No network or files here.
+
+@derive(Copy, Eq)
+pub enum Screen { Start, Email, Code, Servers, Chats, Dead }
+
+@derive(Copy, Eq)
+pub enum Link { Connecting, Online, Offline }
+
+@derive(Copy, Eq)
+pub enum Panel { None, Help, Switcher, Queue, Agents }
+
+/// A sent message the host has not answered yet; `SendFailed` takes its text back from here.
+pub struct Outgoing {
+    pub client_id: str
+    pub agent_id: str
+    pub text: str
+}
+
+pub struct App {
+    pub prefix: str
+    pub seq: u64
+    pub screen: Screen
+    // The input on the sign-in screens (address or code).
+    pub field: tui.TextInputState
+    pub email: str
+    pub sending: bool
+    pub error: str
+    pub servers: Vec<obt_model.Server>
+    pub server_id: str
+    pub server_name: str
+    pub link: Link
+    pub offline_reason: str
+    pub retry_s: u64
+    pub agents: Vec<obt_model.Agent>
+    pub chats: Vec<Chat>
+    pub current: str
+    pub panel: Panel
+    pub finder: tui.TextInputState
+    pub pick: u64
+    pub armed_quit: bool
+    pub armed_esc: bool
+    pub notice: str
+    pub outbox: Vec<Outgoing>
+    pub commands: Vec<obt_model.Command>
+    pub now_ms: u64
+    // Size of the conversation area at the last draw; scrolling needs it.
+    pub view_w: u64
+    pub view_h: u64
+    pub wm: ui.tokens.WidthMethod
+    // Whether the approval panel does not fit, so PgUp/PgDn scroll it instead.
+    pub panel_overflow: bool
+}
+
+/// `prefix` must differ on every run: the host drops a repeated client_id as a duplicate.
+pub fn App.new(prefix: str) -> App {
+    App {
+        prefix: prefix.clone(),
+        seq: 0,
+        screen: .Start,
+        field: tui.TextInputState.single_line(),
+        email: "",
+        sending: false,
+        error: "",
+        servers: [],
+        server_id: "",
+        server_name: "",
+        link: .Connecting,
+        offline_reason: "",
+        retry_s: 0,
+        agents: [],
+        chats: [],
+        current: "",
+        panel: .None,
+        finder: tui.TextInputState.single_line(),
+        pick: 0,
+        armed_quit: false,
+        armed_esc: false,
+        notice: "",
+        outbox: [],
+        commands: [],
+        now_ms: 0,
+        view_w: 80,
+        view_h: 20,
+        wm: .Unicode,
+        panel_overflow: false,
+    }
+}
+
+/// The caller's clock, for turn duration and animation.
+pub fn App.set_now(mut app: App, now_ms: u64) {
+    app.now_ms = now_ms
+}
+
+pub fn App.take_commands(mut app: App) -> Vec<obt_model.Command> {
+    std.mem.replace(mut app.commands, [])
+}
+
+pub fn App.emit(mut app: App, move c: obt_model.Command) {
+    app.commands.push(move c)
+}
+
+pub fn App.chat_at(mut app: App, id: str) -> u64 {
+    for i in 0..app.chats.len() {
+        if app.chats[i].id == id { return i }
+    }
+    app.chats.push(Chat.new(id))
+    app.chats.len() - 1
+}
+
+pub fn App.chat_index(app: App, id: str) -> Option<u64> {
+    for i in 0..app.chats.len() {
+        if app.chats[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn App.agent_index(app: App, id: str) -> Option<u64> {
+    for i in 0..app.agents.len() {
+        if app.agents[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the agent has a turn in progress.
+pub fn App.working(app: App, id: str) -> bool {
+    if app.chat_index(id) is .Some(c) && !app.chats[c].turn_id.is_empty() { return true }
+    if app.agent_index(id) is .Some(a) { return app.agents[a].busy }
+    false
+}
+
+/// Redraw period in milliseconds. 0 means wait for an event: nothing is drawn while idle.
+pub fn App.tick_ms(app: App) -> u64 {
+    if app.screen == .Chats && app.link == .Online && app.panel == .None && !app.current.is_empty() && app.working(app.current) { 250 } else { 0 }
+}
+
+pub fn App.switch_to(mut app: App, id: str) {
+    app.armed_esc = false
+    app.notice = ""
+    app.panel = .None
+    if app.current != id && app.chat_index(app.current) is .Some(old) {
+        app.chats[old].forget_all()
+        // Long background conversations are dropped whole: OpenAgent loads them again on return.
+        if app.chats[old].entries.len() > 200 { app.reset_history(old) }
+    }
+    app.current = id.clone()
+    let _ = app.chat_at(id)
+    app.emit(.OpenAgent(id.clone()))
+}
+
+priv fn App.reset_history(mut app: App, i: u64) {
+    let kept: Vec<Entry> = []
+    for e in move std.mem.replace(mut app.chats[i].entries, []) {
+        if e.pending { kept.push(move e) }
+    }
+    app.chats[i].entries = move kept
+    app.chats[i].list.clear()
+    for _ in 0..app.chats[i].entries.len() {
+        let _ = app.chats[i].list.push(2)
+    }
+    app.chats[i].list.set_follow_tail(true, 0)
+    app.chats[i].loaded = false
+    app.chats[i].pages = []
+    app.chats[i].older_cursor = ""
+    app.chats[i].asked_cursor = ""
+    app.chats[i].new_below = false
+}
+
+priv fn App.sign_out(mut app: App) {
+    app.screen = .Email
+    app.field = tui.TextInputState.single_line()
+    app.sending = false
+    app.error = ""
+    app.servers = []
+    app.server_id = ""
+    app.server_name = ""
+    app.agents = []
+    app.chats = []
+    app.outbox = []
+    app.current = ""
+    app.panel = .None
+    app.notice = ""
+}
+
+pub fn App.apply(mut app: App, move ev: obt_model.Event) {
+    match move ev {
+        .NeedEmail => {
+            app.sign_out()
+        },
+        .CodeSent(email) => {
+            app.screen = .Code
+            app.email = clean_line(email)
+            app.field = tui.TextInputState.single_line()
+            app.sending = false
+            app.error = ""
+        },
+        .LoggedIn(email) => {
+            app.email = clean_line(email)
+            app.field = tui.TextInputState.single_line()
+            app.sending = false
+            app.error = ""
+            if app.screen == .Email || app.screen == .Code { app.screen = .Start }
+        },
+        .LoggedOut => {
+            app.sign_out()
+        },
+        .Servers(list) => app.servers_listed(move list),
+        .Connecting(name) => {
+            app.server_name = clean_line(name)
+            app.link = .Connecting
+            app.screen = .Chats
+        },
+        .Online(name) => app.online(name),
+        .Offline(reason, secs) => {
+            app.link = .Offline
+            app.offline_reason = clean_line(reason)
+            app.retry_s = secs
+            app.armed_esc = false
+            if app.screen == .Start { app.screen = .Chats }
+        },
+        .Agents(list) => app.agents_listed(move list),
+        .PageLoaded(page) => {
+            let c = app.chat_at(page.agent_id)
+            app.chats[c].apply_page(move page, app.view_w, app.view_h.to_i64())
+        },
+        .TextDelta(delta) => {
+            if app.chat_index(delta.agent_id) is .Some(c) { app.chats[c].delta(move delta, app.view_w) }
+        },
+        .TurnStarted(agent, turn) => {
+            let c = app.chat_at(agent)
+            app.chats[c].end_turn()
+            app.chats[c].turn_id = if turn.is_empty() { "?" } else { turn.clone() }
+            app.chats[c].since_ms = app.now_ms
+            if app.agent_index(agent) is .Some(a) { app.agents[a].busy = true }
+        },
+        .TurnProgress(agent, what) => {
+            let c = app.chat_at(agent)
+            app.chats[c].progress = clean_line(what)
+        },
+        .TurnSteps(agent, steps) => {
+            let c = app.chat_at(agent)
+            let safe: Vec<obt_model.Step> = []
+            for s in move steps {
+                safe.push(obt_model.Step { call_id: s.call_id.clone(), detail: clean_line(s.detail), error: clean_line(s.error) })
+            }
+            app.chats[c].steps = move safe
+        },
+        .TurnCompleted(agent, status) => app.turn_completed(agent, status),
+        .PromptAsked(prompt) => app.prompt_asked(move prompt),
+        .ApprovalAsked(approval) => {
+            let c = app.chat_at(approval.agent_id)
+            app.remove_ask(c, approval.request_id)
+            app.chats[c].asks.push(Ask.approval(move approval))
+        },
+        .InputResolved(agent, request) => {
+            if app.chat_index(agent) is .Some(c) { app.remove_ask(c, request) }
+        },
+        .Queue(agent, items) => app.queued(agent, move items),
+        .Sent(client_id) => app.sent(client_id),
+        .SendFailed(client_id, reason) => app.send_failed(client_id, reason),
+        .Failure(text) => {
+            if app.screen == .Email || app.screen == .Code {
+                app.error = clean_line(text)
+                app.sending = false
+            } else {
+                app.notice = clean_line(text)
+            }
+        },
+        .Fatal(text) => {
+            app.screen = .Dead
+            app.error = clean(text)
+        },
+    }
+}
+
+priv fn App.servers_listed(mut app: App, move list: Vec<obt_model.Server>) {
+    app.servers = []
+    for s in move list {
+        app.servers.push(obt_model.Server { id: s.id.clone(), name: clean_line(s.name), online: s.online })
+    }
+    // The list may arrive again after a reconnect; do not ask for the server a second time.
+    for s in app.servers {
+        if s.id == app.server_id { return }
+    }
+    app.pick = 0
+    if app.servers.len() == 1 {
+        app.choose_server(0)
+    } else {
+        app.screen = .Servers
+    }
+}
+
+pub fn App.choose_server(mut app: App, i: u64) {
+    if i >= app.servers.len() { return }
+    app.server_id = app.servers[i].id.clone()
+    app.server_name = app.servers[i].name.clone()
+    app.link = .Connecting
+    app.screen = .Chats
+    app.pick = 0
+    app.emit(.SelectServer(app.server_id.clone()))
+}
+
+priv fn App.online(mut app: App, name: str) {
+    let was_offline = app.link == .Offline
+    app.server_name = clean_line(name)
+    app.link = .Online
+    app.screen = .Chats
+    app.notice = ""
+    for i in 0..app.chats.len() { app.chats[i].asked_cursor = "" }
+    // History may have moved on during the gap.
+    if was_offline && !app.current.is_empty() { app.emit(.OpenAgent(app.current.clone())) }
+}
+
+priv fn App.agents_listed(mut app: App, move list: Vec<obt_model.Agent>) {
+    app.agents = []
+    for a in move list {
+        app.agents.push(obt_model.Agent {
+            id: a.id.clone(),
+            name: clean_line(a.name),
+            title: clean_line(a.title),
+            model: clean_line(a.model),
+            preview: clean_line(a.preview),
+            updated_at: a.updated_at.clone(),
+            busy: a.busy,
+            unread: a.unread,
+        })
+    }
+    if app.agents.len() > 0 && app.agent_index(app.current).is_none() {
+        app.switch_to(app.agents[0].id.clone())
+    }
+}
+
+priv fn App.turn_completed(mut app: App, agent: str, status: str) {
+    if app.agent_index(agent) is .Some(a) { app.agents[a].busy = false }
+    if agent == app.current { app.armed_esc = false }
+    if app.chat_index(agent) is .Some(c) {
+        let result: obt_model.MessageStatus = if status == "failed" {
+            .Failed
+        } else if status == "interrupted" {
+            .Interrupted
+        } else {
+            .Completed
+        }
+        for i in 0..app.chats[c].entries.len() {
+            if app.chats[c].entries[i].msg.status is .Streaming {
+                app.chats[c].entries[i].msg.status = result
+                app.chats[c].entries[i].width = 0
+            }
+        }
+        app.chats[c].end_turn()
+    }
+}
+
+pub fn App.remove_ask(mut app: App, chat: u64, request_id: str) {
+    let kept: Vec<Ask> = []
+    let at: u64 = 0
+    let first_gone = false
+    for a in move std.mem.replace(mut app.chats[chat].asks, []) {
+        if a.request_id == request_id {
+            if at == 0 { first_gone = true }
+        } else {
+            kept.push(move a)
+        }
+        at += 1
+    }
+    app.chats[chat].asks = move kept
+    if first_gone {
+        app.chats[chat].panel_scroll = 0
+        // The next question does not grab the keys when the message box already has text.
+        app.chats[chat].ask_focus = app.chats[chat].draft.is_empty()
+    }
+}
+
+priv fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
+    if prompt.questions.len() == 0 { return }
+    let c = app.chat_at(prompt.agent_id)
+    app.remove_ask(c, prompt.request_id)
+    let questions: Vec<obt_model.Question> = []
+    let obt_model.Prompt { request_id, agent_id, questions: raw } = move prompt
+    for q in move raw {
+        let choices: Vec<obt_model.Choice> = []
+        // Labels go back to the host unchanged; they are cleaned only when drawn.
+        for ch in q.choices { choices.push(ch.clone()) }
+        questions.push(obt_model.Question {
+            id: q.id.clone(),
+            header: clean_line(q.header),
+            text: clean(q.text),
+            detail: clean(q.detail),
+            secret: q.secret,
+            multi: q.multi,
+            choices,
+        })
+    }
+    let first = app.chats[c].asks.len() == 0
+    app.chats[c].asks.push(Ask.question(obt_model.Prompt { request_id: move request_id, agent_id: move agent_id, questions }))
+    if first { app.chats[c].ask_focus = app.chats[c].draft.is_empty() }
+}
+
+priv fn App.queued(mut app: App, agent: str, move items: Vec<obt_model.QueueItem>) {
+    let c = app.chat_at(agent)
+    let fresh: Vec<str> = []
+    let safe: Vec<obt_model.QueueItem> = []
+    for item in move items {
+        let is_new = true
+        for old in app.chats[c].queue {
+            if old.id == item.id { is_new = false }
+        }
+        if is_new { fresh.push(item.text.trim().clone()) }
+        safe.push(obt_model.QueueItem { id: item.id.clone(), text: clean(item.text), status: clean_line(item.status), error: clean_line(item.error) })
+    }
+    app.chats[c].queue = move safe
+    // A message waiting in the queue is no longer part of the conversation.
+    for text in fresh {
+        for i in 0..app.chats[c].entries.len() {
+            if app.chats[c].entries[i].pending && app.chats[c].entries[i].msg.text.trim() == text {
+                let id = app.chats[c].entries[i].msg.id.clone()
+                let _ = app.chats[c].drop_pending(id, app.view_w, app.view_h.to_i64())
+                break
+            }
+        }
+    }
+}
+
+priv fn App.take_outgoing(mut app: App, client_id: str) -> Option<Outgoing> {
+    let found: Option<Outgoing> = .None
+    let kept: Vec<Outgoing> = []
+    for o in move std.mem.replace(mut app.outbox, []) {
+        if o.client_id == client_id { found = .Some(move o) } else { kept.push(move o) }
+    }
+    app.outbox = move kept
+    found
+}
+
+priv fn App.sent(mut app: App, client_id: str) {
+    let _ = app.take_outgoing(client_id)
+    for c in 0..app.chats.len() {
+        if app.chats[c].find(client_id) is .Some(i) {
+            app.chats[c].entries[i].accepted = true
+            app.chats[c].entries[i].width = 0
+        }
+    }
+}
+
+priv fn App.send_failed(mut app: App, client_id: str, reason: str) {
+    app.notice = "Not sent: ${clean_line(reason)}"
+    let out = app.take_outgoing(client_id)
+    if out is .Some(o) {
+        let c = app.chat_at(o.agent_id)
+        let _ = app.chats[c].drop_pending(client_id, app.view_w, app.view_h.to_i64())
+        let text = o.text.clone()
+        let typed = app.chats[c].draft.text()
+        if !typed.is_empty() {
+            text.push("\n")
+            text.push(typed)
+        }
+        app.chats[c].draft.set_text(move text)
+    }
+}
+
+/// Sends the draft of the current conversation.
+pub fn App.send(mut app: App) {
+    let c = app.chat_at(app.current)
+    let text = app.chats[c].draft.text()
+    if text.trim().is_empty() { return }
+    if app.link != .Online {
+        app.notice = "No connection. Your draft stays in the box."
+        return
+    }
+    app.seq += 1
+    let id = "${app.prefix}-${app.seq}"
+    let msg = obt_model.Message {
+        id: id.clone(),
+        turn_id: "",
+        author: .User,
+        sender: "",
+        text: text.clone(),
+        created_at: "",
+        status: .Completed,
+        item_type: "",
+        extra: "",
+    }
+    app.chats[c].push(move msg, true, app.view_w)
+    app.chats[c].to_bottom(app.view_h.to_i64())
+    app.chats[c].draft.clear()
+    app.chats[c].history_at = .None
+    app.outbox.push(Outgoing { client_id: id.clone(), agent_id: app.current.clone(), text: text.clone() })
+    if app.outbox.len() > 50 {
+        let newest: Vec<Outgoing> = []
+        let n: u64 = 0
+        for o in move std.mem.replace(mut app.outbox, []) {
+            if n > 0 { newest.push(move o) }
+            n += 1
+        }
+        app.outbox = move newest
+    }
+    app.emit(.Send(app.current.clone(), move text, move id))
+}
+
+/// Marks the conversation read when its end is on screen.
+pub fn App.mark_read(mut app: App, c: u64) {
+    if !app.chats[c].loaded || !app.chats[c].list.is_following_tail() { return }
+    let i = app.chats[c].entries.len()
+    while i > 0 {
+        i -= 1
+        if app.chats[c].entries[i].pending || app.chats[c].entries[i].msg.status is .Streaming { continue }
+        let id = app.chats[c].entries[i].msg.id.clone()
+        if id != app.chats[c].marked_id {
+            app.chats[c].marked_id = id.clone()
+            app.emit(.MarkRead(app.chats[c].id.clone(), move id))
+        }
+        break
+    }
+    if app.agent_index(app.chats[c].id) is .Some(a) { app.agents[a].unread = 0 }
+}

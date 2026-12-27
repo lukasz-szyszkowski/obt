@@ -1,0 +1,210 @@
+namespace obt_net
+
+// WebSocket over TLS on our own socket: `http.WsConn` does not expose its descriptor (blood #3271),
+// and the loop has to wait on two sockets and the command channel together.
+
+const CONNECT_MS: u64 = 10000
+const MS: u64 = 1000000
+
+pub struct Socket {
+    stream: tls.io.Stream
+    ws: http.WsClient
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / MS }
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { LinkError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { .. } => fail LinkError { why: "the system gave no randomness" },
+    }
+}
+
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { LinkError } {
+    let bytes = random_bytes(32)?
+    let out = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+/// Waits until the descriptor is ready. `false`: the deadline passed.
+fn wait_fd(fd: std.os.BorrowedFd, write: bool, deadline_ns: u64) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let interest = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ready = try {
+        let source = slot.io(fd, interest)?
+        let ready = std.sync.wait_any(mut slot, [source], .Some(deadline_ns))?
+        let _ = slot.remove(source)?
+        ready is .Some(_)
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled {} => false,
+    }
+    let closed = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+    ready && closed
+}
+
+fn open_tcp(host: str, port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns } fails { LinkError } {
+    let addresses = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail LinkError { why: "cannot resolve ${host}" },
+    }
+    for i in 0..addresses.len() {
+        let .Some(ip) = http.parse_ip(addresses[i]) else { continue }
+        let .V4 { addr } = ip else { continue }
+        let timeout = std.os.Timespec { sec: (CONNECT_MS / 1000).to_i64(), nsec: 0 }
+        let target = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+        let fd = try { std.sys.Net.connect(target, .Some(timeout))? } catch { std.sys.IoError { .. } => continue }
+        let blocking = try { std.sys.Net.set_nonblocking(fd, true)?; false } catch { std.sys.IoError { .. } => true }
+        if blocking {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        return fd
+    }
+    fail LinkError { why: "cannot connect to ${host}" }
+}
+
+fn handshake(move first: tls.io.Handshake, deadline_ns: u64) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let current = first
+    loop {
+        let driven = try { current.drive(now_ms())? } catch {
+            _ => fail LinkError { why: "TLS handshake failed" },
+        }
+        match driven {
+            tls.io.Drive.Open { stream } => return stream,
+            tls.io.Drive.Waiting { hs } => {
+                if !wait_fd(hs.borrow_fd(), hs.wants_write(), deadline_ns) {
+                    hs.close()
+                    fail LinkError { why: "TLS handshake timed out" }
+                }
+                current = hs
+            },
+        }
+    }
+}
+
+/// Connects to `wss://...` and completes the WebSocket handshake.
+pub fn Socket.dial(url: str) -> Socket
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { LinkError } {
+    let parsed = try { http.ws_parse_url(url)? } catch { _ => fail LinkError { why: "bad WebSocket address" } }
+    // The relay ticket and grant never travel in clear text.
+    if !(parsed.scheme is .Https) { fail LinkError { why: "WebSocket address without TLS" } }
+    let name = try { tls.ServerName.parse(parsed.host)? } catch {
+        tls.BadServerName {} => fail LinkError { why: "bad server name" },
+    }
+    let roots = try { tls.TrustStore.system()? } catch { _ => fail LinkError { why: "no system certificates" } }
+    let seed = random32()?
+    let nonce_bytes = random_bytes(16)?
+    let nonce = [0u8; 16]
+    for i in 0..16u64 { nonce[i] = nonce_bytes[i] }
+    let header = if parsed.port == 443 { parsed.host.clone() } else { "${parsed.host}:${parsed.port}" }
+    let ws = try {
+        http.WsClient.connect(header, parsed.target, nonce, [], .None, http.WsClientConfig {})?
+    } catch { _ => fail LinkError { why: "bad WebSocket request" } }
+    let deadline_ns = now_ns() + CONNECT_MS * MS
+    let fd = open_tcp(parsed.host, parsed.port)?
+    let config = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] })
+    let first = tls.io.Handshake.from_client(config, fd, seed, std.sys.Clock.wall(), now_ms(), CONNECT_MS)
+    config.close()
+    let socket = Socket { stream: handshake(first, deadline_ns)?, ws }
+    let upgraded: Result<(), LinkError> = try {
+        socket.upgrade(deadline_ns)?
+        .Ok(())
+    } catch { error => .Err(error) }
+    if upgraded is .Err(error) {
+        let why = error.why.clone()
+        socket.close()
+        fail LinkError { why }
+    }
+    socket
+}
+
+fn Socket.upgrade(mut s: Socket, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    s.flush()?
+    let events: Vec<http.WsEvent> = []
+    loop {
+        s.receive(mut events)?
+        for i in 0..events.len() {
+            if events[i] is .Opened { .. } { return }
+        }
+        if !wait_fd(s.stream.borrow_fd(), false, deadline_ns) { fail LinkError { why: "the server did not accept the WebSocket" } }
+    }
+}
+
+pub fn Socket.fd(s: Socket) -> std.os.BorrowedFd from { s } { s.stream.borrow_fd() }
+
+fn Socket.mask(s: Socket) -> [u8; 4] needs { std.sys.Random } fails { LinkError } {
+    let bytes = random_bytes(4)?
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+/// Drains the queue. Waits at most 10 s on a clogged socket.
+fn Socket.flush(mut s: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LinkError } {
+    let deadline_ns = now_ns() + CONNECT_MS * MS
+    loop {
+        if s.ws.has_tx() {
+            let current = move s.stream
+            let (next, flow) = current.write(s.ws.tx_view())
+            s.stream = next
+            match flow {
+                .Moved { n } => s.ws.consume_tx(n),
+                .Blocked => (),
+                _ => fail LinkError { why: "the connection broke while sending" },
+            }
+        }
+        if s.stream.flush() is .Failed { .. } { fail LinkError { why: "the connection broke while sending" } }
+        if !s.ws.has_tx() && !s.stream.wants_write() { return }
+        if now_ns() >= deadline_ns { fail LinkError { why: "the server is not reading data" } }
+        if !wait_fd(s.stream.borrow_fd(), true, deadline_ns) { fail LinkError { why: "the server is not reading data" } }
+    }
+}
+
+/// Reads everything that has already arrived, without waiting.
+pub fn Socket.receive(mut s: Socket, mut events: Vec<http.WsEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    events.clear()
+    let plain = std.bytes.Bytes.new()
+    loop {
+        plain.clear()
+        let current = move s.stream
+        let (next, flow) = current.read(mut plain)
+        s.stream = next
+        match flow {
+            .Moved { .. } => {
+                try { s.ws.receive(plain.view_of(), mut events)? } catch {
+                    _ => fail LinkError { why: "WebSocket protocol error" },
+                }
+            },
+            .Blocked => break,
+            _ => fail LinkError { why: "the server closed the connection" },
+        }
+    }
+    while s.ws.has_pending_reply() {
+        let _ = s.ws.encode_next_reply(s.mask()?)
+    }
+    if s.ws.has_tx() || s.stream.wants_write() { s.flush()? }
+}
+
+pub fn Socket.send_text(mut s: Socket, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    let mask = s.mask()?
+    try { s.ws.send_text(text, mask)? } catch { _ => fail LinkError { why: "cannot send a frame" } }
+    s.flush()?
+}
+
+pub fn Socket.send_binary(mut s: Socket, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    let mask = s.mask()?
+    try { s.ws.send_binary(data, mask)? } catch { _ => fail LinkError { why: "cannot send a frame" } }
+    s.flush()?
+}
+
+pub fn Socket.close(move s: Socket) needs { std.sys.Net } {
+    let Socket { stream, ws: _ } = move s
+    stream.close()
+}

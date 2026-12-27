@@ -1,0 +1,44 @@
+namespace obt_net
+
+priv fn signed_handover(old_seed: [u8; 32], new_seed: [u8; 32], signer: [u8; 32]) -> Handover {
+    let step = Handover {
+        host_id: "h",
+        issued_at: 1700000000000,
+        previous_key: pem_of_key(std.crypto.ed25519_public(old_seed)),
+        next_key: pem_of_key(std.crypto.ed25519_public(new_seed)),
+        previous_signature: "",
+        next_signature: "",
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.str("openbot-host-key-handover-v1")
+    w.str(step.host_id)
+    w.u64(step.issued_at)
+    w.str(step.previous_key)
+    w.str(step.next_key)
+    w.end_array()
+    let statement = w.finish()
+    step.previous_signature = sign_b64url(signer, statement)
+    step.next_signature = sign_b64url(new_seed, statement)
+    step
+}
+
+priv fn host_with(key: str, move handovers: Vec<Handover>) -> Host {
+    Host { id: "h", name: "n", online: true, key_pem: key.clone(), handovers }
+}
+
+test "a changed host key needs a handover signed by the old key" {
+    let old = pem_of_key(std.crypto.ed25519_public([1u8; 32]))
+    let new = pem_of_key(std.crypto.ed25519_public([2u8; 32]))
+    assert trusted_key(old, host_with(old, [])) == old
+    assert trusted_key(old, host_with(new, [])) == old
+    let good = host_with(new, [signed_handover([1u8; 32], [2u8; 32], [1u8; 32])])
+    assert trusted_key(old, good) == new
+    let forged = host_with(new, [signed_handover([1u8; 32], [2u8; 32], [3u8; 32])])
+    assert trusted_key(old, forged) == old
+}
+
+test "the host list keeps keys and ignores unknown fields" {
+    let hosts = decode_hosts(r#"{"hosts":[{"hostId":"h1","name":"Home","devicePublicKey":"K","role":"owner","x":{}}]}"#)?
+    assert hosts.len() == 1 && hosts[0].id == "h1" && hosts[0].name == "Home" && hosts[0].online && hosts[0].key_pem == "K"
+}

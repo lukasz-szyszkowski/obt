@@ -1,0 +1,11 @@
+Package {
+    name: "obt_demo"
+    entry: "obt_demo.main"
+    caps: [.Clock, .Env, .Random, .Scheduler]
+    deps: [
+        Dep { name: "obt_model" }
+        Dep { name: "obt_ui", caps: [.Env, .Random], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

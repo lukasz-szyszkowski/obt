@@ -1,0 +1,26 @@
+namespace obt_demo
+
+// The interface on made-up data. A forked task plays the host, so the whole loop runs as in obt.
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+        terminal.TermWakeSys, std.tasks.PoolTasks,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let events = std.sync.Channel.unbounded<obt_model.Event>()
+        defer std.sync.Channel.release(events)
+        let commands = std.sync.Channel.unbounded<obt_model.Command>()
+        defer std.sync.Channel.release(commands)
+        let waker = wake.waker()
+        scope {
+            let host = fork { serve(commands, events, waker) }
+            let status = obt_ui.run(wake, events, commands)
+            std.sync.Channel.close(commands)
+            std.sync.Channel.close(events)
+            let _ = host.join_ok()
+            if status == 0 { 0 } else { 1 }
+        }
+    }
+}

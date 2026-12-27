@@ -1,0 +1,99 @@
+namespace obt_net
+
+// Vectors computed with Node (`crypto`), so the ciphers are not checked against themselves.
+
+const NODE_PEM: str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E=\n-----END PUBLIC KEY-----"
+
+priv fn pair(now: u64) -> (Link, Link) {
+    (Link.new([1u8; 32], [2u8; 32], now), Link.new([2u8; 32], [1u8; 32], now))
+}
+
+/// Moves frames from one side to the other and collects complete messages.
+priv fn pump_frames(mut from: Link, mut to: Link, mut got: Vec<str>) fails { LinkError } {
+    let frames = from.take_out()
+    for i in 0..frames.len() {
+        if to.receive(frames[i].view_of(), 0)? is .Some(message) { got.push(message.text.clone()) }
+    }
+}
+
+priv fn long_text(bytes: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes { out.push_byte('a' + (i % 26).to_u8()) }
+    out.to_str() ?? ""
+}
+
+test "relay keys match node" {
+    let shared = std.crypto.x25519_shared([9u8; 32], std.crypto.x25519_public([7u8; 32]))?
+    let keys = relay_keys(
+        shared,
+        "conn-1",
+        "team-relay-v1:E75P6uryBMf9M1j8nAByGIHRdCeBKCJ-xnTzf3_pe20",
+        "team-relay-v1:V9tLNZ8jrl4Ubk4lEgVnBHIlBjSMFQwUdT0Mkz0E1CE",
+    )?
+    assert std.enc.hex_str(keys.to_host) == "0a1c8523a5cef0ab30a8e9a27715c982c29e3dfe2b3e67edd84649012fb05f09"
+    assert std.enc.hex_str(keys.to_client) == "11d1797977cf4b1db779bfc6795b6614d9589d9b6726021e2c96596b588a7937"
+}
+
+test "record sealing matches node" {
+    let cipher = Cipher { key: [5u8; 32], seq: 0x01020304u32 }
+    let plain = std.bytes.Bytes.new()
+    plain.push_byte(128u8)
+    plain.push_str("hello")
+    assert std.enc.hex_str(cipher.seal(plain.view_of())?.view_of()) == "bf234c4d1dc67dfbbdac16a07ea1e690fb5951dcfd11"
+    assert cipher.seq == 0x01020305u32
+}
+
+test "pem, fingerprint and transcript match node" {
+    let key = std.crypto.ed25519_public([3u8; 32])
+    let pem = pem_of_key(key)
+    assert pem == NODE_PEM
+    let back = key_of_pem(pem)
+    assert back is .Some(k) && std.enc.hex_str(k) == std.enc.hex_str(key)
+    assert key_of_pem("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----") is .None
+    assert key_fingerprint(pem) == "dQVZFDiG6PGxbXv38flQXzgZfaBqK2Sme18Q8X62i_8"
+    let text = json_strings(["openbot-team-v2-auth", "h1", "s1", "tick\"et\\", pem.clone(), "cn", "", "é\u{1}\tz", "hf"])
+    let signature = "H7gV8m6adPe5LkYB7JO2FDuPSffHyt2OGwaFvOvRsdE3OUrGr74fHyh9SM0ta1Ydn9Pe9qUXBTGpcpyAMkLAAQ"
+    assert sign_b64url([3u8; 32], text) == signature
+    assert verify_b64url_signature(key, text, signature)
+}
+
+test "a long message is chunked, acknowledged and reassembled" {
+    let (a, b) = pair(0)
+    let text = long_text(1500000)
+    a.send_text(CHANNEL_RPC, text)?
+    // The 512 KiB window holds the rest back until acknowledgements arrive.
+    assert a.outstanding_bytes() <= WINDOW_BYTES
+    let got: Vec<str> = []
+    let ignored: Vec<str> = []
+    for _ in 0..8 {
+        pump_frames(mut a, mut b, mut got)?
+        pump_frames(mut b, mut a, mut ignored)?
+    }
+    assert got.len() == 1 && got[0] == text
+    assert a.outstanding_bytes() < ACK_BYTES
+}
+
+test "a lost record breaks the connection" {
+    let (a, b) = pair(0)
+    a.send_text(CHANNEL_RPC, "first")?
+    a.send_text(CHANNEL_RPC, "second")?
+    let frames = a.take_out()
+    assert frames.len() == 2
+    assert (try b.receive(frames[1].view_of(), 0)) is .Err(_)
+}
+
+test "silence brings one ping and then a failure" {
+    let (a, b) = pair(1000)
+    a.tick(20999)?
+    assert a.take_out().len() == 0
+    a.tick(21000)?
+    a.tick(22000)?
+    let ping = a.take_out()
+    assert ping.len() == 1
+    assert b.receive(ping[0].view_of(), 0)? is .None
+    let pong = b.take_out()
+    assert pong.len() == 1
+    assert a.receive(pong[0].view_of(), 22500)? is .None
+    a.tick(42000)?
+    assert (try a.tick(62500)) is .Err(_)
+}

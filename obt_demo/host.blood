@@ -1,0 +1,364 @@
+namespace obt_demo
+
+// The pretend host. It answers commands and plays scheduled events, sleeping in between.
+// Words in a sent message trigger the rare cases: question, approve, disconnect, fail.
+
+const HISTORY: u64 = 2000
+const PAGE: u64 = 50
+const MS: u64 = 1_000_000
+
+struct Timed {
+    at: u64
+    // Non-empty for events of an agent's turn; an interrupt drops them.
+    turn: str
+    ev: obt_model.Event
+}
+
+struct Said {
+    agent_id: str
+    mine: bool
+    text: str
+}
+
+struct Waiting {
+    agent_id: str
+    text: str
+    id: str
+}
+
+struct Demo {
+    now: u64
+    // Sorted by time, latest first, so the next one is at the end.
+    plan: Vec<Timed>
+    said: Vec<Said>
+    queue: Vec<Waiting>
+    busy: Vec<str>
+    revision: u64
+    seq: u64
+    server: str
+}
+
+fn serve(
+    commands: std.sync.Channel<obt_model.Command>,
+    events: std.sync.Channel<obt_model.Event>,
+    waker: terminal.Waker,
+) needs { std.sys.Clock, terminal.TermWakeSys } {
+    let d = Demo { now: std.sys.Clock.now(), plan: [], said: [], queue: [], busy: [], revision: 1, seq: 0, server: "home" }
+    d.later(100, "", .NeedEmail)
+    loop {
+        d.now = std.sys.Clock.now()
+        while d.plan.len() > 0 && d.plan[d.plan.len() - 1].at <= d.now {
+            let due = match move (try d.plan.pop()) {
+                .Ok(t) => t,
+                .Err(_) => break,
+            }
+            let Timed { at: _, turn, ev } = move due
+            let finished = if ev is .TurnCompleted(_, _) { turn.clone() } else { "" }
+            let _ = events.send(move ev)
+            let _ = waker.wake()
+            if !finished.is_empty() { d.turn_over(finished) }
+        }
+        let got = if d.plan.len() == 0 {
+            commands.recv_timeout(3600_000 * MS)
+        } else {
+            commands.recv_timeout(d.plan[d.plan.len() - 1].at.saturating_sub(d.now))
+        }
+        match move got {
+            .Ok(command) => {
+                d.now = std.sys.Clock.now()
+                if command is .Quit { break }
+                d.handle(move command)
+            },
+            .Err(reason) => if reason == std.sync.RecvTimeoutError.Closed { break },
+        }
+    }
+}
+
+fn Demo.later(mut d: Demo, ms: u64, turn: str, move ev: obt_model.Event) {
+    let at = d.now + ms * MS
+    let i: u64 = 0
+    while i < d.plan.len() && d.plan[i].at > at { i += 1 }
+    d.plan.insert(i, Timed { at, turn: turn.clone(), ev }) catch { std.NotFound { .. } => assert false }
+}
+
+fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
+    match move command {
+        .RequestCode(email) => d.later(500, "", .CodeSent(move email)),
+        .VerifyCode(_, code) => {
+            if code == "000000" {
+                d.later(400, "", .Failure("Wrong code. Try again."))
+            } else {
+                d.later(400, "", .Servers([
+                    obt_model.Server { id: "home", name: "home server", online: true },
+                    obt_model.Server { id: "office", name: "office", online: false },
+                ]))
+            }
+        },
+        .SelectServer(id) => {
+            d.server = if id == "office" { "office" } else { "home server" }
+            d.later(100, "", .Connecting(d.server.clone()))
+            d.connect(600)
+            // Another agent asks for approval: it only marks the list.
+            d.later(2500, "", .ApprovalAsked(approval("release", "apr-release")))
+        },
+        .OpenAgent(id) => {
+            let page = d.page(id, "")
+            d.later(150, "", .PageLoaded(move page))
+        },
+        .LoadOlder(id, cursor) => {
+            let page = d.page(id, cursor)
+            d.later(700, "", .PageLoaded(move page))
+        },
+        .Send(id, text, client_id) => d.send(move id, move text, move client_id),
+        .Interrupt(id) => d.interrupt(id),
+        .CancelQueued(id, item) => {
+            let kept: Vec<Waiting> = []
+            for w in std.mem.replace(mut d.queue, []) {
+                if w.id != item { kept.push(Waiting { agent_id: w.agent_id.clone(), text: w.text.clone(), id: w.id.clone() }) }
+            }
+            d.queue = move kept
+            d.publish_queue(id)
+        },
+        .AnswerPrompt(request_id, answers) => {
+            let text = "Thanks. You answered:\n\n"
+            for a in answers {
+                // Never echo a secret back.
+                let shown = if a.question_id == "password" { "(hidden)" } else { std.text.join(a.values, ", ") }
+                text.push("- **${a.question_id}**: $shown\n")
+            }
+            d.later(50, "", .InputResolved("tester", move request_id))
+            d.reply("tester", text)
+        },
+        .AnswerApproval(request_id, approved) => {
+            let agent = if request_id == "apr-release" { "release" } else { "tester" }
+            d.later(50, "", .InputResolved(agent.clone(), move request_id))
+            if agent == "tester" {
+                d.reply("tester", if approved { "Approved. The build directory is gone." } else { "Denied. I left everything as it was." })
+            }
+        },
+        .Reconnect => d.connect(200),
+        .RefreshAgents => d.later(100, "", .Agents(agents())),
+        .Logout => d.later(100, "", .LoggedOut),
+        _ => {},
+    }
+}
+
+fn Demo.connect(mut d: Demo, ms: u64) {
+    d.later(ms, "", .Online(d.server.clone()))
+    d.later(ms + 50, "", .Agents(agents()))
+}
+
+fn agent(id: str, name: str, title: str, unread: u64) -> obt_model.Agent {
+    obt_model.Agent { id: id.clone(), name: name.clone(), title: title.clone(), model: "demo-large", preview: "", updated_at: "", busy: false, unread }
+}
+
+fn agents() -> Vec<obt_model.Agent> {
+    [
+        agent("tester", "Tester", "runs the test suite", 0),
+        agent("release", "Release Bot", "builds and ships", 2),
+        agent("docs", "Docs Writer", "keeps the manual current", 0),
+    ]
+}
+
+fn approval(agent_id: str, request_id: str) -> obt_model.Approval {
+    obt_model.Approval {
+        request_id: request_id.clone(),
+        agent_id: agent_id.clone(),
+        kind: "command",
+        command: "rm -rf ./build && make release",
+        cwd: "/srv/project",
+        reason: "a clean build is needed",
+        detail: "",
+    }
+}
+
+fn message(id: str, author: obt_model.Author, text: str) -> obt_model.Message {
+    obt_model.Message { id: id.clone(), turn_id: "", author, sender: "", text: text.clone(), created_at: "", status: .Completed, item_type: "", extra: "" }
+}
+
+fn past(agent_id: str, i: u64) -> obt_model.Message {
+    let id = "$agent_id-$i"
+    if i % 2 == 0 {
+        return message(id, .User, "Run check number ${i / 2 + 1}, please.")
+    }
+    let text = match i % 10 {
+        1 => "## Results\n\nAll **${i % 97 + 3}** tests passed. Details in `report-$i.txt`.",
+        3 => "Steps taken:\n\n1. fetched the sources\n2. built the project\n3. ran the tests\n   - unit\n   - end to end",
+        5 => "```\n$ make test\nok   parser   0.41s\nok   storage  1.02s\n```",
+        7 => "| Module | Time | Result |\n|---|--:|---|\n| parser | 0.41 | ok |\n| storage | 1.02 | ok |",
+        _ => "Done. This answer is long enough to wrap in a narrow window, and it mentions [the docs](https://example.com/docs) along with some *emphasis* and ~~old text~~. 🎉",
+    }
+    let m = message(id, .Assistant, text)
+    if i % 30 == 9 { m.extra = "image: chart.png" }
+    m
+}
+
+/// The newest page, or the one that ends where `cursor` points.
+fn Demo.page(d: Demo, agent_id: str, cursor: str) -> obt_model.Page {
+    let total: u64 = if agent_id == "tester" { HISTORY } else { 4 }
+    let end = if cursor.is_empty() { total } else { std.num.parse_u64(cursor) ?? total }
+    let start = end.saturating_sub(PAGE)
+    let messages: Vec<obt_model.Message> = []
+    for i in start..end { messages.push(past(agent_id, i)) }
+    if cursor.is_empty() {
+        let n: u64 = 0
+        for s in d.said {
+            if s.agent_id == agent_id {
+                messages.push(message("$agent_id-said-$n", if s.mine { .User } else { .Assistant }, s.text))
+                n += 1
+            }
+        }
+    }
+    obt_model.Page {
+        agent_id: agent_id.clone(),
+        active_turn_id: "",
+        revision: d.revision,
+        messages,
+        older_cursor: if start == 0 { "" } else { "$start" },
+        older: !cursor.is_empty(),
+    }
+}
+
+fn Demo.is_busy(d: Demo, agent_id: str) -> bool {
+    for a in d.busy {
+        if a == agent_id { return true }
+    }
+    false
+}
+
+fn Demo.send(mut d: Demo, move agent_id: str, move text: str, move client_id: str) {
+    if text.contains("fail") {
+        d.later(600, "", .SendFailed(move client_id, "the host refused it"))
+        return
+    }
+    d.later(200, "", .Sent(client_id.clone()))
+    if d.is_busy(agent_id) {
+        d.queue.push(Waiting { agent_id: agent_id.clone(), text: move text, id: move client_id })
+        d.publish_queue(agent_id)
+        return
+    }
+    d.start(move agent_id, move text)
+}
+
+fn Demo.start(mut d: Demo, move agent_id: str, move text: str) {
+    let lower = text.lower()
+    d.said.push(Said { agent_id: agent_id.clone(), mine: true, text: move text })
+    if lower.contains("question") {
+        d.later(600, "", .PromptAsked(questions(agent_id)))
+    } else if lower.contains("approve") {
+        d.later(600, "", .ApprovalAsked(approval(agent_id, "apr-tester")))
+    } else if lower.contains("disconnect") {
+        d.later(600, "", .Offline("connection lost", 4))
+        d.later(4600, "", .Connecting(d.server.clone()))
+        d.connect(5200)
+    } else {
+        d.reply(agent_id, "Here is what I found.\n\n## Summary\n\nThe suite is **green**. Accents (café, naïve), wide characters 漢字 and emoji 🎉 render as they should.\n\n- parser: `ok`\n- storage: `ok`\n\n```\nfn main() {\n    println(\"hello\")\n}\n```\n\n| Module | Tests |\n|---|--:|\n| parser | 41 |\n| storage | 102 |\n\nSend *question*, *approve*, *disconnect* or *fail* to see the other cases.")
+    }
+}
+
+/// Plays one turn: two tool steps, then the answer in small fragments.
+fn Demo.reply(mut d: Demo, agent_id: str, text: str) {
+    d.seq += 1
+    let turn = agent_id.clone()
+    let turn_id = "turn-${d.seq}"
+    d.busy.push(agent_id.clone())
+    d.later(100, turn, .TurnStarted(agent_id.clone(), turn_id.clone()))
+    d.later(400, turn, .TurnSteps(agent_id.clone(), [step("reading the project files")]))
+    d.later(1400, turn, .TurnSteps(agent_id.clone(), [step("reading the project files"), step("running make test")]))
+    let at: u64 = 2400
+    let piece = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        std.text.push_scalar(mut piece, c)
+        count += 1
+        if count < 12 { continue }
+        d.fragment(at, agent_id, turn_id, std.mem.replace(mut piece, ""))
+        count = 0
+        at += 80
+    }
+    if !piece.is_empty() { d.fragment(at, agent_id, turn_id, move piece) }
+    d.said.push(Said { agent_id: agent_id.clone(), mine: false, text: text.clone() })
+    d.later(at + 100, turn, .TurnCompleted(agent_id.clone(), "completed"))
+}
+
+fn Demo.fragment(mut d: Demo, at: u64, agent_id: str, turn_id: str, move text: str) {
+    d.revision += 1
+    d.later(at, agent_id, .TextDelta(obt_model.Delta {
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        message_id: "live-$turn_id",
+        text,
+        created_at: "",
+        revision: d.revision,
+        item_type: "",
+    }))
+}
+
+fn step(detail: str) -> obt_model.Step {
+    obt_model.Step { call_id: detail.clone(), detail: detail.clone(), error: "" }
+}
+
+fn Demo.turn_over(mut d: Demo, agent_id: str) {
+    let busy: Vec<str> = []
+    for a in d.busy {
+        if a != agent_id { busy.push(a.clone()) }
+    }
+    d.busy = move busy
+    let next: Option<str> = .None
+    let kept: Vec<Waiting> = []
+    for w in std.mem.replace(mut d.queue, []) {
+        if next is .None && w.agent_id == agent_id {
+            next = .Some(w.text.clone())
+        } else {
+            kept.push(Waiting { agent_id: w.agent_id.clone(), text: w.text.clone(), id: w.id.clone() })
+        }
+    }
+    d.queue = move kept
+    if next is .Some(text) {
+        d.publish_queue(agent_id)
+        d.start(agent_id.clone(), text.clone())
+        let page = d.page(agent_id, "")
+        d.later(20, "", .PageLoaded(move page))
+    }
+}
+
+fn Demo.interrupt(mut d: Demo, agent_id: str) {
+    if !d.is_busy(agent_id) { return }
+    let i: u64 = 0
+    while i < d.plan.len() {
+        if d.plan[i].turn == agent_id {
+            let _ = d.plan.remove(i) catch { std.NotFound { .. } => break }
+        } else {
+            i += 1
+        }
+    }
+    d.later(150, agent_id, .TurnCompleted(agent_id.clone(), "interrupted"))
+}
+
+fn Demo.publish_queue(mut d: Demo, agent_id: str) {
+    let items: Vec<obt_model.QueueItem> = []
+    for w in d.queue {
+        if w.agent_id == agent_id { items.push(obt_model.QueueItem { id: w.id.clone(), text: w.text.clone(), status: "queued", error: "" }) }
+    }
+    d.later(250, "", .Queue(agent_id.clone(), move items))
+}
+
+fn choice(label: str, description: str) -> obt_model.Choice {
+    obt_model.Choice { label: label.clone(), description: description.clone() }
+}
+
+priv fn question(id: str, header: str, text: str, secret: bool, multi: bool, move choices: Vec<obt_model.Choice>) -> obt_model.Question {
+    obt_model.Question { id: id.clone(), header: header.clone(), text: text.clone(), detail: "", secret, multi, choices }
+}
+
+fn questions(agent_id: str) -> obt_model.Prompt {
+    obt_model.Prompt {
+        request_id: "\"ask-1\"",
+        agent_id: agent_id.clone(),
+        questions: [
+            question("target", "Release", "Where should the build go?", false, false, [choice("staging", "safe to break"), choice("production", "live users")]),
+            question("checks", "Checks", "Which checks should run first?", false, true, [choice("unit", ""), choice("lint", ""), choice("end to end", "slow")]),
+            question("password", "Secret", "Password for the package registry", true, false, []),
+        ],
+    }
+}

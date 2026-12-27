@@ -1,0 +1,310 @@
+namespace obt_net
+
+// HTTPS to the account service and the directory. The session token goes only to the sign-in
+// and relay session routes; everything else uses the short-lived access token.
+
+const API: str = "https://api.openbot.run"
+const SESSION_FILE: str = "session"
+const CHALLENGE_FILE: str = "challenge"
+const HOSTS_FILE: str = "hosts"
+
+pub struct ApiError {
+    /// 0 when the server sent no response.
+    pub status: u64
+    pub code: str
+    pub message: str
+}
+
+pub struct Account {
+    /// Directory of the client files.
+    dir: str
+    pub email: str
+    session: str
+    access: str
+    access_until_ms: u64
+}
+
+pub struct Ticket {
+    pub session_id: str
+    pub ticket: str
+    pub signal_url: str
+}
+
+fn network_error() -> ApiError {
+    ApiError { status: 0, code: "network", message: "no connection to the account service" }
+}
+
+fn bad_reply() -> ApiError {
+    ApiError { status: 0, code: "bad_reply", message: "unreadable reply from the account service" }
+}
+
+/// Optional headers of one call; an empty string leaves the header out.
+struct Headers {
+    token: str
+    idempotency: str
+}
+
+fn bearer_header(token: str) -> Headers { Headers { token: token.clone(), idempotency: "" } }
+
+fn no_headers() -> Headers { Headers { token: "", idempotency: "" } }
+
+fn http_call(verb: Verb, path: str, headers: Headers, body: str) -> str
+    needs { http.Client } fails { ApiError } {
+    let url = "${API}${path}"
+    let request = if verb == Verb.Get { http.ClientRequest.get(url) } else { http.ClientRequest.post(url) }
+    if headers.token.len() > 0 {
+        let taken = move request
+        request = try { taken.with_bearer(headers.token)? } catch { _ => fail bad_reply() }
+    }
+    if headers.idempotency.len() > 0 {
+        let taken = move request
+        request = try { taken.with_header("Idempotency-Key", headers.idempotency)? } catch { _ => fail bad_reply() }
+    }
+    if body.len() > 0 {
+        let taken = move request
+        request = taken.with_json_body(body)
+    }
+    let timed = request.with_timeout(http.ClientTimeout { connect_ms: 10000, headers_ms: 15000, total_ms: 20000, idle_ms: 15000 })
+    let response = try { http.Client.execute(timed)? } catch { _ => fail network_error() }
+    let text = try { std.text.from_utf8_slice(response.body.view_of())? } catch {
+        std.Malformed { .. } => fail bad_reply(),
+    }
+    let status = response.status.to_u64()
+    if status >= 200 && status < 300 { return text }
+    fail api_error(status, text)
+}
+
+pub fn api_error(status: u64, body: str) -> ApiError {
+    let fallback = ApiError { status, code: "http_${status}", message: "the account service answered with status ${status}" }
+    try {
+        let error = std.json.Cursor.new(body).field("error")?
+        ApiError {
+            status,
+            code: error.str_or("code", "http_${status}")?,
+            message: error.str_or("message", "error ${status}")?,
+        }
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+fn field_of(body: str, key: str) -> str fails { ApiError } {
+    let value = try { std.json.Cursor.new(body).str_or(key, "")? } catch { std.json.Bad { .. } => fail bad_reply() }
+    if value.len() == 0 { fail bad_reply() }
+    value
+}
+
+pub fn Account.from_token(dir: str, email: str, session: str) -> Account {
+    Account { dir: dir.clone(), email: email.clone(), session: session.clone(), access: "", access_until_ms: 0 }
+}
+
+/// The saved session, if there is one.
+pub fn Account.restore(dir: str) -> Option<Account> needs { std.sys.Fs } {
+    let .Some(text) = load(dir, SESSION_FILE) else { return .None }
+    let json = std.json.Cursor.new(text)
+    let parsed: Option<Account> = try {
+        let token = json.str_or("token", "")?
+        if token.len() == 0 { .None } else { .Some(Account.from_token(dir, json.str_or("email", "")?, token)) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// Mails a code and records the pending sign-in so that a separate `verify` can finish it.
+pub fn email_start(dir: str, email: str) needs { http.Client, std.sys.Random, std.sys.Fs } fails { ApiError, LinkError } {
+    // The service accepts only a UUID v4 here.
+    let key = try { std.Uuid.v4().text()? } catch { _ => fail bad_reply() }
+    let headers = Headers { token: "", idempotency: key }
+    let reply = http_call(Verb.Post, "/v1/auth/email/start", headers, one_field("email", email))?
+    let challenge = field_of(reply, "challengeId")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("email", email)
+    w.field_str("challengeId", challenge)
+    w.end_object()
+    save(dir, CHALLENGE_FILE, w.finish())?
+}
+
+pub fn email_verify(dir: str, email: str, code: str) -> Account
+    needs { http.Client, std.sys.Fs } fails { ApiError, LinkError } {
+    let .Some(pending) = load(dir, CHALLENGE_FILE) else {
+        fail ApiError { status: 0, code: "no_challenge", message: "request a code first" }
+    }
+    let challenge = field_of(pending, "challengeId")?
+    let stored = field_of(pending, "email")?
+    if email.len() > 0 && email != stored {
+        fail ApiError { status: 0, code: "no_challenge", message: "the code was sent to a different address" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("challengeId", challenge)
+    w.field_str("code", code)
+    w.end_object()
+    let reply = http_call(Verb.Post, "/v1/auth/email/verify", no_headers(), w.finish())?
+    let token = field_of(reply, "sessionToken")?
+    let session = std.json.Writer.new()
+    session.begin_object()
+    session.field_str("token", token)
+    session.field_str("email", stored)
+    session.end_object()
+    save(dir, SESSION_FILE, session.finish())?
+    let _ = erase(dir, CHALLENGE_FILE)
+    Account.from_token(dir, stored, token)
+}
+
+/// Removes the session from disk; revoking it on the server is best effort.
+pub fn Account.sign_out(a: Account) needs { http.Client, std.sys.Fs } {
+    // Best effort: the local session goes away even when the service cannot be reached.
+    let _ = try { let _ = http_call(Verb.Post, "/v1/auth/logout", bearer_header(a.session), "")?; true } catch {
+        ApiError { .. } => false,
+    }
+    Account.forget(a.dir)
+}
+
+pub fn Account.forget(dir: str) needs { std.sys.Fs } {
+    let _ = erase(dir, SESSION_FILE)
+    let _ = erase(dir, CHALLENGE_FILE)
+}
+
+fn Account.bearer(mut a: Account) -> str needs { http.Client, std.sys.Clock } fails { ApiError } {
+    if a.access.len() > 0 && now_ms() < a.access_until_ms { return a.access.clone() }
+    let reply = try { http_call(Verb.Post, "/v1/auth/access-token", bearer_header(a.session), "")? } catch {
+        ApiError { status, code, message } => {
+            // An older service has no access tokens.
+            if status == 404 { return a.session.clone() }
+            fail ApiError { status, code, message }
+        },
+    }
+    let token = field_of(reply, "accessToken")?
+    let expires = try { std.json.Cursor.new(reply).u64_or("expiresAt", 0)? } catch {
+        std.json.Bad { .. } => fail bad_reply(),
+    }
+    let wall = (std.time.wall_ns() / 1000000).to_u64()
+    let life = if expires > wall { expires - wall } else { 0 }
+    // The local clock may be wrong, so stay within the documented lifetime (10-60 min).
+    let life = std.num.min<u64>(std.num.max<u64>(life, 60000), 3600000)
+    a.access = token.clone()
+    a.access_until_ms = now_ms() + life / 5 * 4
+    token
+}
+
+fn Account.authorized(mut a: Account, verb: Verb, path: str, body: str) -> str
+    needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let token = a.bearer()?
+    try { http_call(verb, path, bearer_header(token), body)? } catch {
+        ApiError { status, code, message } => {
+            if status != 401 || code != "access_token_expired" { fail ApiError { status, code, message } }
+            a.access = ""
+            let fresh = a.bearer()?
+            http_call(verb, path, bearer_header(fresh), body)?
+        },
+    }
+}
+
+/// Server list with each host key already checked against the pinned one.
+pub fn Account.hosts(mut a: Account) -> Vec<Host>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ApiError, LinkError } {
+    let reply = a.authorized(Verb.Get, "/v2/remote/hosts/", "")?
+    let hosts = try { decode_hosts(reply)? } catch { std.json.Bad { .. } => fail bad_reply() }
+    let pins: Map<str, str> = load_pins(a.dir)?
+    let changed = false
+    for i in 0..hosts.len() {
+        let id = hosts[i].id.clone()
+        let pinned = pins.get(id) ?? ""
+        if pinned.len() > 0 {
+            let trusted = trusted_key(pinned, hosts[i])
+            if trusted != pinned {
+                pins.insert(id.clone(), trusted.clone())
+                changed = true
+            }
+            hosts[i].key_pem = trusted
+        } else if key_of_pem(hosts[i].key_pem) is .Some(_) {
+            pins.insert(id, hosts[i].key_pem.clone())
+            changed = true
+        }
+    }
+    if changed { save_pins(a.dir, pins)? }
+    hosts
+}
+
+/// A damaged file is an error: starting over would silently trust whatever key is offered now.
+fn load_pins(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { LinkError } {
+    let pins: Map<str, str> = Map.new()
+    let .Some(text) = load(dir, HOSTS_FILE) else { return pins }
+    try {
+        let object = std.json.Cursor.new(text)
+        while object.next_field()? is .Some(field) {
+            pins.insert(utf8(field.key_raw)?, field.value.as_str()?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail LinkError { why: "the pinned host keys file is damaged" },
+        _ => ?,
+    }
+    pins
+}
+
+fn save_pins(dir: str, pins: Map<str, str>) needs { std.sys.Fs } fails { LinkError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for (id, key) in pins.entries() { w.field_str(id, key) }
+    w.end_object()
+    save(dir, HOSTS_FILE, w.finish())?
+}
+
+fn client_key_body(host_id: str, client_pem: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if host_id.len() > 0 { w.field_str("hostId", host_id) }
+    w.field_str("clientPublicKey", client_pem)
+    w.end_object()
+    w.finish()
+}
+
+fn ticket_of(session_id: str, c: std.json.Cursor) -> Ticket fails { std.json.Bad } {
+    Ticket { session_id: session_id.clone(), ticket: c.str_or("ticket", "")?, signal_url: c.str_or("signalUrl", "")? }
+}
+
+/// Ticket for the existing relay session, or for a new one when there is none.
+pub fn Account.ticket(mut a: Account, host_id: str, client_pem: str, session_id: str) -> Ticket
+    needs { http.Client, std.sys.Clock } fails { ApiError } {
+    if session_id.len() > 0 {
+        let path = "/v2/remote/sessions/${path_part(session_id)}/ticket"
+        let renewed: Result<str, ApiError> = try { .Ok(a.authorized(Verb.Post, path, client_key_body("", client_pem))?) } catch {
+            error => .Err(error),
+        }
+        match renewed {
+            .Ok(reply) => return try { ticket_of(session_id, std.json.Cursor.new(reply))? } catch {
+                std.json.Bad { .. } => fail bad_reply(),
+            },
+            .Err(error) => {
+                if error.status != 403 && error.status != 404 {
+                    fail ApiError { status: error.status, code: error.code.clone(), message: error.message.clone() }
+                }
+            },
+        }
+    }
+    // The service accepts only the session token on this route.
+    let reply = http_call(Verb.Post, "/v2/remote/sessions/", bearer_header(a.session), client_key_body(host_id, client_pem))?
+    try {
+        let json = std.json.Cursor.new(reply)
+        let id = json.str_or("sessionId", "")?
+        if json.opt_field("sessionTicket")? is .Some(inner) {
+            if inner.kind()? is .Object { return ticket_of(id, inner)? }
+        }
+        let path = "/v2/remote/sessions/${path_part(id)}/ticket"
+        let extra = a.authorized(Verb.Post, path, client_key_body("", client_pem))?
+        ticket_of(id, std.json.Cursor.new(extra))?
+    } catch {
+        std.json.Bad { .. } => fail bad_reply(),
+        ApiError { status, code, message } => fail ApiError { status, code, message },
+    }
+}
+
+/// Tells the service the relay session is over. `false` when it could not; it then expires on its own.
+pub fn Account.end_session(mut a: Account, session_id: str) -> bool needs { http.Client, std.sys.Clock } {
+    try {
+        let _ = a.authorized(Verb.Post, "/v2/remote/sessions/${path_part(session_id)}/end", "")?
+        true
+    } catch { ApiError { .. } => false }
+}

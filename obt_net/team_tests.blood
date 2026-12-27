@@ -1,0 +1,114 @@
+namespace obt_net
+
+// Host and client roles in memory, including the Team sign-in.
+
+const HOST_SEED_BYTE: u8 = 11u8
+const CLIENT_SEED_BYTE: u8 = 12u8
+
+priv fn test_auth() -> Auth {
+    Auth {
+        host_id: "host-1",
+        session_id: "session-1",
+        ticket: "ticket-1",
+        client_pem: pem_of_key(std.crypto.ed25519_public([CLIENT_SEED_BYTE; 32])),
+        host_key: std.crypto.ed25519_public([HOST_SEED_BYTE; 32]),
+        client_fp: relay_fingerprint([1u8; 32]),
+        host_fp: relay_fingerprint([2u8; 32]),
+    }
+}
+
+/// Messages the host read from the client frames.
+priv fn host_read(mut team: Team, mut host: Link) -> Vec<Inbound> fails { LinkError } {
+    let got: Vec<Inbound> = []
+    let frames = team.take_out()?
+    for i in 0..frames.len() {
+        if host.receive(frames[i].view_of(), 0)? is .Some(message) { got.push(message) }
+    }
+    got
+}
+
+priv fn client_read(mut team: Team, mut host: Link) -> Vec<Incoming> fails { LinkError } {
+    let got: Vec<Incoming> = []
+    let frames = host.take_out()
+    for i in 0..frames.len() { team.receive(frames[i].view_of(), 0, mut got)? }
+    got
+}
+
+priv fn text_of(message: str, key: str) -> str {
+    try { std.json.Cursor.new(message).str_or(key, "")? } catch { std.json.Bad { .. } => "<invalid json>" }
+}
+
+/// Answers `auth-init` like a host that signs with the key from `seed`.
+priv fn host_auth_ready(mut host: Link, init: str, seed: [u8; 32]) fails { LinkError } {
+    let auth = test_auth()
+    let client_nonce = text_of(init, "clientNonce")
+    let client_key = key_of_pem(text_of(init, "clientPublicKey")) ?? [0u8; 32]
+    if !verify_b64url_signature(client_key, auth.transcript(client_nonce, ""), text_of(init, "signature")) {
+        fail LinkError { why: "bad client signature" }
+    }
+    let signature = sign_b64url(seed, auth.transcript(client_nonce, "hn"))
+    host.send_text(CHANNEL_RPC, "{\"version\":2,\"type\":\"auth-ready\",\"clientNonce\":\"${client_nonce}\",\"hostNonce\":\"hn\",\"signature\":\"${signature}\"}")?
+}
+
+priv fn connect(mut host: Link) -> Team fails { LinkError } {
+    let team = Team.start(Link.new([1u8; 32], [2u8; 32], 0), test_auth(), [CLIENT_SEED_BYTE; 32], "cn")?
+    let init = host_read(mut team, mut host)?
+    host_auth_ready(mut host, init[0].text, [HOST_SEED_BYTE; 32])?
+    assert client_read(mut team, mut host)?.len() == 0
+    let complete = host_read(mut team, mut host)?
+    assert text_of(complete[0].text, "type") == "auth-complete" && text_of(complete[0].text, "hostNonce") == "hn"
+    host.send_text(CHANNEL_RPC, r#"{"version":2,"type":"auth-confirmed","clientNonce":"cn","hostNonce":"hn"}"#)?
+    let done = client_read(mut team, mut host)?
+    assert done.len() == 1 && done[0] is .Authenticated
+    team
+}
+
+priv fn new_host() -> Link { Link.new([2u8; 32], [1u8; 32], 0) }
+
+test "login, request and events between the two roles" {
+    let host = new_host()
+    let team = connect(mut host)?
+    assert team.is_open()
+    // Right after sign-in the client acknowledges events from zero.
+    let first = host_read(mut team, mut host)?
+    assert first.len() == 1 && first[0].channel == CHANNEL_EVENTS && text_of(first[0].text, "type") == "event-ack"
+
+    team.request("r1", Verb.Get, "/v1/agents", "")?
+    let request = host_read(mut team, mut host)?
+    assert request[0].text.contains("\"operation\":\"http.request\"")
+    assert request[0].text.contains("\"body\":{}") && request[0].text.contains("\"message-client-id-v1\"")
+
+    host.send_text(CHANNEL_RPC, r#"{"version":2,"type":"response","requestId":"r1","result":{"status":200,"body":[{"id":"a"}]}}"#)?
+    host.send_text(CHANNEL_EVENTS, r#"{"version":2,"type":"event","sequence":1,"payload":{"type":"agents-changed"}}"#)?
+    host.send_text(CHANNEL_EVENTS, r#"{"version":2,"type":"event","sequence":1,"payload":{"type":"agents-changed"}}"#)?
+    let got = client_read(mut team, mut host)?
+    // A repeated sequence number is skipped.
+    assert got.len() == 2
+    assert got[0] is .Response { id, status, body } && id == "r1" && status == 200 && body == r#"[{"id":"a"}]"#
+    assert got[1] is .Event { payload } && payload == r#"{"type":"agents-changed"}"#
+    let ack = host_read(mut team, mut host)?
+    assert ack.len() == 1 && ack[0].text.contains("\"throughSequence\":1")
+
+    host.send_text(CHANNEL_EVENTS, r#"{"version":2,"type":"event","sequence":3,"payload":{}}"#)?
+    assert (try client_read(mut team, mut host)) is .Err(_)
+}
+
+test "a swapped host key is refused before auth-complete" {
+    let host = new_host()
+    let team = Team.start(Link.new([1u8; 32], [2u8; 32], 0), test_auth(), [CLIENT_SEED_BYTE; 32], "cn")?
+    let init = host_read(mut team, mut host)?
+    host_auth_ready(mut host, init[0].text, [99u8; 32])?
+    let refused = try client_read(mut team, mut host)
+    assert refused is .Err(error) && error.why == "the host signature does not match the known key"
+    assert !team.is_open()
+    assert host_read(mut team, mut host)?.len() == 0
+}
+
+test "data before the host proves its key is ignored" {
+    let host = new_host()
+    let team = Team.start(Link.new([1u8; 32], [2u8; 32], 0), test_auth(), [CLIENT_SEED_BYTE; 32], "cn")?
+    let _ = host_read(mut team, mut host)?
+    host.send_text(CHANNEL_EVENTS, r#"{"version":2,"type":"event","sequence":1,"payload":{"type":"prompt"}}"#)?
+    host.send_text(CHANNEL_RPC, r#"{"version":2,"type":"auth-confirmed","clientNonce":"cn","hostNonce":""}"#)?
+    assert (try client_read(mut team, mut host)) is .Err(_)
+}

@@ -1,0 +1,510 @@
+namespace obt_ui
+
+// One conversation: messages, cached formatted lines and scrolling through tui.VList.
+
+/// Above this many messages, while at the end, the oldest fetched pages are released.
+const TRIM_ABOVE: u64 = 600
+const TRIM_TO: u64 = 400
+/// This many messages keep formatted lines; others are formatted again when revisited.
+const CACHE_LIMIT: u64 = 200
+
+pub struct Entry {
+    pub msg: obt_model.Message
+    // Sent from here and not yet seen in the host history. `msg.id` is the client_id.
+    pub pending: bool
+    pub accepted: bool
+    pub lines: Vec<Line>
+    // Width `lines` were built for; 0 means not cached.
+    pub width: u64
+}
+
+pub struct Older {
+    pub count: u64
+    // Cursor this page was fetched with. Once released it can be fetched again.
+    pub cursor: str
+}
+
+pub struct PromptState {
+    pub prompt: obt_model.Prompt
+    pub at: u64
+    // Nothing selected at first: a stray Enter must not send an answer.
+    pub cursor: Option<u64>
+    pub checked: Vec<u64>
+    pub answers: Vec<obt_model.Answer>
+    pub custom: tui.TextInputState
+}
+
+/// A pending question or approval, in arrival order. Only the field matching `is_permit` is used.
+pub struct Ask {
+    pub request_id: str
+    pub is_permit: bool
+    pub permit: obt_model.Approval
+    pub query: PromptState
+}
+
+pub fn Ask.approval(move permit: obt_model.Approval) -> Ask {
+    let id = permit.request_id.clone()
+    let none = obt_model.Prompt { request_id: "", agent_id: "", questions: [] }
+    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none) }
+}
+
+pub fn Ask.question(move prompt: obt_model.Prompt) -> Ask {
+    let id = prompt.request_id.clone()
+    let none = obt_model.Approval { request_id: "", agent_id: "", kind: "", command: "", cwd: "", reason: "", detail: "" }
+    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt) }
+}
+
+pub fn PromptState.new(move prompt: obt_model.Prompt) -> PromptState {
+    PromptState { prompt, at: 0, cursor: .None, checked: [], answers: [], custom: tui.TextInputState.single_line() }
+}
+
+pub struct Chat {
+    pub id: str
+    pub entries: Vec<Entry>
+    pub list: tui.VList
+    pub loaded: bool
+    pub older_cursor: str
+    pub asked_cursor: str
+    pub pages: Vec<Older>
+    pub revision: u64
+    pub turn_id: str
+    pub since_ms: u64
+    pub progress: str
+    pub steps: Vec<obt_model.Step>
+    pub draft: tui.TextInputState
+    pub queue: Vec<obt_model.QueueItem>
+    pub asks: Vec<Ask>
+    // Whether keys go to the question or to the message box.
+    pub ask_focus: bool
+    pub panel_scroll: u64
+    pub new_below: bool
+    pub marked_id: str
+    pub history_at: Option<u64>
+    // Number of formatting passes, for the performance tests.
+    pub formatted: u64
+}
+
+pub fn Chat.new(id: str) -> Chat {
+    let list = tui.VList.new(64)
+    list.set_follow_tail(true, 0)
+    Chat {
+        id: id.clone(),
+        entries: [],
+        list,
+        loaded: false,
+        older_cursor: "",
+        asked_cursor: "",
+        pages: [],
+        revision: 0,
+        turn_id: "",
+        since_ms: 0,
+        progress: "",
+        steps: [],
+        draft: tui.TextInputState.multiline(),
+        queue: [],
+        asks: [],
+        ask_focus: false,
+        panel_scroll: 0,
+        new_below: false,
+        marked_id: "",
+        history_at: .None,
+        formatted: 0,
+    }
+}
+
+priv fn entry_of(move msg: obt_model.Message) -> Entry {
+    Entry { msg, pending: false, accepted: false, lines: [], width: 0 }
+}
+
+/// Rough height of a message before anyone sees it.
+priv fn estimate(e: Entry, width: u64) -> i64 {
+    if e.width == width && width > 0 { return e.lines.len().to_i64() }
+    let bytes: [u8] = e.msg.text
+    let newlines = std.bytes.count_byte(bytes, 10u8)
+    let room = if width > 4 { width - 2 } else { 2 }
+    (newlines + e.msg.text.len() / room + 2).to_i64()
+}
+
+priv fn prefixed(mut out: Vec<Line>, move body: Vec<Line>, first: str, first_st: St) {
+    let head = true
+    for l in move body {
+        let spans: Vec<Span> = [span(if head { first } else { "  " }, first_st)]
+        for s in l.spans { spans.push(s.clone()) }
+        out.push(Line { spans })
+        head = false
+    }
+}
+
+priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let text = e.msg.text.clone()
+    let empty = text.trim().is_empty()
+    let inner = if width > 4 { width - 2 } else { 2 }
+    match e.msg.author {
+        .User => {
+            if !empty {
+                let st = if e.pending && !e.accepted { St { ink: .Dim } } else { St { bold: true } }
+                let flow = Flow.of(clean(text), st)
+                wrap(mut out, flow, width, wm, [span("› ", St { ink: .Accent, bold: true })], [span("  ", St {})])
+            }
+        },
+        .System => {
+            if !empty {
+                let flow = Flow.of(clean(text), St { ink: .Dim })
+                wrap(mut out, flow, width, wm, [span("· ", St { ink: .Dim })], [span("  ", St {})])
+            }
+        },
+        .Assistant | .Agent => {
+            let body: Vec<Line> = []
+            if !empty { markdown(mut body, text, inner, wm) }
+            if e.msg.author is .Agent {
+                out.push(line("● ${clean_line(e.msg.sender)}", St { ink: .Accent, bold: true }))
+                prefixed(mut out, move body, "  ", St {})
+            } else if body.len() > 0 {
+                prefixed(mut out, move body, "● ", St { ink: .Accent })
+            } else if e.msg.status is .Streaming {
+                out.push(line("● …", St { ink: .Accent }))
+            }
+        },
+    }
+    if !e.msg.extra.is_empty() {
+        wrap(mut out, Flow.of("[${clean_line(e.msg.extra)}]", St { ink: .Dim }), width, wm, [span("  ", St {})], [span("  ", St {})])
+    }
+    if e.pending && !e.accepted { out.push(line("  sending…", St { ink: .Dim, italic: true })) }
+    if e.msg.status is .Failed { out.push(line("  ✗ failed", St { ink: .Danger })) }
+    if e.msg.status is .Interrupted { out.push(line("  ⎿ interrupted", St { ink: .Dim })) }
+    if out.len() > 0 { out.push(blank()) }
+    out
+}
+
+/// Formats a list row if needed and fixes its height. True when the height changed.
+pub fn Chat.ensure(mut c: Chat, row: u64, width: u64, wm: ui.tokens.WidthMethod) -> bool {
+    if row >= c.entries.len() || c.entries[row].width == width { return false }
+    let lines = format_entry(c.entries[row], width, wm)
+    let h = lines.len().to_i64()
+    c.entries[row].lines = move lines
+    c.entries[row].width = width
+    c.formatted += 1
+    if c.list.height(row) == h { return false }
+    let _ = c.list.set_height(row, h)
+    true
+}
+
+pub fn Chat.find(c: Chat, id: str) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].msg.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv struct Anchor {
+    priv id: str
+    priv offset: i64
+    priv row: u64
+}
+
+/// The message at the top edge of the view; none while the view follows the end.
+priv fn anchor(c: Chat, vh: i64) -> Option<Anchor> {
+    if c.list.is_following_tail() || c.entries.len() == 0 { return .None }
+    let y = c.list.visible_range(vh, 0).offset_y
+    let at = c.list.seek(y)
+    let row = if at.row >= c.entries.len() { c.entries.len() - 1 } else { at.row }
+    .Some(Anchor { id: c.entries[row].msg.id.clone(), offset: y - c.list.top(row), row })
+}
+
+/// Rebuilds the list after the set of messages changes and returns to the same content.
+priv fn relayout(mut c: Chat, at: Option<Anchor>, width: u64, vh: i64) {
+    c.list.clear()
+    for i in 0..c.entries.len() {
+        let _ = c.list.push(estimate(c.entries[i], width))
+    }
+    if at is .Some(a) {
+        let row = c.find(a.id) ?? a.row
+        c.list.scroll_to(c.list.top(row) + a.offset, vh)
+    } else {
+        c.list.set_follow_tail(true, vh)
+    }
+}
+
+pub fn Chat.push(mut c: Chat, move msg: obt_model.Message, pending: bool, width: u64) {
+    let e = entry_of(move msg)
+    e.pending = pending
+    let h = estimate(e, width)
+    c.entries.push(move e)
+    let _ = c.list.push(h)
+}
+
+pub fn Chat.drop_pending(mut c: Chat, client_id: str, width: u64, vh: i64) -> bool {
+    let i = c.find(client_id) ?? c.entries.len()
+    if i >= c.entries.len() || !c.entries[i].pending { return false }
+    let at = anchor(c, vh)
+    let kept: Vec<Entry> = []
+    let n: u64 = 0
+    for e in move std.mem.replace(mut c.entries, []) {
+        if n != i { kept.push(move e) }
+        n += 1
+    }
+    c.entries = move kept
+    relayout(mut c, at, width, vh)
+    true
+}
+
+priv struct Wanted {
+    priv id: str
+    priv text: str
+}
+
+priv fn known(ids: Vec<str>, id: str) -> bool {
+    for k in ids {
+        if k == id { return true }
+    }
+    false
+}
+
+/// An older page is prepended; the newest page replaces the tail of the conversation.
+pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i64) {
+    let at = anchor(c, vh)
+    let obt_model.Page { agent_id: _, active_turn_id, revision, messages, older_cursor, older } = move page
+    if older {
+        let fresh: Vec<Entry> = []
+        for m in move messages {
+            if c.find(m.id).is_none() { fresh.push(entry_of(move m)) }
+        }
+        if fresh.len() > 0 { c.pages.push(Older { count: fresh.len(), cursor: c.older_cursor.clone() }) }
+        for e in move std.mem.replace(mut c.entries, []) { fresh.push(move e) }
+        c.entries = move fresh
+        c.older_cursor = move older_cursor
+        relayout(mut c, at, width, vh)
+        return
+    }
+
+    let first = if messages.len() > 0 { messages[0].id.clone() } else { "" }
+    let keep = c.entries.len()
+    let joined = false
+    if c.loaded && !first.is_empty() {
+        for i in 0..c.entries.len() {
+            if !c.entries[i].pending && c.entries[i].msg.id == first {
+                keep = i
+                joined = true
+                break
+            }
+        }
+    }
+    if !joined {
+        keep = 0
+        c.pages = []
+        c.older_cursor = move older_cursor
+        c.asked_cursor = ""
+    }
+
+    let seen: Vec<str> = []
+    let entries: Vec<Entry> = []
+    let tail: Vec<Entry> = []
+    let waiting: Vec<Entry> = []
+    let n: u64 = 0
+    for e in move std.mem.replace(mut c.entries, []) {
+        if e.pending {
+            waiting.push(move e)
+        } else {
+            seen.push(e.msg.id.clone())
+            if n < keep { entries.push(move e) } else { tail.push(move e) }
+        }
+        n += 1
+    }
+
+    let arrived: Vec<Wanted> = []
+    let added = false
+    for m in move messages {
+        let is_new = !known(seen, m.id)
+        if is_new {
+            added = true
+            if m.author is .User { arrived.push(Wanted { id: m.id.clone(), text: m.text.trim().clone() }) }
+        }
+        let e = entry_of(move m)
+        // An unchanged message keeps its formatted lines.
+        for i in 0..tail.len() {
+            if tail[i].msg.id == e.msg.id && tail[i].msg.text == e.msg.text && tail[i].msg.status == e.msg.status && tail[i].msg.extra == e.msg.extra {
+                e.lines = std.mem.replace(mut tail[i].lines, [])
+                e.width = tail[i].width
+                tail[i].width = 0
+                break
+            }
+        }
+        entries.push(move e)
+    }
+
+    for p in move waiting {
+        let matched = for i in 0..arrived.len() {
+            if arrived[i].id == p.msg.id || (!arrived[i].text.is_empty() && arrived[i].text == p.msg.text.trim()) {
+                arrived[i].text = ""
+                arrived[i].id = ""
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched && !known(seen, p.msg.id) { entries.push(move p) }
+    }
+
+    c.entries = move entries
+    c.revision = revision
+    c.loaded = true
+    if active_turn_id.is_empty() {
+        c.end_turn()
+    } else if active_turn_id != c.turn_id {
+        c.end_turn()
+        c.turn_id = move active_turn_id
+    }
+    relayout(mut c, at, width, vh)
+    if added && !c.list.is_following_tail() { c.new_below = true }
+}
+
+pub fn Chat.delta(mut c: Chat, move d: obt_model.Delta, width: u64) {
+    if !c.loaded { return }
+    if d.revision != 0 && d.revision <= c.revision { return }
+    if d.revision != 0 { c.revision = d.revision }
+    let obt_model.Delta { agent_id: _, turn_id, message_id, text, created_at, revision: _, item_type } = move d
+    let at = c.find(message_id) ?? c.entries.len()
+    if at < c.entries.len() {
+        c.entries[at].msg.text.push(text)
+        c.entries[at].msg.status = .Streaming
+        c.entries[at].width = 0
+    } else {
+        let msg = obt_model.Message {
+            id: move message_id,
+            turn_id: move turn_id,
+            author: .Assistant,
+            sender: "",
+            text: move text,
+            created_at: move created_at,
+            status: .Streaming,
+            item_type: move item_type,
+            extra: "",
+        }
+        c.push(move msg, false, width)
+    }
+    if !c.list.is_following_tail() { c.new_below = true }
+}
+
+pub fn Chat.end_turn(mut c: Chat) {
+    c.turn_id = ""
+    c.since_ms = 0
+    c.progress = ""
+    c.steps = []
+}
+
+pub fn Chat.to_bottom(mut c: Chat, vh: i64) {
+    c.list.set_follow_tail(true, vh)
+    c.new_below = false
+}
+
+pub fn Chat.to_top(mut c: Chat, vh: i64) {
+    c.list.scroll_to(0, vh)
+    if c.list.total_rows() > vh { c.list.set_follow_tail(false, vh) }
+}
+
+/// Scrolls by `dy` lines. Formats the rows coming into view first so the view does not jump.
+pub fn Chat.scroll(mut c: Chat, dy: i64, width: u64, wm: ui.tokens.WidthMethod, vh: i64) {
+    let range = c.list.visible_range(vh, 0)
+    let need: i64 = if dy < 0 { 0 - dy } else { dy }
+    let got: i64 = 0
+    if dy < 0 {
+        let row = range.first
+        while row > 0 && got < need {
+            row -= 1
+            let _ = c.ensure(row, width, wm)
+            got += c.list.height(row)
+        }
+    } else {
+        let row = range.end
+        while row < c.entries.len() && got < need + vh {
+            let _ = c.ensure(row, width, wm)
+            got += c.list.height(row)
+            row += 1
+        }
+    }
+    c.list.scroll_by(dy, vh)
+    // The content fits the window, so we are still at the end.
+    if c.list.total_rows() <= vh { c.list.set_follow_tail(true, vh) }
+    if c.list.is_following_tail() { c.new_below = false }
+}
+
+/// Exactly `height` lines of the visible part of the conversation.
+pub fn Chat.window(mut c: Chat, width: u64, height: u64, wm: ui.tokens.WidthMethod) -> Vec<Line> {
+    let out: Vec<Line> = []
+    if height == 0 { return out }
+    let vh = height.to_i64()
+    c.trim(width, vh)
+    loop (pass: u64 = 0) {
+        let range = c.list.visible_range(vh, 0)
+        let changed = false
+        for row in range.first..range.end {
+            if c.ensure(row, width, wm) { changed = true }
+        }
+        if !changed || pass >= 16 { break }
+        continue(pass + 1)
+    }
+    let range = c.list.visible_range(vh, 0)
+    if range.at_bottom && !c.list.is_following_tail() && c.new_below {
+        c.to_bottom(vh)
+    }
+    let pad = vh - c.list.total_rows()
+    let y: i64 = 0
+    while y < pad {
+        out.push(blank())
+        y += 1
+    }
+    for row in range.first..range.end {
+        let top = c.list.top(row) - range.offset_y
+        for k in 0..c.entries[row].lines.len() {
+            let at = top + k.to_i64()
+            if at >= 0 && at < vh && out.len() < height { out.push(c.entries[row].lines[k].clone()) }
+        }
+    }
+    while out.len() < height { out.push(blank()) }
+    c.evict(range.first, range.end)
+    out
+}
+
+priv fn Chat.evict(mut c: Chat, first: u64, end: u64) {
+    let cached: u64 = 0
+    for e in c.entries {
+        if e.width != 0 { cached += 1 }
+    }
+    if cached <= CACHE_LIMIT { return }
+    for i in 0..c.entries.len() {
+        if i + 32 < first || i > end + 32 { c.forget(i) }
+    }
+}
+
+priv fn Chat.forget(mut c: Chat, row: u64) {
+    c.entries[row].lines = []
+    c.entries[row].width = 0
+}
+
+pub fn Chat.forget_all(mut c: Chat) {
+    for i in 0..c.entries.len() { c.forget(i) }
+}
+
+/// Keeps memory to the history window by releasing the oldest fetched pages.
+pub fn Chat.trim(mut c: Chat, width: u64, vh: i64) {
+    if !c.list.is_following_tail() || c.entries.len() <= TRIM_ABOVE || c.pages.len() == 0 { return }
+    let drop: u64 = 0
+    while c.pages.len() > 0 && c.entries.len() - drop > TRIM_TO {
+        let last = c.pages.len() - 1
+        drop += c.pages[last].count
+        c.older_cursor = c.pages[last].cursor.clone()
+        c.pages.truncate(last)
+    }
+    c.asked_cursor = ""
+    let kept: Vec<Entry> = []
+    let n: u64 = 0
+    for e in move std.mem.replace(mut c.entries, []) {
+        if n >= drop { kept.push(move e) }
+        n += 1
+    }
+    c.entries = move kept
+    relayout(mut c, .None, width, vh)
+}

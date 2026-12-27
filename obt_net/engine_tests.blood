@@ -1,0 +1,626 @@
+namespace obt_net
+
+// The engine against a stubbed account service, a fake signaling server, relay and host, on a test
+// clock and an in-memory file system. Nothing touches the network or the real home directory.
+
+const TEST_DIR: str = "/cfg/obt"
+const TEST_HOST: str = "host-1"
+const TEST_HOST_SEED: u8 = 21u8
+const TEST_RELAY_SECRET: u8 = 22u8
+const AGENTS_REPLY: str = r#"[{"id":"a1","name":"Alpha"},{"id":"a2","name":"Beta"}]"#
+
+/// What the host side holds, and what it has seen and answered.
+priv struct FakeHost {
+    link: Option<Link>
+    ticket: str
+    sequence: u64
+    /// "METHOD path" of every RPC request.
+    requests: Vec<str>
+    bodies: Vec<str>
+    ids: Vec<str>
+    /// Requests whose path contains this get no reply.
+    muted: str
+    prompts: str
+    /// Event sent when the client asks for a runtime snapshot; empty: none.
+    snapshot: str
+    events: Vec<str>
+}
+
+priv fn fake_host() -> FakeHost {
+    FakeHost {
+        link: .None,
+        ticket: "",
+        sequence: 0,
+        requests: [],
+        bodies: [],
+        ids: [],
+        muted: "",
+        prompts: r#"{"prompts":[]}"#,
+        snapshot: "",
+        events: [],
+    }
+}
+
+priv fn hosts_body() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hosts")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("hostId", TEST_HOST)
+    w.field_str("name", "Server")
+    w.field_str("devicePublicKey", pem_of_key(std.crypto.ed25519_public([TEST_HOST_SEED; 32])))
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn service() -> http.ClientStubConfig {
+    let ticket = r#"{"ticket":"ticket-1","signalUrl":"wss://signal.example/v1/signal"}"#
+    let routes: Vec<http.StubRoute> = [
+        route(http.Method.Post, "/v1/auth/access-token", 200u16, r#"{"accessToken":"access","expiresAt":3600000}"#),
+        route(http.Method.Get, "/v2/remote/hosts/", 200u16, hosts_body()),
+        route(http.Method.Post, "/v2/remote/sessions/", 200u16, "{\"sessionId\":\"session-1\",\"sessionTicket\":${ticket}}"),
+        route(http.Method.Post, "/v2/remote/sessions/session-1/ticket", 200u16, ticket),
+    ]
+    http.ClientStubConfig { routes }
+}
+
+priv fn route(method: http.Method, path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, http.StubMatch.Exact { path: path.clone() }, status, body)
+}
+
+priv fn saved_session() needs { std.sys.Fs } fails { LinkError } {
+    save(TEST_DIR, "session", r#"{"token":"session-token","email":"user@example.com"}"#)?
+}
+
+priv fn json_text(json: str, key: str) -> str {
+    try { std.json.Cursor.new(json).str_or(key, "")? } catch { std.json.Bad { .. } => "<invalid json>" }
+}
+
+priv fn payload_text(json: str, key: str) -> str {
+    try { std.json.Cursor.new(json).field("payload")?.str_or(key, "")? } catch { std.json.Bad { .. } => "<invalid json>" }
+}
+
+priv fn payload_body(json: str) -> str fails { LinkError } {
+    try { utf8(std.json.Cursor.new(json).field("payload")?.field("body")?.raw()?)? } catch {
+        std.json.Bad { .. } => "<invalid json>",
+        _ => ?,
+    }
+}
+
+priv fn reply_for(h: FakeHost, path: str) -> str {
+    if path.contains("/v1/compatibility") { return r#"{"protocol":{"minimum":9,"maximum":9}}"# }
+    if path.contains("/conversation-reads") { return "{}" }
+    if path.contains("/conversation-page") { return r#"{"agentId":"a1","revision":1,"messages":[]}"# }
+    if path.contains("/queue") { return r#"{"deliveries":[]}"# }
+    if path.contains("/v1/agent-prompts/list") { return h.prompts.clone() }
+    if path.contains("/v1/agent-approvals/read") {
+        return r#"{"approval":{"requestId":7,"agentId":"a1","kind":"command","command":"ls"}}"#
+    }
+    if path == "/v1/agents" { return AGENTS_REPLY }
+    "{}"
+}
+
+/// Puts the frames the host has queued into the engine.
+priv fn flush_host(mut e: Engine, mut h: FakeHost) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(link) = std.mem.replace(mut h.link, .None) else { return }
+    let frames = link.take_out()
+    h.link = .Some(link)
+    for i in 0..frames.len() { e.relay_binary(frames[i].view_of()) }
+}
+
+priv fn host_send(mut h: FakeHost, channel: u8, text: str) fails { LinkError } {
+    let .Some(link) = std.mem.replace(mut h.link, .None) else { return }
+    link.send_text(channel, text)?
+    h.link = .Some(link)
+}
+
+priv fn respond(mut h: FakeHost, id: str, body: str) fails { LinkError } {
+    host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"response\",\"requestId\":\"${id}\",\"result\":{\"status\":200,\"body\":${body}}}")?
+}
+
+priv fn host_message(mut e: Engine, mut h: FakeHost, channel: u8, text: str) fails { LinkError } {
+    let kind = json_text(text, "type")
+    if channel == CHANNEL_EVENTS {
+        if text.contains("runtime-snapshot-request") && h.snapshot.len() > 0 { queue_event(mut h, h.snapshot)? }
+        return
+    }
+    if kind == "auth-init" {
+        let auth = Auth {
+            host_id: TEST_HOST,
+            session_id: "session-1",
+            ticket: h.ticket.clone(),
+            client_pem: json_text(text, "clientPublicKey"),
+            host_key: std.crypto.ed25519_public([TEST_HOST_SEED; 32]),
+            client_fp: relay_fingerprint(e.relay.public),
+            host_fp: relay_fingerprint(std.crypto.x25519_public([TEST_RELAY_SECRET; 32])),
+        }
+        let nonce = json_text(text, "clientNonce")
+        let signature = sign_b64url([TEST_HOST_SEED; 32], auth.transcript(nonce, "hn"))
+        host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"auth-ready\",\"clientNonce\":\"${nonce}\",\"hostNonce\":\"hn\",\"signature\":\"${signature}\"}")?
+    } else if kind == "auth-complete" {
+        let nonce = json_text(text, "clientNonce")
+        h.sequence = 0
+        host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"auth-confirmed\",\"clientNonce\":\"${nonce}\",\"hostNonce\":\"hn\"}")?
+    } else if kind == "request" {
+        let id = json_text(text, "requestId")
+        let path = payload_text(text, "path")
+        h.requests.push("${payload_text(text, "method")} ${path}")
+        h.bodies.push(payload_body(text)?)
+        h.ids.push(id.clone())
+        if h.muted.len() > 0 && path.contains(h.muted) { return }
+        respond(mut h, id, reply_for(h, path))?
+    }
+}
+
+priv fn queue_event(mut h: FakeHost, payload: str) fails { LinkError } {
+    h.sequence += 1
+    host_send(mut h, CHANNEL_EVENTS, "{\"version\":2,\"type\":\"event\",\"sequence\":${h.sequence},\"payload\":${payload}}")?
+}
+
+priv fn note(mut h: FakeHost, event: obt_model.Event) {
+    let line = match event {
+        .NeedEmail => "NeedEmail",
+        .CodeSent(_) => "CodeSent",
+        .LoggedIn(_) => "LoggedIn",
+        .LoggedOut => "LoggedOut",
+        .Servers(_) => "Servers",
+        .Connecting(_) => "Connecting",
+        .Online(_) => "Online",
+        .Offline(_, seconds) => "Offline ${seconds}",
+        .Agents(list) => "Agents ${list.len()}",
+        .PageLoaded(page) => "PageLoaded ${page.agent_id}",
+        .TextDelta(delta) => "TextDelta ${delta.agent_id}",
+        .TurnStarted(agent, _) => "TurnStarted ${agent}",
+        .TurnProgress(agent, _) => "TurnProgress ${agent}",
+        .TurnSteps(agent, _) => "TurnSteps ${agent}",
+        .TurnCompleted(agent, _) => "TurnCompleted ${agent}",
+        .PromptAsked(prompt) => "PromptAsked ${prompt.request_id}",
+        .ApprovalAsked(approval) => "ApprovalAsked ${approval.request_id}",
+        .InputResolved(_, request) => "InputResolved ${request}",
+        .Queue(agent, _) => "Queue ${agent}",
+        .Sent(id) => "Sent ${id}",
+        .SendFailed(id, _) => "SendFailed ${id}",
+        .Failure(why) => "Failure ${why}",
+        .Fatal(why) => "Fatal ${why}",
+    }
+    h.events.push(line)
+}
+
+/// Carries out engine actions the way the network loop would, with the fake servers answering,
+/// until nothing is left to do.
+priv fn pump(mut e: Engine, mut h: FakeHost) needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    loop {
+        flush_host(mut e, mut h)
+        let ready = e.take_events()
+        for i in 0..ready.len() { note(mut h, ready[i]) }
+        let actions = e.take_actions()
+        if actions.len() == 0 { break }
+        for i in 0..actions.len() {
+            match actions[i] {
+                .Drop => h.link = .None,
+                .DialSignal(_) => (),
+                .DialRelay(_) => (),
+                .Signal(text) => {
+                    if json_text(text, "type") == "hello" {
+                        h.ticket = json_text(text, "token")
+                        e.signal_text(r#"{"type":"ready","connectionId":"conn-1","capabilities":["team-relay-v1"]}"#)
+                    } else {
+                        e.signal_text(r#"{"type":"team-relay-grant","grant":"grant-1"}"#)
+                    }
+                },
+                .RelayText(_) => e.relay_text("ready"),
+                .RelayBinary(data) => {
+                    if h.link is .None {
+                        // The first binary frame is the client's relay key.
+                        let host_public = std.crypto.x25519_public([TEST_RELAY_SECRET; 32])
+                        let shared = try { std.crypto.x25519_shared([TEST_RELAY_SECRET; 32], e.relay.public)? } catch {
+                            _ => fail LinkError { why: "bad test key" },
+                        }
+                        let keys = relay_keys(shared, "conn-1", relay_fingerprint(e.relay.public), relay_fingerprint(host_public))?
+                        h.link = .Some(Link.new(keys.to_client, keys.to_host, now_ms()))
+                        e.relay_binary(host_public)
+                    } else {
+                        let .Some(link) = std.mem.replace(mut h.link, .None) else { continue }
+                        let message = link.receive(data.view_of(), now_ms())?
+                        h.link = .Some(link)
+                        if message is .Some(got) { host_message(mut e, mut h, got.channel, got.text)? }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn host_event(mut e: Engine, mut h: FakeHost, payload: str)
+    needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    queue_event(mut h, payload)?
+    pump(mut e, mut h)?
+}
+
+priv fn command(mut e: Engine, mut h: FakeHost, move order: obt_model.Command)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let _ = e.command(order)
+    pump(mut e, mut h)?
+}
+
+/// Moves the clock and lets the engine react, in steps short enough for the pings to be answered.
+priv fn pass(mut e: Engine, mut h: FakeHost, ms: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let left = ms
+    loop {
+        let step = std.num.min<u64>(left, 5000)
+        std.sys.Clock.Test.advance(std.time.millis(step.to_i64()))
+        e.tick()
+        pump(mut e, mut h)?
+        left -= step
+        if left == 0 { break }
+    }
+}
+
+/// Waits out the current retry delay. Returns it.
+priv fn retry(mut e: Engine, mut h: FakeHost) -> u64
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let delay = e.retry_at_ms - now_ms()
+    std.sys.Clock.Test.advance(std.time.millis(delay.to_i64()))
+    e.tick()
+    pump(mut e, mut h)?
+    delay
+}
+
+priv fn connected(mut h: FakeHost) -> Engine
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    saved_session()?
+    let e = Engine.new(TEST_DIR)
+    e.start()
+    command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+    pass(mut e, mut h, 0)?
+    assert e.phase == Phase.Online
+    e
+}
+
+/// Breaks the connection and waits for it to come back.
+priv fn drop_and_return(mut e: Engine, mut h: FakeHost)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    e.socket_failed("the connection broke", 0)
+    pump(mut e, mut h)?
+    assert e.phase == Phase.Idle
+    let _ = retry(mut e, mut h)?
+    assert e.phase == Phase.Online
+}
+
+priv fn count(lines: Vec<str>, wanted: str) -> u64 {
+    let n = 0u64
+    for i in 0..lines.len() {
+        if lines[i] == wanted { n += 1 }
+    }
+    n
+}
+
+priv fn count_containing(lines: Vec<str>, part: str) -> u64 {
+    let n = 0u64
+    for i in 0..lines.len() {
+        if lines[i].contains(part) { n += 1 }
+    }
+    n
+}
+
+priv fn forget_seen(mut h: FakeHost) {
+    h.requests = []
+    h.bodies = []
+    h.ids = []
+    h.events = []
+}
+
+test "sign-in reaches Online and loads the agents" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        assert count(h.events, "LoggedIn") == 1 && count(h.events, "Online") == 1
+        assert count_containing(h.events, "Agents 2") >= 1
+        assert count(h.requests, "GET /v1/compatibility") == 1 && count(h.requests, "GET /v1/agents") == 1
+        assert count_containing(h.events, "Failure") == 0
+        assert e.next_deadline() > now_ms()
+    }
+}
+
+test "reconnect delays grow from under a second to 30 s and start over after success" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        // The account service goes away, so every further attempt fails.
+        http.ClientStubCtrl.clear_routes()
+        e.socket_failed("the connection broke", 0)
+        pump(mut e, mut h)?
+        let delays: Vec<u64> = []
+        for _ in 0..12 { delays.push(retry(mut e, mut h)?) }
+        assert delays[0] >= 500 && delays[0] <= 1000
+        for i in 1..delays.len() {
+            assert delays[i] <= 30000
+            if delays[i - 1] < 15000 { assert delays[i] > delays[i - 1] }
+        }
+        assert delays[11] >= 15000
+        assert count_containing(h.events, "Offline") == 13 && e.phase == Phase.Idle
+
+        let restored = service()
+        for i in 0..restored.routes.len() { http.ClientStubCtrl.add_route(restored.routes[i].clone()) }
+        let _ = retry(mut e, mut h)?
+        assert e.phase == Phase.Online
+        e.socket_failed("the connection broke", 0)
+        assert retry(mut e, mut h)? <= 1000
+    }
+}
+
+test "the server's requested pause is respected" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        e.socket_failed("the server is limiting connections", 60000)
+        assert retry(mut e, mut h)? >= 60000
+    }
+}
+
+test "after reconnecting the agent list and the open conversation are fetched again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        assert count(h.events, "PageLoaded a1") == 1
+        forget_seen(mut h)
+        drop_and_return(mut e, mut h)?
+        assert count(h.requests, "GET /v1/agents") == 1
+        assert count(h.requests, "GET /v1/agents/conversation-reads") == 1
+        assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50") == 1
+        assert count(h.requests, "GET /v1/agents/a1/queue") == 1
+        assert count(h.events, "PageLoaded a1") == 1 && count_containing(h.events, "Agents 2") >= 1
+        // The relay session is reused: a new ticket, not a new session.
+        let calls = http.ClientStubCtrl.requests()
+        let created = 0u64
+        let renewed = 0u64
+        for i in 0..calls.len() {
+            if calls[i].url.ends_with("/v2/remote/sessions/") { created += 1 }
+            if calls[i].url.ends_with("/v2/remote/sessions/session-1/ticket") { renewed += 1 }
+        }
+        assert created == 1 && renewed == 1
+    }
+}
+
+test "a message of unknown fate is sent again with the same id" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        h.muted = ""
+        drop_and_return(mut e, mut h)?
+        assert count(h.requests, "POST /v1/agents/a1/messages") == 2
+        assert count_containing(h.bodies, "\"clientMessageId\":\"client-1\"") == 2
+        assert count(h.events, "Sent client-1") == 1 && count_containing(h.events, "SendFailed") == 0
+        pass(mut e, mut h, 130000)?
+        assert count_containing(h.events, "SendFailed") == 0
+    }
+}
+
+test "without an answer a message fails after 120 s, not before" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        let id = h.ids[h.ids.len() - 1].clone()
+        pass(mut e, mut h, 115000)?
+        assert count_containing(h.events, "SendFailed") == 0
+        pass(mut e, mut h, 10000)?
+        assert count(h.events, "SendFailed client-1") == 1
+        // A reply after that must not turn a reported failure into a success.
+        respond(mut h, id, "{}")?
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 60000)?
+        assert count(h.events, "SendFailed client-1") == 1 && count_containing(h.events, "Sent ") == 0
+        assert e.phase == Phase.Online && e.next_deadline() > now_ms()
+    }
+}
+
+test "an answer that arrives after 90 s still counts" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        let id = h.ids[h.ids.len() - 1].clone()
+        pass(mut e, mut h, 90000)?
+        respond(mut h, id, "{}")?
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 60000)?
+        assert count(h.events, "Sent client-1") == 1 && count_containing(h.events, "SendFailed") == 0
+    }
+}
+
+test "a message is given up after 120 s also while offline" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        http.ClientStubCtrl.clear_routes()
+        e.socket_failed("the connection broke", 0)
+        pump(mut e, mut h)?
+        pass(mut e, mut h, 125000)?
+        assert count(h.events, "SendFailed client-1") == 1
+        command(mut e, mut h, obt_model.Command.Send("a1", "again", "client-2"))?
+        assert count(h.events, "SendFailed client-2") == 1
+    }
+}
+
+test "an expired account session signs out and stops retrying" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        http.ClientStubCtrl.clear_routes()
+        let expired = r#"{"error":{"code":"access_token_expired","message":"expired"}}"#
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, expired)
+        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, r#"{"error":{"code":"session_expired","message":"expired"}}"#)
+        e.socket_failed("the connection broke", 0)
+        pump(mut e, mut h)?
+        let _ = retry(mut e, mut h)?
+        assert count(h.events, "LoggedOut") == 1
+        assert count(h.events, "SendFailed client-1") == 1
+        assert load(TEST_DIR, "session") is .None
+        assert e.phase == Phase.Idle && e.next_deadline() == NEVER
+    }
+}
+
+test "a session that has expired before start signs out" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, r#"{"error":{"code":"session_expired","message":"expired"}}"#)
+        saved_session()?
+        let h = fake_host()
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        pump(mut e, mut h)?
+        assert count(h.events, "LoggedOut") == 1 && count_containing(h.events, "Offline") == 0
+        assert load(TEST_DIR, "session") is .None && e.next_deadline() == NEVER
+    }
+}
+
+test "waiting questions and approvals are restored on connect and cleared once resolved" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.prompts = r#"{"prompts":[{"requestId":"p1","agentId":"a1","questions":[]}]}"#
+        h.snapshot = r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[],"pendingApprovals":[{"agentId":"a1","requestId":7}],"attentionComplete":true}}"#
+        let e = connected(mut h)?
+        assert count(h.events, "PromptAsked \"p1\"") == 1
+        assert count(h.events, "ApprovalAsked 7") == 1
+        assert count_containing(h.bodies, "\"requestId\":7") == 1
+
+        // Both are answered elsewhere while this client is away.
+        h.prompts = r#"{"prompts":[]}"#
+        h.snapshot = r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[],"pendingApprovals":[],"attentionComplete":true}}"#
+        forget_seen(mut h)
+        drop_and_return(mut e, mut h)?
+        assert count(h.events, "InputResolved \"p1\"") == 1
+        assert count(h.events, "InputResolved 7") == 1
+    }
+}
+
+test "a truncated approval list resolves nothing" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.snapshot = r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[],"pendingApprovals":[{"agentId":"a1","requestId":7}],"attentionComplete":true}}"#
+        let e = connected(mut h)?
+        host_event(mut e, mut h, r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[],"pendingApprovals":[],"attentionComplete":false}}"#)?
+        assert count_containing(h.events, "InputResolved") == 0
+    }
+}
+
+test "conversation-invalidated and event-reset fetch the data again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a1"}"#)?
+        assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50") == 1
+        assert count(h.events, "PageLoaded a1") == 1
+        // The agent list follows after a short debounce.
+        pass(mut e, mut h, 1000)?
+        assert count(h.requests, "GET /v1/agents") == 1
+
+        forget_seen(mut h)
+        h.sequence = 40
+        host_send(mut h, CHANNEL_EVENTS, r#"{"version":2,"type":"event-reset","nextSequence":41}"#)?
+        pump(mut e, mut h)?
+        assert count(h.requests, "GET /v1/agents") == 1
+        assert count(h.requests, "GET /v1/agents/conversation-reads") == 1
+        assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50") == 1
+        assert count(h.requests, "GET /v1/agents/a1/queue") == 1
+        assert count(h.requests, "POST /v1/agent-prompts/list") == 1
+        // Numbering continues from the announced value.
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#)?
+        assert count(h.events, "TurnStarted a1") == 1 && e.phase == Phase.Online
+    }
+}
+
+test "changes during a page load cause exactly one more load" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/conversation-page"
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        let id = h.ids[0].clone()
+        for i in 0..h.requests.len() {
+            if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
+        }
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a1"}"#)?
+        host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a1"}"#)?
+        assert count_containing(h.requests, "/conversation-page") == 0
+        h.muted = ""
+        respond(mut h, id, r#"{"agentId":"a1","revision":1,"messages":[]}"#)?
+        pump(mut e, mut h)?
+        assert count_containing(h.requests, "/conversation-page") == 1
+        assert count(h.events, "PageLoaded a1") == 2
+    }
+}
+
+test "events of other agents do not load their history" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a2","turnId":"t2"}"#)?
+        host_event(mut e, mut h, r#"{"type":"conversation-delta","agentId":"a2","turnId":"t2","messageId":"m","delta":"x"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-completed","agentId":"a2","turnId":"t2","status":"completed"}"#)?
+        host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a2"}"#)?
+        host_event(mut e, mut h, r#"{"type":"queue-invalidated","agentId":"a2"}"#)?
+        pass(mut e, mut h, 2000)?
+        assert count_containing(h.requests, "/v1/agents/a2/") == 0
+        assert count_containing(h.requests, "/conversation-page") == 0
+        assert count(h.requests, "GET /v1/agents") == 1
+        assert count(h.events, "TurnCompleted a2") == 1
+    }
+}
+
+test "unknown events and messages are ignored" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"something-new","value":1}"#)?
+        host_event(mut e, mut h, "42")?
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":5}"#)?
+        host_send(mut h, CHANNEL_EVENTS, r#"{"version":2,"type":"something-new"}"#)?
+        host_send(mut h, CHANNEL_RPC, r#"{"version":2,"type":"something-new"}"#)?
+        respond(mut h, "r999", "{}")?
+        host_send(mut h, 7u8, "not even JSON")?
+        pump(mut e, mut h)?
+        e.signal_text(r#"{"type":"something-new"}"#)
+        pump(mut e, mut h)?
+        assert h.events.len() == 0 && h.requests.len() == 0 && e.phase == Phase.Online
+        // Later events still arrive.
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#)?
+        assert count(h.events, "TurnStarted a1") == 1
+    }
+}
+
+test "an event before the version check does not make the loop spin" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        saved_session()?
+        let h = fake_host()
+        h.muted = "/v1/compatibility"
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+        pass(mut e, mut h, 0)?
+        assert e.phase == Phase.Auth
+        host_event(mut e, mut h, r#"{"type":"agents-changed"}"#)?
+        pass(mut e, mut h, 1000)?
+        assert e.next_deadline() > now_ms()
+    }
+}

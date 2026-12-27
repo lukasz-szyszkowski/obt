@@ -1,0 +1,391 @@
+namespace obt_ui
+
+// Markdown to terminal lines through the events of the `md` package.
+
+priv struct Frame {
+    priv quote: bool
+    priv marker: str
+    priv used: bool
+}
+
+priv struct Md {
+    priv out: Vec<Line>
+    priv frames: Vec<Frame>
+    priv loose: Vec<bool>
+    priv width: u64
+    priv wm: ui.tokens.WidthMethod
+    priv gap_due: bool
+}
+
+/// Appends the formatted `text` to `out`. Control characters in `text` are removed.
+pub fn markdown(mut out: Vec<Line>, text: str, width: u64, wm: ui.tokens.WidthMethod) {
+    let safe = clean(text)
+    let m = Md { out: [], frames: [], loose: [], width, wm, gap_due: false }
+    md.parse_events(safe, md.Flavor.Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => {
+                    md_gap(mut m)
+                    for _ in 0..count { m.frames.push(Frame { quote: true, marker: "", used: false }) }
+                },
+                .EndQuote { count } => {
+                    for _ in 0..count { md_pop(mut m) }
+                    m.gap_due = true
+                },
+                .Item { kind, position, task } => {
+                    let first = match position {
+                        .First { fit } => {
+                            if !md_in_item(m) { md_gap(mut m) }
+                            m.loose.push(fit is .Loose)
+                            true
+                        },
+                        .Next => false,
+                    }
+                    if !first && m.loose.len() > 0 && m.loose[m.loose.len() - 1] { md_gap(mut m) }
+                    let marker = match kind {
+                        .Bullet => "• ",
+                        .Ordered { start } => "$start. ",
+                    }
+                    if task is .Checked { marker.push("[x] ") }
+                    if task is .Unchecked { marker.push("[ ] ") }
+                    m.frames.push(Frame { quote: false, marker, used: false })
+                },
+                .EndItem => md_end_item(mut m),
+                .EndList { count, .. } => {
+                    for _ in 0..count {
+                        md_end_item(mut m)
+                        if m.loose.len() > 0 { m.loose.truncate(m.loose.len() - 1) }
+                    }
+                    m.gap_due = true
+                },
+                .Heading { level, text: at } => {
+                    md_gap(mut m)
+                    let st = St { ink: .Title, bold: true, underline: level == 1 }
+                    let f = md_inline(mut inlines, at.slice(batch.text), st)
+                    md_flow(mut m, f)
+                },
+                .Para { text: at, .. } => {
+                    if !md.is_tight_para(batch.events, i) && !md_item_start(m) { md_gap(mut m) }
+                    let f = md_inline(mut inlines, at.slice(batch.text), St {})
+                    md_flow(mut m, f)
+                    if !md_in_item(m) { m.gap_due = true }
+                },
+                .Rule => {
+                    md_gap(mut m)
+                    md_flow(mut m, Flow.of("────────", St { ink: .Dim }))
+                    m.gap_due = true
+                },
+                .Code { info: _, text: at } => {
+                    md_gap(mut m)
+                    md_code(mut m, std.text.from_utf8_lossy(at.slice(batch.text)))
+                    m.gap_due = true
+                },
+                .Raw { text: at } => {
+                    md_gap(mut m)
+                    md_code(mut m, std.text.from_utf8_lossy(at.slice(batch.text)))
+                    m.gap_due = true
+                },
+                .Table { text: at, layout } => {
+                    md_gap(mut m)
+                    let source = at.slice(batch.text)
+                    let head: Vec<Flow> = []
+                    let right: Vec<bool> = []
+                    for c in layout.start..layout.end {
+                        let column = batch.columns[c]
+                        head.push(md_cell(mut inlines, column.cell.slice(source), St { bold: true }))
+                        right.push(column.align is .Right)
+                    }
+                    let rows: Vec<Vec<Flow>> = []
+                    let body = std.text.from_utf8_lossy(source[layout.body..])
+                    for raw in body.lines() {
+                        if raw.trim().is_empty() { continue }
+                        let bytes: [u8] = raw
+                        let cells: Vec<md.Span> = []
+                        md.split_table_row(bytes, mut cells)
+                        let row: Vec<Flow> = []
+                        for k in 0..head.len() {
+                            if k < cells.len() {
+                                row.push(md_cell(mut inlines, cells[k].slice(bytes), St {}))
+                            } else {
+                                row.push(Flow.new())
+                            }
+                        }
+                        rows.push(move row)
+                    }
+                    md_table(mut m, move head, move rows, right)
+                    m.gap_due = true
+                },
+            }
+        }
+    }
+    out.append_move(std.mem.replace(mut m.out, []))
+}
+
+priv fn md_pop(mut m: Md) {
+    if m.frames.len() > 0 { m.frames.truncate(m.frames.len() - 1) }
+}
+
+priv fn md_in_item(m: Md) -> bool {
+    for f in m.frames {
+        if !f.quote { return true }
+    }
+    false
+}
+
+/// Whether the next block is the first content of a list item (then no gap).
+priv fn md_item_start(m: Md) -> bool {
+    let n = m.frames.len()
+    n > 0 && !m.frames[n - 1].quote && !m.frames[n - 1].used
+}
+
+priv fn md_end_item(mut m: Md) {
+    if md_item_start(m) { md_flow(mut m, Flow.new()) }
+    md_pop(mut m)
+}
+
+priv fn md_prefix(mut m: Md, mut first: Vec<Span>, mut rest: Vec<Span>) {
+    let bar = St { ink: .Dim }
+    for i in 0..m.frames.len() {
+        if m.frames[i].quote {
+            first.push(span("│ ", bar))
+            rest.push(span("│ ", bar))
+            continue
+        }
+        let pad = ""
+        for _ in 0..ui.tokens.str_width_with(m.frames[i].marker, m.wm) { pad.push(" ") }
+        if m.frames[i].used {
+            first.push(span(pad, St {}))
+        } else {
+            first.push(span(m.frames[i].marker, St { ink: .Dim }))
+            m.frames[i].used = true
+        }
+        rest.push(span(pad, St {}))
+    }
+}
+
+/// Blank line before a new block; inside a quote it keeps the bar.
+priv fn md_gap(mut m: Md) {
+    m.gap_due = false
+    if m.out.len() == 0 { return }
+    let text = m.out[m.out.len() - 1].plain()
+    if text.trim().is_empty() || text.trim() == "│" { return }
+    let l = blank()
+    for f in m.frames {
+        if f.quote { l.add("│ ", St { ink: .Dim }) }
+    }
+    m.out.push(move l)
+}
+
+priv fn md_flow(mut m: Md, f: Flow) {
+    if m.gap_due { md_gap(mut m) }
+    let first: Vec<Span> = []
+    let rest: Vec<Span> = []
+    md_prefix(mut m, mut first, mut rest)
+    wrap(mut m.out, f, m.width, m.wm, first, rest)
+}
+
+priv fn md_code(mut m: Md, code: str) {
+    let first: Vec<Span> = []
+    let rest: Vec<Span> = []
+    md_prefix(mut m, mut first, mut rest)
+    rest.push(span("  ", St {}))
+    let body = code.replace("\t", "    ")
+    let end = body.len()
+    while end > 0 && body.byte(end - 1) == '\n' { end -= 1 }
+    let trimmed = body[0..end]
+    hard_wrap(mut m.out, trimmed, St { ink: .Code }, m.width, m.wm, rest)
+}
+
+priv struct Inl {
+    priv flow: Flow
+    priv base: St
+    priv bold: u64
+    priv italic: u64
+    priv strike: u64
+    priv linking: bool
+    priv url: str
+    priv label: str
+}
+
+priv fn inl_style(s: Inl) -> St {
+    let st = s.base
+    if s.bold > 0 { st.bold = true }
+    if s.italic > 0 { st.italic = true }
+    if s.strike > 0 { st.strike = true }
+    if s.linking {
+        st.ink = .Link
+        st.underline = true
+    }
+    st
+}
+
+priv fn inl_text(mut s: Inl, text: str, st: St) {
+    // Markdown entities can decode to control characters, so clean once more.
+    let safe = clean_line(text)
+    if s.linking { s.label.push(safe) }
+    s.flow.add(safe, st)
+}
+
+priv fn md_event(mut s: Inl, ev: md.Inline) {
+    match ev {
+        .Text { text } => inl_text(mut s, std.text.from_utf8_lossy(text), inl_style(s)),
+        .Html { text } => inl_text(mut s, std.text.from_utf8_lossy(text), inl_style(s)),
+        .Code { text } => {
+            let st = inl_style(s)
+            st.ink = .Code
+            inl_text(mut s, std.text.from_utf8_lossy(text), st)
+        },
+        .Autolink { text, .. } => {
+            let st = inl_style(s)
+            st.ink = .Link
+            st.underline = true
+            inl_text(mut s, std.text.from_utf8_lossy(text), st)
+        },
+        .Open { tag } => {
+            match tag {
+                .Strong => { s.bold += 1 },
+                .Em => { s.italic += 1 },
+                .Del => { s.strike += 1 },
+            }
+        },
+        .Close { tag } => {
+            match tag {
+                .Strong => { if s.bold > 0 { s.bold -= 1 } },
+                .Em => { if s.italic > 0 { s.italic -= 1 } },
+                .Del => { if s.strike > 0 { s.strike -= 1 } },
+            }
+        },
+        .Link { dest, .. } => {
+            s.linking = true
+            s.label = ""
+            s.url = clean_line(std.text.from_utf8_lossy(dest))
+        },
+        .EndLink => {
+            // The address follows the label: this tui version has no clickable links, so it must be copyable.
+            let url = s.url.clone()
+            let label = s.label.clone()
+            s.linking = false
+            s.url = ""
+            if !url.is_empty() && url != label && url != "mailto:$label" {
+                s.flow.add(" ($url)", St { ink: .Dim })
+            }
+        },
+        .Image { .. } => inl_text(mut s, "[image: ", St { ink: .Dim }),
+        .EndImage => inl_text(mut s, "]", St { ink: .Dim }),
+        .Break { kind } => {
+            match kind {
+                .Soft => inl_text(mut s, " ", inl_style(s)),
+                .Hard => { s.flow.add("\n", St {}) },
+            }
+        },
+    }
+}
+
+priv fn inl_new(base: St) -> Inl {
+    Inl { flow: Flow.new(), base, bold: 0, italic: 0, strike: 0, linking: false, url: "", label: "" }
+}
+
+priv fn md_inline(mut inlines: md.Inlines, text: [u8], base: St) -> Flow {
+    let s = inl_new(base)
+    inlines.parse(text) { ev => md_event(mut s, ev) }
+    std.mem.replace(mut s.flow, Flow.new())
+}
+
+priv fn md_cell(mut inlines: md.Inlines, cell: [u8], base: St) -> Flow {
+    let s = inl_new(base)
+    inlines.parse_cell(cell) { ev => md_event(mut s, ev) }
+    std.mem.replace(mut s.flow, Flow.new())
+}
+
+priv fn flow_cols(f: Flow, wm: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.str_width_with(f.text, wm)
+}
+
+priv fn md_table(mut m: Md, move head: Vec<Flow>, move rows: Vec<Vec<Flow>>, right: Vec<bool>) {
+    let first: Vec<Span> = []
+    let rest: Vec<Span> = []
+    md_prefix(mut m, mut first, mut rest)
+    let n = head.len()
+    if n == 0 { return }
+    let prefix_cols = Line { spans: rest.clone() }.cols(m.wm)
+    let room = if m.width > prefix_cols { m.width - prefix_cols } else { 0 }
+    let sep = 3 * (n - 1)
+
+    // Too narrow for columns: each table row as "header: value" pairs.
+    if room < sep + 4 * n {
+        for row in rows {
+            for k in 0..n {
+                let f = Flow.new()
+                f.add(head[k].text, St { bold: true })
+                f.add(": ", St { ink: .Dim })
+                f.add(row[k].text, St {})
+                wrap(mut m.out, f, m.width, m.wm, rest, rest)
+            }
+            m.out.push(Line { spans: rest.clone() })
+        }
+        return
+    }
+
+    let widths: Vec<u64> = []
+    for k in 0..n {
+        let w = flow_cols(head[k], m.wm)
+        for row in rows {
+            let c = flow_cols(row[k], m.wm)
+            if c > w { w = c }
+        }
+        widths.push(if w == 0 { 1 } else { w })
+    }
+    loop {
+        let total: u64 = sep
+        let widest: u64 = 0
+        for k in 0..n {
+            total += widths[k]
+            if widths[k] > widths[widest] { widest = k }
+        }
+        if total <= room || widths[widest] <= 4 { break }
+        let over = total - room
+        let spare = widths[widest] - 4
+        // Take from the widest a bit at a time, so columns even out instead of one vanishing.
+        let step = if over < 1 + spare / 4 { over } else { 1 + spare / 4 }
+        widths[widest] -= if step > spare { spare } else { step }
+    }
+
+    md_row(mut m.out, head, widths, right, m.wm, rest)
+    let rule = ""
+    for k in 0..n {
+        if k > 0 { rule.push("─┼─") }
+        for _ in 0..widths[k] { rule.push("─") }
+    }
+    let l = Line { spans: rest.clone() }
+    l.add(rule, St { ink: .Dim })
+    m.out.push(move l)
+    for row in rows { md_row(mut m.out, row, widths, right, m.wm, rest) }
+}
+
+priv fn md_row(mut out: Vec<Line>, cells: Vec<Flow>, widths: Vec<u64>, right: Vec<bool>, wm: ui.tokens.WidthMethod, prefix: Vec<Span>) {
+    let parts: Vec<Vec<Line>> = []
+    let height: u64 = 1
+    for k in 0..cells.len() {
+        let lines: Vec<Line> = []
+        wrap(mut lines, cells[k], widths[k], wm, [], [])
+        if lines.len() > height { height = lines.len() }
+        parts.push(move lines)
+    }
+    for r in 0..height {
+        let l = Line { spans: prefix.clone() }
+        for k in 0..cells.len() {
+            if k > 0 { l.add(" │ ", St { ink: .Dim }) }
+            let used: u64 = if r < parts[k].len() { parts[k][r].cols(wm) } else { 0 }
+            let pad = ""
+            if used < widths[k] {
+                for _ in 0..(widths[k] - used) { pad.push(" ") }
+            }
+            if right[k] { l.add(pad, St {}) }
+            if r < parts[k].len() {
+                for s in parts[k][r].spans { l.spans.push(s.clone()) }
+            }
+            if !right[k] && k + 1 < cells.len() { l.add(pad, St {}) }
+        }
+        out.push(move l)
+    }
+}

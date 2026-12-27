@@ -1,0 +1,45 @@
+namespace obt_net
+
+test "a conversation page keeps order, cursor and attachment notes" {
+    let body = r#"{"botId":"a1","activeTurnId":null,"revision":7,"extraField":1,"messages":[
+        {"id":"m1","author":"user","text":"hello","createdAt":"t1","status":"completed","attachments":[{"name":"a.png"}]},
+        {"id":"m2","turnId":"u1","author":"bot","senderBotId":"a2","text":"hi","createdAt":"t2","status":"streaming","uiBlock":{}}],
+        "pageInfo":{"hasOlder":true,"olderCursor":"c+1"}}"#
+    let names: Map<str, str> = Map.new()
+    names.insert("a2", "Second")
+    let page = decode_page(body, false, names)?
+    assert page.agent_id == "a1" && page.revision == 7 && page.older_cursor == "c+1" && page.active_turn_id == ""
+    assert page.messages.len() == 2
+    assert page.messages[0].author == obt_model.Author.User && page.messages[0].extra == "attachment: a.png"
+    assert page.messages[1].author == obt_model.Author.Agent && page.messages[1].sender == "Second"
+    assert page.messages[1].status == obt_model.MessageStatus.Streaming && page.messages[1].extra == "UI block"
+    assert path_part(page.older_cursor) == "c%2B1"
+}
+
+test "events use either bot or agent ids and unknown ones are ignored" {
+    let delta = decode_event(r#"{"type":"conversation-delta","botId":"a","turnId":"t","messageId":"m","delta":"ab","createdAt":"c","revision":3}"#)?
+    assert delta is .Text(d) && d.agent_id == "a" && d.text == "ab" && d.revision == 3
+    let steps = decode_event(r#"{"type":"running-turn-steps","agentId":"a","steps":[{"callId":"c1","detail":"ls"}]}"#)?
+    assert steps is .Steps { agent_id, steps: list } && agent_id == "a" && list[0].detail == "ls"
+    assert decode_event(r#"{"type":"something-new","agentId":"a"}"#)? is .Ignored
+    let snapshot = decode_event(r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[{"botId":"a","turnId":"t"}],"pendingApprovals":[{"botId":"a","requestId":5}]}}"#)?
+    assert snapshot is .Runtime(s) && s.turns[0].turn_id == "t" && s.approvals[0].request_id == "5"
+}
+
+test "prompts and approvals send the request id back unchanged" {
+    let asked = decode_event(r#"{"type":"prompt","botId":"a","turnId":"t","requestId":"r-1","questions":[{"id":"q","header":"H","question":"Which one?","isSecret":false,"multiSelect":true,"options":[{"label":"A","description":"d"}]}]}"#)?
+    let id = if asked is .Asked(p) { p.request_id.clone() } else { "" }
+    assert id == "\"r-1\""
+    assert asked is .Asked(p) && p.questions[0].multi && p.questions[0].choices[0].label == "A"
+    let answers: Vec<obt_model.Answer> = [obt_model.Answer { question_id: "q", values: ["A", "B"] }]
+    assert answers_body(id, answers)? == r#"{"requestId":"r-1","answers":{"q":["A","B"]}}"#
+    assert approval_body("12", false)? == r#"{"requestId":12,"decision":"decline"}"#
+    let approval = decode_event(r#"{"type":"approval","approval":{"requestId":12,"agentId":"a","kind":"command","command":"rm x","cwd":null,"permissions":null}}"#)?
+    assert approval is .Approve(a) && a.command == "rm x" && a.cwd == "" && a.detail == ""
+}
+
+test "unread counts and the send body" {
+    let reads = decode_reads(r#"{"a":{"unreadCount":2},"b":{"unreadCount":0}}"#)?
+    assert (reads.get("a") ?? 0) == 2
+    assert send_body("x\ny", "c1") == r#"{"text":"x\ny","attachmentDraftIds":[],"clientMessageId":"c1","replyToMessageId":null}"#
+}

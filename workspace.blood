@@ -1,3 +1,6 @@
 Workspace {
-    members: ["obt_model"]
+    members: ["obt_model", "obt_ui", "obt_net", "obt", "obt_demo"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
 }

@@ -1,0 +1,1086 @@
+namespace obt_net
+
+// Client state: account, connection stages, requests and translation of host events into `Event`.
+// It never touches sockets; it leaves actions (`Action`) and events for the loop.
+
+const PHASE_MS: u64 = 30000
+const REQUEST_MS: u64 = 60000
+const SEND_GIVE_UP_MS: u64 = 120000
+const AGENTS_DEBOUNCE_MS: u64 = 300
+const PAGE_SIZE: str = "50"
+const NEVER: u64 = 9223372036854775807
+
+pub enum Action {
+    Drop
+    DialSignal(str)
+    DialRelay(str)
+    Signal(str)
+    RelayText(str)
+    RelayBinary(Vec<u8>)
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Signaling, Granting, RelayReady, RelayKey, Auth, Online }
+
+enum Want {
+    Compat
+    Agents
+    Reads
+    Page { agent_id: str, older: bool }
+    Queue { agent_id: str }
+    Send { client_id: str }
+    MarkRead
+    Action
+    Cancel { agent_id: str }
+    PromptList
+    ApprovalRead { request_id: str }
+}
+
+struct Pending {
+    id: str
+    want: Want
+    deadline_ms: u64
+}
+
+struct Outgoing {
+    agent_id: str
+    text: str
+    client_id: str
+    since_ms: u64
+}
+
+/// Data of the current attempt. The client key and relay session survive reconnects.
+struct Relay {
+    session_id: str
+    seed: [u8; 32]
+    ticket: str
+    signal_url: str
+    host_key: [u8; 32]
+    connection_id: str
+    secret: [u8; 32]
+    public: [u8; 32]
+}
+
+fn empty_relay() -> Relay {
+    Relay {
+        session_id: "",
+        seed: [0u8; 32],
+        ticket: "",
+        signal_url: "",
+        host_key: [0u8; 32],
+        connection_id: "",
+        secret: [0u8; 32],
+        public: [0u8; 32],
+    }
+}
+
+pub struct Engine {
+    pub events: Vec<obt_model.Event>
+    pub actions: Vec<Action>
+    account: Option<Account>
+    dir: str
+    hosts: Vec<Host>
+    server: str
+    phase: Phase
+    phase_deadline_ms: u64
+    relay: Relay
+    team: Option<Team>
+    attempt: u32
+    retry_at_ms: u64
+    goaway_at_ms: u64
+    wait_at_least_ms: u64
+    agents: Vec<AgentInfo>
+    have_agents: bool
+    reads: Map<str, u64>
+    busy: Map<str, str>
+    open_agent: str
+    prompts: Map<str, str>
+    approvals: Map<str, str>
+    pending: Vec<Pending>
+    outbox: Vec<Outgoing>
+    next_request: u64
+    page_loading: str
+    page_dirty: bool
+    agents_due_ms: u64
+}
+
+pub fn Engine.new(dir: str) -> Engine {
+    Engine {
+        events: [],
+        actions: [],
+        account: .None,
+        dir: dir.clone(),
+        hosts: [],
+        server: "",
+        phase: Phase.Idle,
+        phase_deadline_ms: NEVER,
+        relay: empty_relay(),
+        team: .None,
+        attempt: 0u32,
+        retry_at_ms: NEVER,
+        goaway_at_ms: NEVER,
+        wait_at_least_ms: 0,
+        agents: [],
+        have_agents: false,
+        reads: Map.new(),
+        busy: Map.new(),
+        open_agent: "",
+        prompts: Map.new(),
+        approvals: Map.new(),
+        pending: [],
+        outbox: [],
+        next_request: 1,
+        page_loading: "",
+        page_dirty: false,
+        agents_due_ms: NEVER,
+    }
+}
+
+fn Engine.emit(mut e: Engine, move event: obt_model.Event) {
+    e.events.push(event)
+}
+
+fn Engine.act(mut e: Engine, move action: Action) {
+    e.actions.push(action)
+}
+
+fn Engine.server_name(e: Engine) -> str {
+    for i in 0..e.hosts.len() {
+        if e.hosts[i].id == e.server { return e.hosts[i].name.clone() }
+    }
+    e.server.clone()
+}
+
+// ---- account and servers ----
+
+pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    e.account = Account.restore(e.dir)
+    let email: Option<str> = if e.account is .Some(a) { Option.Some(a.email.clone()) } else { Option.None }
+    match email {
+        .Some(address) => {
+            e.emit(obt_model.Event.LoggedIn(address))
+            e.list_servers()
+        },
+        .None => e.emit(obt_model.Event.NeedEmail),
+    }
+}
+
+fn Engine.logged_out(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    Account.forget(e.dir)
+    e.account = .None
+    e.forget_server()
+    e.hosts = []
+    e.server = ""
+    e.retry_at_ms = NEVER
+    e.emit(obt_model.Event.LoggedOut)
+}
+
+/// Account service error: an expired session signs out, anything else waits for a retry.
+fn Engine.account_failed(mut e: Engine, error: ApiError)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if error.status == 401 {
+        e.logged_out()
+        return
+    }
+    if error.status == 429 { e.wait_at_least_ms = 60000 }
+    e.lost(error.message)
+}
+
+fn Engine.fetch_hosts(mut e: Engine) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(account) = std.mem.replace(mut e.account, .None) else { return false }
+    let result: Result<Vec<Host>, ApiError> = try { .Ok(account.hosts()?) } catch {
+        ApiError { status, code, message } => .Err(ApiError { status, code, message }),
+        LinkError { why } => .Err(ApiError { status: 0, code: "store", message: why }),
+    }
+    e.account = .Some(account)
+    match result {
+        .Ok(hosts) => {
+            e.hosts = hosts.clone()
+            true
+        },
+        .Err(error) => {
+            e.account_failed(error)
+            false
+        },
+    }
+}
+
+fn Engine.list_servers(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if !e.fetch_hosts() { return }
+    let servers: Vec<obt_model.Server> = []
+    for i in 0..e.hosts.len() {
+        servers.push(obt_model.Server { id: e.hosts[i].id.clone(), name: e.hosts[i].name.clone(), online: e.hosts[i].online })
+    }
+    e.emit(obt_model.Event.Servers(servers))
+}
+
+fn Engine.request_code(mut e: Engine, email: str) needs { http.Client, std.sys.Random, std.sys.Fs } {
+    let sent: Result<(), str> = try {
+        email_start(e.dir, email)?
+        .Ok(())
+    } catch {
+        ApiError { message, .. } => .Err(message.clone()),
+        LinkError { why } => .Err(why),
+    }
+    match sent {
+        .Ok(_) => e.emit(obt_model.Event.CodeSent(email.clone())),
+        .Err(why) => e.emit(obt_model.Event.Failure(why.clone())),
+    }
+}
+
+fn Engine.verify_code(mut e: Engine, email: str, code: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let verified: Result<Account, str> = try { .Ok(email_verify(e.dir, email, code)?) } catch {
+        ApiError { message, .. } => .Err(message.clone()),
+        LinkError { why } => .Err(why),
+    }
+    match verified {
+        .Ok(account) => {
+            let address = account.email.clone()
+            e.account = .Some(account.clone())
+            e.emit(obt_model.Event.LoggedIn(address))
+            e.list_servers()
+        },
+        .Err(why) => e.emit(obt_model.Event.Failure(why.clone())),
+    }
+}
+
+// ---- connecting ----
+
+/// Closes the current connection and drops whatever makes no sense without it.
+fn Engine.disconnect(mut e: Engine) {
+    if e.phase != Phase.Idle { e.act(Action.Drop) }
+    e.phase = Phase.Idle
+    e.phase_deadline_ms = NEVER
+    e.goaway_at_ms = NEVER
+    e.agents_due_ms = NEVER
+    e.team = .None
+    e.pending = []
+    e.page_loading = ""
+    e.page_dirty = false
+}
+
+fn Engine.lost(mut e: Engine, why: str) needs { std.sys.Clock, std.sys.Random } {
+    e.disconnect()
+    let roll: u64 = try {
+        let bytes = random_bytes(2)?
+        bytes[0].to_u64() * 256 + bytes[1].to_u64()
+    } catch { LinkError { .. } => 0u64 }
+    // 0.5-1 s, then doubling up to 15-30 s.
+    let full = std.num.min<u64>(30000, 1000 << std.num.min<u64>(e.attempt.to_u64(), 5))
+    let delay = full / 2 + roll % (full / 2 + 1)
+    let delay = std.num.max<u64>(delay, e.wait_at_least_ms)
+    e.wait_at_least_ms = 0
+    e.attempt = std.num.min<u32>(e.attempt + 1u32, 100u32)
+    e.retry_at_ms = now_ms() + delay
+    e.emit(obt_model.Event.Offline(why.clone(), (delay + 999) / 1000))
+}
+
+/// An error that retrying cannot fix.
+fn Engine.fatal(mut e: Engine, why: str) {
+    e.disconnect()
+    e.retry_at_ms = NEVER
+    e.server = ""
+    e.emit(obt_model.Event.Fatal(why.clone()))
+}
+
+fn Engine.connect(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    e.disconnect()
+    e.retry_at_ms = NEVER
+    if e.account is .None { return }
+    if e.server.len() == 0 {
+        e.list_servers()
+        return
+    }
+    if !e.fetch_hosts() { return }
+    let found: Option<u64> = .None
+    for i in 0..e.hosts.len() {
+        if e.hosts[i].id == e.server { found = .Some(i) }
+    }
+    let .Some(index) = found else {
+        e.fatal("this server is no longer on the account list")
+        return
+    }
+    let .Some(host_key) = key_of_pem(e.hosts[index].key_pem) else {
+        e.fatal("the server has no valid device key")
+        return
+    }
+    e.relay.host_key = host_key
+    if e.relay.session_id.len() == 0 {
+        let fresh: Option<[u8; 32]> = try { .Some(random32()?) } catch { LinkError { .. } => .None }
+        let .Some(seed) = fresh else {
+            e.lost("the system gave no randomness")
+            return
+        }
+        e.relay.seed = seed
+    }
+    let client_pem = pem_of_key(std.crypto.ed25519_public(e.relay.seed))
+    let .Some(account) = std.mem.replace(mut e.account, .None) else { return }
+    let result: Result<Ticket, ApiError> = try {
+        .Ok(account.ticket(e.server, client_pem, e.relay.session_id)?)
+    } catch { error => .Err(error) }
+    e.account = .Some(account)
+    match result {
+        .Ok(ticket) => {
+            e.relay.session_id = ticket.session_id.clone()
+            e.relay.ticket = ticket.ticket.clone()
+            e.relay.signal_url = ticket.signal_url.clone()
+            e.phase = Phase.Signaling
+            e.phase_deadline_ms = now_ms() + PHASE_MS
+            e.act(Action.DialSignal(ticket.signal_url.clone()))
+            let hello = std.json.Writer.new()
+            hello.begin_object()
+            hello.field_str("type", "hello")
+            hello.field_u64("version", 1)
+            hello.field_str("peer", "client")
+            hello.field_bool("teamRelay", true)
+            hello.field_str("token", e.relay.ticket)
+            hello.field_bool("goAway", true)
+            hello.end_object()
+            e.act(Action.Signal(hello.finish()))
+        },
+        .Err(error) => e.account_failed(error),
+    }
+}
+
+/// The connection failed on the socket side. `wait_ms` is the pause the server asks for.
+pub fn Engine.socket_failed(mut e: Engine, why: str, wait_ms: u64) needs { std.sys.Clock, std.sys.Random } {
+    if e.phase == Phase.Idle { return }
+    e.wait_at_least_ms = wait_ms
+    e.lost(why)
+}
+
+fn relay_url(signal_url: str) -> str fails { http.WsError } {
+    let url = http.ws_parse_url(signal_url)?
+    let at = url.target.find("?") ?? url.target.len()
+    let query = url.target[at..url.target.len()].clone()
+    "wss://${url.host}:${url.port}/v1/team-relay${query}"
+}
+
+pub fn Engine.signal_text(mut e: Engine, text: str) needs { std.sys.Clock, std.sys.Random } {
+    try { e.signal_message(text)? } catch {
+        std.json.Bad { .. } => e.lost("unreadable signaling message"),
+    }
+}
+
+fn Engine.signal_message(mut e: Engine, text: str) needs { std.sys.Clock, std.sys.Random } fails { std.json.Bad } {
+    if e.phase == Phase.Idle { return }
+    let json = std.json.Cursor.new(text)
+    let kind = json.str_or("type", "")?
+    if kind == "ready" && e.phase == Phase.Signaling {
+        let relay_offered = false
+        if json.opt_field("capabilities")? is .Some(list) {
+            let walk = list
+            while walk.next_elem()? is .Some(item) {
+                if item.as_str()? == "team-relay-v1" { relay_offered = true }
+            }
+        }
+        if !relay_offered {
+            e.lost("the signaling server offers no relay")
+            return
+        }
+        e.relay.connection_id = json.str_or("connectionId", "")?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "team-relay-request")
+        w.field_u64("version", 1)
+        w.field_str("connectionId", e.relay.connection_id)
+        w.end_object()
+        e.act(Action.Signal(w.finish()))
+        e.phase = Phase.Granting
+        return
+    }
+    if kind == "team-relay-grant" && e.phase == Phase.Granting {
+        let grant = json.str_or("grant", "")?
+        let built: Result<str, http.WsError> = try { .Ok(relay_url(e.relay.signal_url)?) } catch { error => .Err(error) }
+        match built {
+            .Ok(url) => {
+                e.act(Action.DialRelay(url.clone()))
+                e.act(Action.RelayText(grant))
+                e.phase = Phase.RelayReady
+            },
+            .Err(error) => e.lost("bad signaling address: ${error}"),
+        }
+        return
+    }
+    if kind == "team-relay-unavailable" && e.phase != Phase.Online {
+        e.lost("the relay is unavailable right now")
+        return
+    }
+    if kind == "host-waiting" && e.phase == Phase.Signaling {
+        e.lost("the server computer is offline")
+        return
+    }
+    if kind == "disconnect" {
+        if json.str_or("connectionId", "")? == e.relay.connection_id { e.lost("the server disconnected") }
+        return
+    }
+    if kind == "sessions-ended" {
+        e.relay.session_id = ""
+        e.lost("the session was ended")
+        return
+    }
+    if kind == "go-away" {
+        let within = std.num.min<u64>(json.u64_or("withinMs", 0)?, 60000)
+        e.goaway_at_ms = now_ms() + within / 2
+        return
+    }
+    if kind == "error" {
+        let code = json.str_or("code", "")?
+        if code == "session_revoked" || code == "authentication_required" { e.relay.session_id = "" }
+        if code == "rate_limited" { e.wait_at_least_ms = 60000 }
+        e.lost("signaling refused the connection (${code})")
+    }
+}
+
+pub fn Engine.relay_text(mut e: Engine, text: str) needs { std.sys.Clock, std.sys.Random } {
+    if e.phase != Phase.RelayReady { return }
+    if text != "ready" {
+        e.lost("the relay refused the connection")
+        return
+    }
+    let fresh: Option<[u8; 32]> = try { .Some(random32()?) } catch { LinkError { .. } => .None }
+    let .Some(secret) = fresh else {
+        e.lost("the system gave no randomness")
+        return
+    }
+    e.relay.secret = secret
+    e.relay.public = std.crypto.x25519_public(secret)
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(e.relay.public)
+    e.act(Action.RelayBinary(key.into_vec()))
+    e.phase = Phase.RelayKey
+}
+
+pub fn Engine.relay_binary(mut e: Engine, data: [u8])
+    needs { std.sys.Clock, std.sys.Random } {
+    try {
+        if e.phase == Phase.RelayKey {
+            e.start_team(data)?
+        } else if e.phase == Phase.Auth || e.phase == Phase.Online {
+            e.team_frame(data)?
+        }
+    } catch {
+        LinkError { why } => e.lost(why),
+    }
+}
+
+fn Engine.start_team(mut e: Engine, data: [u8]) needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    if data.len() != 32 { fail LinkError { why: "bad relay key" } }
+    let host_public = [0u8; 32]
+    for i in 0..32u64 { host_public[i] = data[i] }
+    let shared = try { std.crypto.x25519_shared(e.relay.secret, host_public)? } catch {
+        _ => fail LinkError { why: "bad relay key" },
+    }
+    let client_fp = relay_fingerprint(e.relay.public)
+    let host_fp = relay_fingerprint(host_public)
+    let keys = relay_keys(shared, e.relay.connection_id, client_fp, host_fp)?
+    let auth = Auth {
+        host_id: e.server.clone(),
+        session_id: e.relay.session_id.clone(),
+        ticket: e.relay.ticket.clone(),
+        client_pem: pem_of_key(std.crypto.ed25519_public(e.relay.seed)),
+        host_key: e.relay.host_key,
+        client_fp,
+        host_fp,
+    }
+    let nonce = b64url(random32()?)
+    let team = Team.start(Link.new(keys.to_host, keys.to_client, now_ms()), auth, e.relay.seed, nonce)?
+    e.team = .Some(team)
+    e.phase = Phase.Auth
+    e.flush_team()?
+}
+
+fn Engine.flush_team(mut e: Engine) fails { LinkError } {
+    let .Some(team) = std.mem.replace(mut e.team, .None) else { return }
+    let frames = team.take_out()?
+    e.team = .Some(team)
+    for i in 0..frames.len() { e.act(Action.RelayBinary(frames[i].clone())) }
+}
+
+fn Engine.team_frame(mut e: Engine, data: [u8])
+    needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    let .Some(team) = std.mem.replace(mut e.team, .None) else { return }
+    let incoming: Vec<Incoming> = []
+    team.receive(data, now_ms(), mut incoming)?
+    e.team = .Some(team)
+    for i in 0..incoming.len() {
+        // Handling the previous message may have dropped the connection.
+        if e.team is .None { return }
+        match incoming[i] {
+            .Authenticated => e.request(Want.Compat, Verb.Get, "/v1/compatibility", "")?,
+            .Response { id, status, body } => e.response(id, status, body)?,
+            .Failed { id, message } => e.request_failed(id, message),
+            .Event { payload } => e.host_event(payload)?,
+            .Reset => e.refresh_all()?,
+        }
+    }
+    e.flush_team()?
+}
+
+// ---- requests ----
+
+fn Engine.request(mut e: Engine, move want: Want, verb: Verb, path: str, body: str)
+    needs { std.sys.Clock } fails { LinkError } {
+    let id = "r${e.next_request}"
+    e.next_request += 1
+    let .Some(team) = std.mem.replace(mut e.team, .None) else { return }
+    team.request(id, verb, path, body)?
+    e.team = .Some(team)
+    e.pending.push(Pending { id, want, deadline_ms: now_ms() + REQUEST_MS })
+}
+
+/// A request made by the user: reports an error when offline and drops a broken link.
+fn Engine.user_request(mut e: Engine, move want: Want, verb: Verb, path: str, body: str)
+    needs { std.sys.Clock, std.sys.Random } {
+    if e.phase != Phase.Online {
+        e.emit(obt_model.Event.Failure("not connected to the server"))
+        return
+    }
+    try {
+        e.request(want, verb, path, body)?
+        e.flush_team()?
+    } catch {
+        LinkError { why } => e.lost(why),
+    }
+}
+
+fn Engine.take_pending(mut e: Engine, id: str) -> Option<Want> {
+    for i in 0..e.pending.len() {
+        if e.pending[i].id == id {
+            let found = e.pending.remove(i) ?? return .None
+            return .Some(found.want.clone())
+        }
+    }
+    .None
+}
+
+fn Engine.names(e: Engine) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for i in 0..e.agents.len() { out.insert(e.agents[i].id.clone(), e.agents[i].name.clone()) }
+    out
+}
+
+fn Engine.emit_agents(mut e: Engine) {
+    if !e.have_agents { return }
+    let out: Vec<obt_model.Agent> = []
+    for i in 0..e.agents.len() {
+        let id = e.agents[i].id.clone()
+        out.push(obt_model.Agent {
+            id: id.clone(),
+            name: e.agents[i].name.clone(),
+            title: e.agents[i].title.clone(),
+            model: e.agents[i].model.clone(),
+            preview: e.agents[i].preview.clone(),
+            updated_at: e.agents[i].updated_at.clone(),
+            busy: e.busy.contains(id),
+            unread: e.reads.get(id) ?? 0u64,
+        })
+    }
+    e.emit(obt_model.Event.Agents(out))
+}
+
+fn Engine.fetch_agents(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    e.request(Want.Agents, Verb.Get, "/v1/agents", "")?
+    e.request(Want.Reads, Verb.Get, "/v1/agents/conversation-reads", "")?
+}
+
+/// Latest page of the open conversation; while one is loading only marks it for a refetch.
+fn Engine.fetch_latest(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if e.open_agent.len() == 0 { return }
+    if e.page_loading == e.open_agent {
+        e.page_dirty = true
+        return
+    }
+    let agent = e.open_agent.clone()
+    e.page_loading = agent.clone()
+    e.page_dirty = false
+    let path = "/v1/agents/${path_part(agent)}/conversation-page?limit=${PAGE_SIZE}"
+    e.request(Want.Page { agent_id: agent, older: false }, Verb.Get, path, "")?
+}
+
+fn Engine.fetch_queue(mut e: Engine, agent: str) needs { std.sys.Clock } fails { LinkError } {
+    let path = "/v1/agents/${path_part(agent)}/queue"
+    e.request(Want.Queue { agent_id: agent.clone() }, Verb.Get, path, "")?
+}
+
+fn Engine.refresh_all(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if e.phase != Phase.Online { return }
+    e.fetch_agents()?
+    e.request(Want.PromptList, Verb.Post, "/v1/agent-prompts/list", "{}")?
+    if e.team is .Some(team) {
+        let copy = team.clone()
+        copy.ask_runtime_snapshot()?
+        e.team = .Some(copy.clone())
+    }
+    if e.open_agent.len() > 0 {
+        e.fetch_latest()?
+        e.fetch_queue(e.open_agent.clone())?
+    }
+}
+
+fn Engine.send_now(mut e: Engine, agent: str, text: str, client_id: str) needs { std.sys.Clock } fails { LinkError } {
+    let path = "/v1/agents/${path_part(agent)}/messages"
+    e.request(Want.Send { client_id: client_id.clone() }, Verb.Post, path, send_body(text, client_id))?
+}
+
+fn Engine.drop_outgoing(mut e: Engine, client_id: str) {
+    let kept: Vec<Outgoing> = []
+    for i in 0..e.outbox.len() {
+        if e.outbox[i].client_id != client_id { kept.push(e.outbox[i].clone()) }
+    }
+    e.outbox = kept
+}
+
+fn Engine.request_failed(mut e: Engine, id: str, why: str) {
+    let .Some(want) = e.take_pending(id) else { return }
+    e.want_failed(want, why)
+}
+
+fn Engine.want_failed(mut e: Engine, want: Want, why: str) {
+    match want {
+        .Send { client_id } => {
+            e.drop_outgoing(client_id)
+            e.emit(obt_model.Event.SendFailed(client_id.clone(), why.clone()))
+        },
+        .Page { agent_id, older } => {
+            if !older && e.page_loading == agent_id { e.page_loading = "" }
+            e.emit(obt_model.Event.Failure(why.clone()))
+        },
+        .ApprovalRead { .. } => (),
+        _ => e.emit(obt_model.Event.Failure(why.clone())),
+    }
+}
+
+fn error_text(status: u64, body: str) -> str {
+    api_error_message(body) ?? "the server answered with status ${status}"
+}
+
+fn api_error_message(body: str) -> Option<str> {
+    try {
+        let error = std.json.Cursor.new(body).field("error")?
+        if error.kind()? is .Str { .Some(error.as_str()?) } else { .Some(error.field("message")?.as_str()?) }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn Engine.response(mut e: Engine, id: str, status: u64, body: str)
+    needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    let .Some(want) = e.take_pending(id) else { return }
+    if status < 200 || status >= 300 {
+        if want is .Compat {
+            e.lost("the server did not report its version (${status})")
+            return
+        }
+        e.want_failed(want, error_text(status, body))
+        return
+    }
+    try {
+        e.accept(want, body)?
+    } catch {
+        std.json.Bad { .. } => e.emit(obt_model.Event.Failure("unreadable server reply")),
+        LinkError { why } => fail LinkError { why },
+    }
+}
+
+fn Engine.accept(mut e: Engine, want: Want, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    match want {
+        .Compat => e.compatible(body)?,
+        .Agents => {
+            e.agents = decode_agent_list(std.json.Cursor.new(body))?
+            e.have_agents = true
+            e.emit_agents()
+        },
+        .Reads => {
+            e.reads = decode_reads(body)?
+            e.emit_agents()
+        },
+        .Page { agent_id, older } => {
+            let page = decode_page(body, older, e.names())?
+            if !older && e.page_loading == agent_id {
+                e.page_loading = ""
+                if page.active_turn_id.len() > 0 {
+                    e.busy.insert(agent_id.clone(), page.active_turn_id.clone())
+                }
+            }
+            e.emit(obt_model.Event.PageLoaded(page))
+            if !older && e.page_dirty && agent_id == e.open_agent { e.fetch_latest()? }
+        },
+        .Queue { agent_id } => {
+            let items = decode_queue(std.json.Cursor.new(body))?
+            e.emit(obt_model.Event.Queue(agent_id.clone(), items))
+        },
+        .Send { client_id } => {
+            e.drop_outgoing(client_id)
+            e.emit(obt_model.Event.Sent(client_id.clone()))
+        },
+        .MarkRead => e.schedule_agents(),
+        .Action => (),
+        .Cancel { agent_id } => e.fetch_queue(agent_id)?,
+        .PromptList => {
+            let list = std.json.Cursor.new(body).field("prompts")?
+            let current: Map<str, str> = Map.new()
+            while list.next_elem()? is .Some(item) {
+                let prompt = decode_prompt(item)?
+                current.insert(prompt.request_id.clone(), prompt.agent_id.clone())
+                e.emit(obt_model.Event.PromptAsked(prompt))
+            }
+            // Prompts resolved while the client was disconnected.
+            for (request_id, agent_id) in e.prompts.entries() {
+                if !current.contains(request_id) {
+                    e.emit(obt_model.Event.InputResolved(agent_id.clone(), request_id.clone()))
+                }
+            }
+            e.prompts = current
+        },
+        .ApprovalRead { request_id } => {
+            let found = std.json.Cursor.new(body).field("approval")?
+            if found.kind()? is .Object {
+                let approval = decode_approval(found)?
+                e.approvals.insert(request_id.clone(), approval.agent_id.clone())
+                e.emit(obt_model.Event.ApprovalAsked(approval))
+            }
+        },
+    }
+}
+
+/// Protocol 9: the host must speak it and must not require a newer client.
+fn Engine.compatible(mut e: Engine, body: str)
+    needs { std.sys.Clock } fails { LinkError, std.json.Bad } {
+    let range = std.json.Cursor.new(body).field("protocol")?
+    if range.u64_or("minimum", 0)? > 9 {
+        e.fatal("the server requires a newer client")
+        return
+    }
+    if range.u64_or("maximum", 0)? < 9 {
+        e.fatal("the server is too old for this client")
+        return
+    }
+    e.phase = Phase.Online
+    e.phase_deadline_ms = NEVER
+    e.attempt = 0u32
+    e.emit(obt_model.Event.Online(e.server_name()))
+    e.refresh_all()?
+    // Same `clientMessageId`: the host will not store the message twice.
+    let waiting = e.outbox.clone()
+    for i in 0..waiting.len() { e.send_now(waiting[i].agent_id, waiting[i].text, waiting[i].client_id)? }
+}
+
+fn Engine.schedule_agents(mut e: Engine) needs { std.sys.Clock } {
+    if e.agents_due_ms == NEVER { e.agents_due_ms = now_ms() + AGENTS_DEBOUNCE_MS }
+}
+
+// ---- host events ----
+
+fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails { LinkError } {
+    let change = try { decode_event(payload)? } catch {
+        std.json.Bad { .. } => Change.Ignored,
+        LinkError { why } => fail LinkError { why },
+    }
+    match change {
+        .Text(delta) => e.emit(obt_model.Event.TextDelta(delta.clone())),
+        .Started(turn) => {
+            e.busy.insert(turn.agent_id.clone(), turn.turn_id.clone())
+            e.emit(obt_model.Event.TurnStarted(turn.agent_id.clone(), turn.turn_id.clone()))
+            e.emit_agents()
+        },
+        .Completed { turn, status } => {
+            let _ = e.busy.remove(turn.agent_id)
+            e.emit(obt_model.Event.TurnCompleted(turn.agent_id.clone(), status.clone()))
+            e.emit_agents()
+            e.schedule_agents()
+            if turn.agent_id == e.open_agent { e.fetch_latest()? }
+        },
+        .Progress { agent_id, detail } => {
+            if detail.len() > 0 { e.emit(obt_model.Event.TurnProgress(agent_id.clone(), detail.clone())) }
+        },
+        .Steps { agent_id, steps } => e.emit(obt_model.Event.TurnSteps(agent_id.clone(), steps.clone())),
+        .Asked(prompt) => {
+            e.prompts.insert(prompt.request_id.clone(), prompt.agent_id.clone())
+            e.emit(obt_model.Event.PromptAsked(prompt.clone()))
+        },
+        .Approve(approval) => {
+            e.approvals.insert(approval.request_id.clone(), approval.agent_id.clone())
+            e.emit(obt_model.Event.ApprovalAsked(approval.clone()))
+        },
+        .Resolved(done) => {
+            let _ = e.prompts.remove(done.request_id)
+            let _ = e.approvals.remove(done.request_id)
+            e.emit(obt_model.Event.InputResolved(done.agent_id.clone(), done.request_id.clone()))
+        },
+        .AgentsChanged => e.schedule_agents(),
+        .Invalidated { agent_id } => {
+            e.schedule_agents()
+            if agent_id == e.open_agent { e.fetch_latest()? }
+        },
+        .QueueInvalidated { agent_id } => {
+            if agent_id == e.open_agent { e.fetch_queue(agent_id)? }
+        },
+        .QueueSnapshot { agent_id, items } => {
+            if agent_id == e.open_agent { e.emit(obt_model.Event.Queue(agent_id.clone(), items.clone())) }
+        },
+        .Runtime(snapshot) => e.runtime(snapshot)?,
+        .Problem { message } => e.emit(obt_model.Event.Failure(message.clone())),
+        .Ignored => (),
+    }
+}
+
+fn Engine.runtime(mut e: Engine, snapshot: Snapshot) needs { std.sys.Clock } fails { LinkError } {
+    e.busy = Map.new()
+    for i in 0..snapshot.turns.len() {
+        e.busy.insert(snapshot.turns[i].agent_id.clone(), snapshot.turns[i].turn_id.clone())
+    }
+    e.emit_agents()
+    let current: Map<str, str> = Map.new()
+    for i in 0..snapshot.approvals.len() {
+        let asked = snapshot.approvals[i].clone()
+        current.insert(asked.request_id.clone(), asked.agent_id.clone())
+        let body = try { approval_read_body(asked)? } catch { std.json.Bad { .. } => continue }
+        e.request(Want.ApprovalRead { request_id: asked.request_id.clone() }, Verb.Post, "/v1/agent-approvals/read", body)?
+    }
+    if !snapshot.complete { return }
+    for (request_id, agent_id) in e.approvals.entries() {
+        if !current.contains(request_id) {
+            let _ = e.approvals.remove(request_id)
+            e.emit(obt_model.Event.InputResolved(agent_id.clone(), request_id.clone()))
+        }
+    }
+}
+
+// ---- commands ----
+
+fn Engine.end_relay_session(mut e: Engine) needs { http.Client, std.sys.Clock } {
+    if e.relay.session_id.len() == 0 { return }
+    let .Some(account) = std.mem.replace(mut e.account, .None) else { return }
+    // A session that could not be ended expires on its own.
+    let _ = account.end_session(e.relay.session_id)
+    e.account = .Some(account)
+    e.relay.session_id = ""
+}
+
+fn Engine.forget_server(mut e: Engine) needs { http.Client, std.sys.Clock } {
+    e.disconnect()
+    e.end_relay_session()
+    e.relay = empty_relay()
+    e.agents = []
+    e.have_agents = false
+    e.reads = Map.new()
+    e.busy = Map.new()
+    e.open_agent = ""
+    e.prompts = Map.new()
+    e.approvals = Map.new()
+    for i in 0..e.outbox.len() {
+        let id = e.outbox[i].client_id.clone()
+        e.emit(obt_model.Event.SendFailed(id, "it is unknown whether the message arrived"))
+    }
+    e.outbox = []
+}
+
+/// `body` is missing when the interface passed back a request id that is not JSON.
+fn Engine.answer(mut e: Engine, path: str, body: Option<str>) needs { std.sys.Clock, std.sys.Random } {
+    match body {
+        .Some(text) => e.user_request(Want.Action, Verb.Post, path, text),
+        .None => e.emit(obt_model.Event.Failure("bad request id")),
+    }
+}
+
+/// Returns `false` when the work should end.
+pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match command {
+        .RequestCode(email) => e.request_code(email),
+        .VerifyCode(email, code) => e.verify_code(email, code),
+        .Logout => {
+            if e.account is .Some(account) { account.sign_out() }
+            e.logged_out()
+        },
+        .SelectServer(id) => {
+            if id != e.server { e.forget_server() }
+            e.server = id.clone()
+            e.attempt = 0u32
+            e.emit(obt_model.Event.Connecting(e.server_name()))
+            // Connect on the next turn so that "connecting" reaches the screen first.
+            e.disconnect()
+            e.retry_at_ms = 0
+        },
+        .RefreshAgents => {
+            if e.phase != Phase.Online {
+                if e.server.len() == 0 { e.list_servers() }
+            } else {
+                try {
+                    e.fetch_agents()?
+                    e.flush_team()?
+                } catch { LinkError { why } => e.lost(why) }
+            }
+        },
+        .OpenAgent(agent) => {
+            e.open_agent = agent.clone()
+            if e.phase == Phase.Online {
+                try {
+                    e.fetch_latest()?
+                    e.fetch_queue(agent)?
+                    e.flush_team()?
+                } catch { LinkError { why } => e.lost(why) }
+            }
+        },
+        .LoadOlder(agent, cursor) => {
+            let path = "/v1/agents/${path_part(agent)}/conversation-page?limit=${PAGE_SIZE}&before=${path_part(cursor)}"
+            e.user_request(Want.Page { agent_id: agent.clone(), older: true }, Verb.Get, path, "")
+        },
+        .Send(agent, text, client_id) => {
+            if e.phase != Phase.Online {
+                e.emit(obt_model.Event.SendFailed(client_id.clone(), "not connected to the server"))
+            } else {
+                e.outbox.push(Outgoing { agent_id: agent.clone(), text: text.clone(), client_id: client_id.clone(), since_ms: now_ms() })
+                try {
+                    e.send_now(agent, text, client_id)?
+                    e.flush_team()?
+                } catch { LinkError { why } => e.lost(why) }
+            }
+        },
+        .Interrupt(agent) => {
+            let turn = e.busy.get(agent) ?? ""
+            if turn.len() == 0 {
+                e.emit(obt_model.Event.Failure("this agent has no running turn"))
+            } else {
+                let path = "/v1/agents/${path_part(agent)}/interrupt"
+                e.user_request(Want.Action, Verb.Post, path, one_field("turnId", turn))
+            }
+        },
+        .MarkRead(agent, message_id) => {
+            if e.phase == Phase.Online {
+                e.reads.insert(agent.clone(), 0u64)
+                e.emit_agents()
+                let path = "/v1/agents/${path_part(agent)}/conversation/read"
+                e.user_request(Want.MarkRead, Verb.Post, path, one_field("throughMessageId", message_id))
+            }
+        },
+        .AnswerPrompt(request_id, answers) => {
+            let body: Option<str> = try { Option<str>.Some(answers_body(request_id, answers)?) } catch {
+                std.json.Bad { .. } => Option<str>.None,
+            }
+            e.answer("/v1/prompts/respond", body)
+        },
+        .AnswerApproval(request_id, accept) => {
+            let body: Option<str> = try { Option<str>.Some(approval_body(request_id, accept)?) } catch {
+                std.json.Bad { .. } => Option<str>.None,
+            }
+            e.answer("/v1/approvals/respond", body)
+        },
+        .CancelQueued(agent, delivery) => {
+            let path = "/v1/agents/${path_part(agent)}/queue/cancel"
+            e.user_request(Want.Cancel { agent_id: agent.clone() }, Verb.Post, path, one_field("deliveryId", delivery))
+        },
+        .Reconnect => {
+            e.attempt = 0u32
+            e.disconnect()
+            if e.server.len() > 0 {
+                e.emit(obt_model.Event.Connecting(e.server_name()))
+                e.retry_at_ms = 0
+            } else {
+                e.list_servers()
+            }
+        },
+        .Quit => {
+            e.disconnect()
+            e.end_relay_session()
+            return false
+        },
+    }
+    true
+}
+
+// ---- clock ----
+
+/// The nearest moment (ms) at which something must happen without outside input.
+pub fn Engine.next_deadline(e: Engine) -> u64 {
+    let at = std.num.min<u64>(e.retry_at_ms, e.phase_deadline_ms)
+    at = std.num.min<u64>(at, e.goaway_at_ms)
+    // The list is only fetched when online; counting it earlier would make the loop spin.
+    if e.phase == Phase.Online { at = std.num.min<u64>(at, e.agents_due_ms) }
+    if e.team is .Some(team) { at = std.num.min<u64>(at, team.next_tick()) }
+    for i in 0..e.pending.len() {
+        if !(e.pending[i].want is .Send { .. }) { at = std.num.min<u64>(at, e.pending[i].deadline_ms) }
+    }
+    for i in 0..e.outbox.len() { at = std.num.min<u64>(at, e.outbox[i].since_ms + SEND_GIVE_UP_MS) }
+    at
+}
+
+fn Engine.give_up(mut e: Engine, now: u64) {
+    let expired: Vec<str> = []
+    for i in 0..e.outbox.len() {
+        if now >= e.outbox[i].since_ms + SEND_GIVE_UP_MS { expired.push(e.outbox[i].client_id.clone()) }
+    }
+    for i in 0..expired.len() {
+        let id = expired[i].clone()
+        e.drop_outgoing(id)
+        e.drop_send_request(id)
+        e.emit(obt_model.Event.SendFailed(id, "it is unknown whether the message arrived"))
+    }
+    let late: Vec<str> = []
+    for i in 0..e.pending.len() {
+        // A message has its own, longer deadline above: a slow reply still counts.
+        if !(e.pending[i].want is .Send { .. }) && now >= e.pending[i].deadline_ms { late.push(e.pending[i].id.clone()) }
+    }
+    for i in 0..late.len() {
+        let .Some(want) = e.take_pending(late[i]) else { continue }
+        e.want_failed(want, "the server is not responding")
+    }
+}
+
+/// Stops waiting for the reply to a message that was already reported as failed.
+fn Engine.drop_send_request(mut e: Engine, client_id: str) {
+    let kept: Vec<Pending> = []
+    for i in 0..e.pending.len() {
+        if e.pending[i].want is .Send { client_id: sent } && sent == client_id { continue }
+        kept.push(e.pending[i].clone())
+    }
+    e.pending = kept
+}
+
+pub fn Engine.tick(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let now = now_ms()
+    e.give_up(now)
+    if now >= e.goaway_at_ms {
+        e.goaway_at_ms = NEVER
+        e.disconnect()
+        e.emit(obt_model.Event.Connecting(e.server_name()))
+        e.retry_at_ms = now
+        return
+    }
+    if now >= e.phase_deadline_ms {
+        e.lost("the server did not answer in time")
+        return
+    }
+    if now >= e.retry_at_ms {
+        e.connect()
+        return
+    }
+    try {
+        if e.team is .Some(team) {
+            let copy = team.clone()
+            copy.tick(now)?
+            e.team = .Some(copy.clone())
+            e.flush_team()?
+        }
+        if now >= e.agents_due_ms && e.phase == Phase.Online {
+            e.agents_due_ms = NEVER
+            e.fetch_agents()?
+            e.flush_team()?
+        }
+    } catch {
+        LinkError { why } => e.lost(why),
+    }
+}
+
+/// Events and actions collected since the last call.
+pub fn Engine.take_events(mut e: Engine) -> Vec<obt_model.Event> {
+    std.mem.replace(mut e.events, [])
+}
+
+pub fn Engine.take_actions(mut e: Engine) -> Vec<Action> {
+    std.mem.replace(mut e.actions, [])
+}

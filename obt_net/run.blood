@@ -1,0 +1,224 @@
+namespace obt_net
+
+// Network loop: owns the sockets and waits on them, the command channel and the next deadline
+// at once, so nothing spins while idle.
+
+struct Wires {
+    signal: Option<Socket>
+    relay: Option<Socket>
+}
+
+struct Trouble {
+    why: str
+    wait_ms: u64
+}
+
+fn discard(move held: Option<Socket>) needs { std.sys.Net } {
+    match move held {
+        .Some(socket) => socket.close(),
+        .None => (),
+    }
+}
+
+fn Wires.drop_all(mut w: Wires) needs { std.sys.Net } {
+    discard(std.mem.replace(mut w.signal, Option.None))
+    discard(std.mem.replace(mut w.relay, Option.None))
+}
+
+fn Wires.close(move w: Wires) needs { std.sys.Net } {
+    let Wires { signal, relay } = move w
+    discard(signal)
+    discard(relay)
+}
+
+fn Wires.send(mut w: Wires, action: Action)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { LinkError } {
+    match action {
+        .Drop => w.drop_all(),
+        .DialSignal(url) => {
+            let dialed = Socket.dial(url)?
+            discard(std.mem.replace(mut w.signal, Option.Some(dialed)))
+        },
+        .DialRelay(url) => {
+            let dialed = Socket.dial(url)?
+            discard(std.mem.replace(mut w.relay, Option.Some(dialed)))
+        },
+        .Signal(text) => {
+            match std.mem.replace(mut w.signal, Option.None) {
+                .Some(socket) => {
+                    let sent: Result<(), LinkError> = try { socket.send_text(text)?; .Ok(()) } catch { error => .Err(error) }
+                    discard(std.mem.replace(mut w.signal, Option.Some(socket)))
+                    if sent is .Err(error) { fail LinkError { why: error.why.clone() } }
+                },
+                .None => fail LinkError { why: "no signaling socket" },
+            }
+        },
+        .RelayText(text) => {
+            match std.mem.replace(mut w.relay, Option.None) {
+                .Some(socket) => {
+                    let sent: Result<(), LinkError> = try { socket.send_text(text)?; .Ok(()) } catch { error => .Err(error) }
+                    discard(std.mem.replace(mut w.relay, Option.Some(socket)))
+                    if sent is .Err(error) { fail LinkError { why: error.why.clone() } }
+                },
+                .None => fail LinkError { why: "no relay socket" },
+            }
+        },
+        .RelayBinary(data) => {
+            match std.mem.replace(mut w.relay, Option.None) {
+                .Some(socket) => {
+                    let sent: Result<(), LinkError> = try { socket.send_binary(data.view_of())?; .Ok(()) } catch { error => .Err(error) }
+                    discard(std.mem.replace(mut w.relay, Option.Some(socket)))
+                    if sent is .Err(error) { fail LinkError { why: error.why.clone() } }
+                },
+                .None => fail LinkError { why: "no relay socket" },
+            }
+        },
+    }
+}
+
+/// Close code 1008 is the connection limit: the server wants at least a minute of pause.
+fn closed_trouble(closed: http.WsClosed) -> Trouble {
+    if closed is .Clean(close) && close is .Status { code, .. } && code == http.WS_CLOSE_POLICY_VIOLATION {
+        return Trouble { why: "the server is limiting connections", wait_ms: 60000 }
+    }
+    Trouble { why: "the server closed the connection", wait_ms: 0 }
+}
+
+/// Reads whatever arrived on one socket. Returns the frames and why it broke, if it did.
+fn read_socket(mut held: Option<Socket>, mut frames: Vec<http.WsMessage>) -> Option<Trouble>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(socket) = std.mem.replace(mut held, Option.None) else { return .None }
+    let events: Vec<http.WsEvent> = []
+    let trouble: Option<Trouble> = .None
+    try { socket.receive(mut events)? } catch {
+        LinkError { why } => trouble = .Some(Trouble { why, wait_ms: 0 }),
+    }
+    for i in 0..events.len() {
+        match events[i] {
+            .Message(message) => frames.push(message.clone()),
+            .Closed(closed) => trouble = .Some(closed_trouble(closed)),
+            _ => (),
+        }
+    }
+    discard(std.mem.replace(mut held, Option.Some(socket)))
+    trouble
+}
+
+fn publish(mut engine: Engine, events: std.sync.Channel<obt_model.Event>, waker: terminal.Waker)
+    needs { terminal.TermWakeSys } {
+    let ready = engine.take_events()
+    for i in 0..ready.len() {
+        // A closed channel means the interface is gone.
+        let _ = events.send(ready[i].clone())
+        let _ = waker.wake()
+    }
+}
+
+/// Carries out engine actions until there are no new ones.
+fn perform(mut engine: Engine, mut wires: Wires, events: std.sync.Channel<obt_model.Event>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys } {
+    loop {
+        // "Connecting" and other events must leave before the blocking socket dial.
+        publish(mut engine, events, waker)
+        let actions = engine.take_actions()
+        if actions.len() == 0 { return }
+        for i in 0..actions.len() {
+            let failed: Option<str> = try {
+                wires.send(actions[i])?
+                Option.None
+            } catch { LinkError { why } => Option.Some(why) }
+            if failed is .Some(why) {
+                engine.socket_failed(why, 0)
+                break
+            }
+        }
+    }
+}
+
+/// Waits for data, a command or the deadline. `false`: cancelled or unable to wait.
+fn wait(mut slot: std.sync.IoSlot, wires: Wires, commands: std.sync.WaitSource, deadline_ms: u64) -> bool
+    needs { std.sys.Poll } {
+    let sources: Vec<std.sync.WaitSource> = [commands]
+    let sockets: Vec<std.sync.WaitSource> = []
+    let ok = true
+    try {
+        if wires.signal is .Some(socket) {
+            sockets.push(slot.io(socket.fd(), std.sys.Interest.of(.Readable))?)
+        }
+        if wires.relay is .Some(socket) {
+            sockets.push(slot.io(socket.fd(), std.sys.Interest.of(.Readable))?)
+        }
+        for i in 0..sockets.len() { sources.push(sockets[i]) }
+        let deadline = std.num.min<u64>(deadline_ms, std.u64.MAX / 1000000) * 1000000
+        let _ = std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline))?
+    } catch {
+        std.sys.IoError { .. } => ok = false,
+        std.tasks.Cancelled {} => ok = false,
+    }
+    for i in 0..sockets.len() {
+        try { let _ = slot.remove(sockets[i])? } catch { std.sys.IoError { .. } => ok = false }
+    }
+    ok
+}
+
+/// Network entry point: reads commands, writes events and wakes the interface after each one.
+/// Returns after `Command.Quit` or when the command channel closes.
+pub fn run(
+    commands: std.sync.Channel<obt_model.Command>,
+    events: std.sync.Channel<obt_model.Event>,
+    waker: terminal.Waker,
+    config_dir: str,
+)
+    needs {
+        http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, terminal.TermWakeSys,
+    } {
+    let slot = std.sync.IoSlot.new()
+    let inbox = commands.with_receiver(|receiver| slot.chan(receiver))
+    let engine = Engine.new(config_dir)
+    let wires = Wires { signal: Option.None, relay: Option.None }
+    engine.start()
+    let running = true
+    while running {
+        perform(mut engine, mut wires, events, waker)
+        if !wait(mut slot, wires, inbox.source(), engine.next_deadline()) { break }
+        loop {
+            match slot.chan_recv(inbox) {
+                .Ok(command) => {
+                    running = engine.command(command)
+                    perform(mut engine, mut wires, events, waker)
+                },
+                .Err(reason) => {
+                    if reason == std.sync.TryRecvError.Closed { running = false }
+                    break
+                },
+            }
+            if !running { break }
+        }
+        if !running { break }
+        let frames: Vec<http.WsMessage> = []
+        let signal_trouble = read_socket(mut wires.signal, mut frames)
+        for i in 0..frames.len() {
+            if frames[i] is .Text(text) { engine.signal_text(text) }
+        }
+        perform(mut engine, mut wires, events, waker)
+        frames.clear()
+        let relay_trouble = read_socket(mut wires.relay, mut frames)
+        for i in 0..frames.len() {
+            match frames[i] {
+                .Text(text) => engine.relay_text(text),
+                .Binary(data) => engine.relay_binary(data.view_of()),
+            }
+        }
+        // Frames first, then the failure: a reason carried by the last frame matters more.
+        if relay_trouble is .Some(trouble) { engine.socket_failed(trouble.why, trouble.wait_ms) }
+        if signal_trouble is .Some(trouble) { engine.socket_failed(trouble.why, trouble.wait_ms) }
+        engine.tick()
+    }
+    perform(mut engine, mut wires, events, waker)
+    wires.close()
+    let _ = slot.remove_chan(move inbox)
+    // Nothing left to do if the queue refuses to close: the process is leaving.
+    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+}

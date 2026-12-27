@@ -1,0 +1,213 @@
+namespace obt_ui
+
+// Text to finished terminal lines: cleaning and wrapping.
+
+/// Colour role. The theme picks the colour at draw time, so cached lines do not depend on it.
+@derive(Copy, Eq)
+pub enum Ink { Plain, Dim, Title, Accent, Link, Code, Ok, Warn, Danger }
+
+@derive(Copy)
+pub struct St {
+    pub ink: Ink = .Plain
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub reverse: bool = false
+}
+
+pub struct Span {
+    pub text: str
+    pub st: St
+}
+
+pub struct Line {
+    pub spans: Vec<Span>
+}
+
+pub fn span(text: str, st: St) -> Span {
+    Span { text: text.clone(), st }
+}
+
+pub fn blank() -> Line {
+    Line { spans: [] }
+}
+
+pub fn line(text: str, st: St) -> Line {
+    Line { spans: [span(text, st)] }
+}
+
+pub fn Line.add(mut l: Line, text: str, st: St) {
+    if !text.is_empty() { l.spans.push(span(text, st)) }
+}
+
+pub fn Line.plain(l: Line) -> str {
+    let out = ""
+    for s in l.spans { out.push(s.text) }
+    out
+}
+
+pub fn Line.cols(l: Line, wm: ui.tokens.WidthMethod) -> u64 {
+    let n: u64 = 0
+    for s in l.spans { n += ui.tokens.str_width_with(s.text, wm) }
+    n
+}
+
+/// Network text without ANSI sequences and control characters. Newlines stay.
+pub fn clean(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let wide = s.replace("\t", "    ")
+    let out = std.bytes.Bytes.with_capacity(wide.len())
+    terminal.push_sanitized(mut out, wide, true)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Like `clean`, but for a single line.
+pub fn clean_line(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// For the command in an approval: removes nothing, shows control characters as `\x1b`.
+/// Stripping a whole sequence would hide part of what the user is allowing.
+pub fn reveal(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        if c == '\n' {
+            out.push("\n")
+        } else if c == '\t' {
+            out.push("    ")
+        } else if terminal.is_term_hazard(c) {
+            if c < 256 {
+                out.push("\\x")
+                out.push(hex(c / 16))
+                out.push(hex(c % 16))
+            } else {
+                out.push("\\u{")
+                out.push(hex((c / 4096) % 16))
+                out.push(hex((c / 256) % 16))
+                out.push(hex((c / 16) % 16))
+                out.push(hex(c % 16))
+                out.push("}")
+            }
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+priv fn hex(d: u32) -> str {
+    let digits = "0123456789abcdef"
+    let at = d.to_u64()
+    digits[at..at + 1].clone()
+}
+
+@derive(Copy)
+priv struct Mark {
+    priv end: u64
+    priv st: St
+}
+
+/// A paragraph before wrapping: the text and the styles of its pieces.
+pub struct Flow {
+    priv text: str
+    priv marks: Vec<Mark>
+}
+
+pub fn Flow.new() -> Flow {
+    Flow { text: "", marks: [] }
+}
+
+pub fn Flow.of(text: str, st: St) -> Flow {
+    let f = Flow.new()
+    f.add(text, st)
+    f
+}
+
+pub fn Flow.add(mut f: Flow, text: str, st: St) {
+    if text.is_empty() { return }
+    f.text.push(text)
+    f.marks.push(Mark { end: f.text.len(), st })
+}
+
+priv fn spans_between(f: Flow, from: u64, to: u64, mut out: Vec<Span>) {
+    let start: u64 = 0
+    for i in 0..f.marks.len() {
+        let end = f.marks[i].end
+        let lo = if from > start { from } else { start }
+        let hi = if to < end { to } else { end }
+        if lo < hi {
+            out.push(Span { text: f.text[lo..hi].clone(), st: f.marks[i].st })
+        }
+        start = end
+    }
+}
+
+/// Word wrap. `first` and `rest` prefix the first and later lines and are equally wide.
+pub fn wrap(mut out: Vec<Line>, f: Flow, width: u64, wm: ui.tokens.WidthMethod, first: Vec<Span>, rest: Vec<Span>) {
+    let prefix_cols = Line { spans: first.clone() }.cols(wm)
+    let room = if width > prefix_cols + 1 { width - prefix_cols } else { 2 }
+    let n = f.text.len()
+    let at: u64 = 0
+    let head = true
+    loop {
+        let nl = f.text.find_from("\n", at) ?? n
+        let pos = at
+        loop {
+            let br = ui.tokens.wrap_break_with(f.text, pos, nl, room, wm)
+            let l = Line { spans: if head { first.clone() } else { rest.clone() } }
+            spans_between(f, pos, br.end, mut l.spans)
+            out.push(move l)
+            head = false
+            if br.next >= nl || br.next <= pos { break }
+            pos = br.next
+        }
+        if nl >= n { break }
+        at = nl + 1
+    }
+}
+
+/// Byte ranges of the lines, broken at characters (code and commands keep their spaces).
+pub fn hard_ranges(text: str, width: u64, wm: ui.tokens.WidthMethod) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let start: u64 = 0
+    let pos: u64 = 0
+    let cols: u64 = 0
+    while pos < n {
+        if text.byte(pos) == '\n' {
+            out.push((start, pos))
+            pos += 1
+            start = pos
+            cols = 0
+            continue
+        }
+        let next = std.text.next_grapheme(text, pos)
+        let w = ui.tokens.cluster_width_with(text, pos, next, wm)
+        if cols + w > width && pos > start {
+            out.push((start, pos))
+            start = pos
+            cols = 0
+        }
+        cols += w
+        pos = next
+    }
+    out.push((start, n))
+    out
+}
+
+pub fn hard_wrap(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.tokens.WidthMethod, prefix: Vec<Span>) {
+    let prefix_cols = Line { spans: prefix.clone() }.cols(wm)
+    let room = if width > prefix_cols + 1 { width - prefix_cols } else { 2 }
+    let ranges = hard_ranges(text, room, wm)
+    for r in ranges {
+        let (a, b) = r
+        let l = Line { spans: prefix.clone() }
+        if a < b { l.spans.push(Span { text: text[a..b].clone(), st }) }
+        out.push(move l)
+    }
+}
