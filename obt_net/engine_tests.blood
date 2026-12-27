@@ -7,6 +7,11 @@ const TEST_DIR: str = "/cfg/obt"
 const TEST_HOST: str = "host-1"
 const TEST_HOST_SEED: u8 = 21u8
 const TEST_RELAY_SECRET: u8 = 22u8
+/// What the account service answers for a session that is over.
+const REJECTED: str = r#"{"error":{"code":"unauthorized","message":"The session is invalid."}}"#
+const LIMITED: str = r#"{"error":{"code":"rate_limited","message":"slow down"}}"#
+const BROKEN: str = r#"{"error":{"code":"internal","message":"oops"}}"#
+const PORTAL: str = "<html>sign in to this network</html>"
 const AGENTS_REPLY: str = r#"[{"id":"a1","name":"Alpha"},{"id":"a2","name":"Beta"}]"#
 
 /// What the host side holds, and what it has seen and answered.
@@ -20,6 +25,7 @@ priv struct FakeHost {
     ids: Vec<str>
     /// Requests whose path contains this get no reply.
     muted: str
+    /// Empty: the host has no prompt list route.
     prompts: str
     /// Event sent when the client asks for a runtime snapshot; empty: none.
     snapshot: str
@@ -63,6 +69,8 @@ priv fn service() -> http.ClientStubConfig {
         route(http.Method.Get, "/v2/remote/hosts/", 200u16, hosts_body()),
         route(http.Method.Post, "/v2/remote/sessions/", 200u16, "{\"sessionId\":\"session-1\",\"sessionTicket\":${ticket}}"),
         route(http.Method.Post, "/v2/remote/sessions/session-1/ticket", 200u16, ticket),
+        route(http.Method.Post, "/v2/remote/sessions/session-1/end", 200u16, "{}"),
+        route(http.Method.Post, "/v1/auth/logout", 200u16, "{}"),
     ]
     http.ClientStubConfig { routes }
 }
@@ -93,6 +101,9 @@ priv fn payload_body(json: str) -> str fails { LinkError } {
 priv fn reply_for(h: FakeHost, path: str) -> str {
     if path.contains("/v1/compatibility") { return r#"{"protocol":{"minimum":9,"maximum":9}}"# }
     if path.contains("/conversation-reads") { return "{}" }
+    if path.contains("&before=") {
+        return r#"{"agentId":"a1","revision":1,"messages":[{"id":"m0","author":"user","text":"earlier"}]}"#
+    }
     if path.contains("/conversation-page") { return r#"{"agentId":"a1","revision":1,"messages":[]}"# }
     if path.contains("/queue") { return r#"{"deliveries":[]}"# }
     if path.contains("/v1/agent-prompts/list") { return h.prompts.clone() }
@@ -151,6 +162,10 @@ priv fn host_message(mut e: Engine, mut h: FakeHost, channel: u8, text: str) fai
         h.bodies.push(payload_body(text)?)
         h.ids.push(id.clone())
         if h.muted.len() > 0 && path.contains(h.muted) { return }
+        if h.prompts.len() == 0 && path.contains("/v1/agent-prompts/list") {
+            host_send(mut h, CHANNEL_RPC, "{\"version\":2,\"type\":\"response\",\"requestId\":\"${id}\",\"result\":{\"status\":404,\"body\":{}}}")?
+            return
+        }
         respond(mut h, id, reply_for(h, path))?
     }
 }
@@ -171,11 +186,16 @@ priv fn note(mut h: FakeHost, event: obt_model.Event) {
         .Online(_) => "Online",
         .Offline(_, seconds) => "Offline ${seconds}",
         .Agents(list) => "Agents ${list.len()}",
-        .PageLoaded(page) => "PageLoaded ${page.agent_id}",
+        .PageLoaded(page) => if page.older { "OlderPage ${page.agent_id} ${page.messages.len()}" } else { "PageLoaded ${page.agent_id}" },
         .TextDelta(delta) => "TextDelta ${delta.agent_id}",
+        .OlderFailed(agent, why) => "OlderFailed ${agent} ${why}",
         .TurnStarted(agent, _) => "TurnStarted ${agent}",
-        .TurnProgress(agent, _) => "TurnProgress ${agent}",
-        .TurnSteps(agent, _) => "TurnSteps ${agent}",
+        .TurnProgress(agent, what) => "TurnProgress ${agent} ${what}",
+        .TurnSteps(agent, steps) => {
+            let lines: Vec<str> = []
+            for i in 0..steps.len() { lines.push(steps[i].detail.clone()) }
+            "TurnSteps ${agent} ${std.text.join(lines, "|")}"
+        },
         .TurnCompleted(agent, _) => "TurnCompleted ${agent}",
         .PromptAsked(prompt) => "PromptAsked ${prompt.request_id}",
         .ApprovalAsked(approval) => "ApprovalAsked ${approval.request_id}",
@@ -305,6 +325,22 @@ priv fn count_containing(lines: Vec<str>, part: str) -> u64 {
         if lines[i].contains(part) { n += 1 }
     }
     n
+}
+
+/// Body of the only request with this "METHOD path".
+priv fn body_of(h: FakeHost, request: str) -> str {
+    for i in 0..h.requests.len() {
+        if h.requests[i] == request { return h.bodies[i].clone() }
+    }
+    "<no such request>"
+}
+
+/// URLs of the HTTP calls to the account service.
+priv fn account_calls() -> Vec<str> needs { http.ClientStubCtrl } {
+    let calls = http.ClientStubCtrl.requests()
+    let out: Vec<str> = []
+    for i in 0..calls.len() { out.push(calls[i].url.clone()) }
+    out
 }
 
 priv fn forget_seen(mut h: FakeHost) {
@@ -463,7 +499,8 @@ test "an expired account session signs out and stops retrying" {
         http.ClientStubCtrl.clear_routes()
         let expired = r#"{"error":{"code":"access_token_expired","message":"expired"}}"#
         http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, expired)
-        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, r#"{"error":{"code":"session_expired","message":"expired"}}"#)
+        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
         e.socket_failed("the connection broke", 0)
         pump(mut e, mut h)?
         let _ = retry(mut e, mut h)?
@@ -477,7 +514,9 @@ test "an expired account session signs out and stops retrying" {
 test "a session that has expired before start signs out" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, r#"{"error":{"code":"session_expired","message":"expired"}}"#)
+        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
         saved_session()?
         let h = fake_host()
         let e = Engine.new(TEST_DIR)
@@ -622,5 +661,309 @@ test "an event before the version check does not make the loop spin" {
         host_event(mut e, mut h, r#"{"type":"agents-changed"}"#)?
         pass(mut e, mut h, 1000)?
         assert e.next_deadline() > now_ms()
+    }
+}
+
+test "an answer to a question is sent with the raw request id" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        let answers: Vec<obt_model.Answer> = [obt_model.Answer { question_id: "q1", values: ["Yes", "No"] }]
+        command(mut e, mut h, obt_model.Command.AnswerPrompt("41", answers))?
+        assert body_of(h, "POST /v1/prompts/respond") == r#"{"requestId":41,"answers":{"q1":["Yes","No"]}}"#
+        host_event(mut e, mut h, r#"{"type":"agent-input-resolved","agentId":"a1","requestId":41}"#)?
+        assert count(h.events, "InputResolved 41") == 1 && count_containing(h.events, "Failure") == 0
+    }
+}
+
+test "an approval is accepted or declined" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.AnswerApproval("\"p-7\"", true))?
+        assert body_of(h, "POST /v1/approvals/respond") == r#"{"requestId":"p-7","decision":"accept"}"#
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.AnswerApproval("7", false))?
+        assert body_of(h, "POST /v1/approvals/respond") == r#"{"requestId":7,"decision":"decline"}"#
+    }
+}
+
+test "only a running turn can be interrupted" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.Interrupt("a1"))?
+        assert h.requests.len() == 0 && count_containing(h.events, "Failure") == 1
+        host_event(mut e, mut h, r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#)?
+        command(mut e, mut h, obt_model.Command.Interrupt("a1"))?
+        assert body_of(h, "POST /v1/agents/a1/interrupt") == r#"{"turnId":"t1"}"#
+    }
+}
+
+test "a queued message is cancelled and the queue read again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.CancelQueued("a1", "d1"))?
+        assert body_of(h, "POST /v1/agents/a1/queue/cancel") == r#"{"deliveryId":"d1"}"#
+        assert count(h.requests, "GET /v1/agents/a1/queue") == 1 && count(h.events, "Queue a1") == 1
+    }
+}
+
+test "older messages are loaded from the cursor" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c 1&x"))?
+        assert count(h.requests, "GET /v1/agents/a1/conversation-page?limit=50&before=c%201%26x") == 1
+        assert count(h.events, "OlderPage a1 1") == 1 && count(h.events, "PageLoaded a1") == 0
+    }
+}
+
+test "a failed older page is reported for its agent and asked for again only on request" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        h.muted = "&before="
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c1"))?
+        let id = ""
+        for i in 0..h.requests.len() {
+            if h.requests[i].contains("&before=") { id = h.ids[i].clone() }
+        }
+        respond(mut h, id, r#"{"agentId":5}"#)?
+        pump(mut e, mut h)?
+        assert count(h.events, "OlderFailed a1 unreadable server reply") == 1
+        assert count_containing(h.events, "Failure") == 0
+        assert count_containing(h.requests, "&before=") == 1
+
+        command(mut e, mut h, obt_model.Command.LoadOlder("a1", "c1"))?
+        assert count_containing(h.requests, "&before=") == 2
+        pass(mut e, mut h, 130000)?
+        assert count(h.events, "OlderFailed a1 the server is not responding") == 1
+    }
+}
+
+test "logout ends the relay session, signs out and forgets the server" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        http.ClientStubCtrl.clear_requests()
+        forget_seen(mut h)
+        command(mut e, mut h, obt_model.Command.Logout)?
+        let calls = account_calls()
+        assert count_containing(calls, "/v2/remote/sessions/session-1/end") == 1
+        assert count_containing(calls, "/v1/auth/logout") == 1
+        assert count(h.events, "LoggedOut") == 1
+        assert load(TEST_DIR, "session") is .None
+        assert e.phase == Phase.Idle && e.next_deadline() == NEVER
+    }
+}
+
+test "go-away reconnects before the server leaves, without an error" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/messages"
+        command(mut e, mut h, obt_model.Command.Send("a1", "hello", "client-1"))?
+        h.muted = ""
+        forget_seen(mut h)
+        e.signal_text(r#"{"type":"go-away","withinMs":10000}"#)
+        pass(mut e, mut h, 4999)?
+        assert count(h.events, "Connecting") == 0 && e.phase == Phase.Online
+        pass(mut e, mut h, 1)?
+        pass(mut e, mut h, 0)?
+        assert count(h.events, "Connecting") == 1 && count(h.events, "Online") == 1
+        assert count_containing(h.events, "Offline") == 0 && e.phase == Phase.Online
+        assert count_containing(h.bodies, "\"clientMessageId\":\"client-1\"") == 1 && count(h.events, "Sent client-1") == 1
+    }
+}
+
+test "after sessions-ended a new relay session is created" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        http.ClientStubCtrl.clear_requests()
+        forget_seen(mut h)
+        e.signal_text(r#"{"type":"sessions-ended"}"#)
+        pump(mut e, mut h)?
+        assert count_containing(h.events, "Offline") == 1 && e.phase == Phase.Idle
+        let _ = retry(mut e, mut h)?
+        let calls = account_calls()
+        assert count(calls, "https://api.openbot.run/v2/remote/sessions/") == 1
+        assert count_containing(calls, "/v2/remote/sessions/session-1/ticket") == 0
+        assert e.phase == Phase.Online
+    }
+}
+
+/// Replies to the host list and to the session check; status 0 means no answer at all.
+priv struct Outage {
+    hosts_status: u16
+    hosts_body: str
+    me_status: u16
+    me_body: str
+}
+
+test "trouble with the service never drops the saved session" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let cases: Vec<Outage> = [
+            Outage { hosts_status: 0u16, hosts_body: "", me_status: 0u16, me_body: "" },
+            Outage { hosts_status: 500u16, hosts_body: BROKEN, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 429u16, hosts_body: LIMITED, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 403u16, hosts_body: REJECTED, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 200u16, hosts_body: PORTAL, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 0u16, me_body: "" },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 500u16, me_body: BROKEN },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 429u16, me_body: LIMITED },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 401u16, me_body: PORTAL },
+            Outage { hosts_status: 401u16, hosts_body: PORTAL, me_status: 200u16, me_body: "{}" },
+        ]
+        for i in 0..cases.len() {
+            http.ClientStubCtrl.clear_routes()
+            if cases[i].hosts_status > 0u16 {
+                http.ClientStubCtrl.on_get("/v2/remote/hosts/", cases[i].hosts_status, cases[i].hosts_body)
+            }
+            if cases[i].me_status > 0u16 { http.ClientStubCtrl.on_get("/v1/me", cases[i].me_status, cases[i].me_body) }
+            saved_session()?
+            let h = fake_host()
+            let e = Engine.new(TEST_DIR)
+            e.start()
+            pump(mut e, mut h)?
+            assert count(h.events, "LoggedOut") == 0 && count_containing(h.events, "Offline") == 1
+            assert load(TEST_DIR, "session") is .Some(_)
+            assert e.next_deadline() != NEVER
+        }
+    }
+}
+
+test "a refusal for a new relay session alone does not sign out" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 200u16, hosts_body())
+        http.ClientStubCtrl.on_post("/v2/remote/sessions/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 200u16, "{}")
+        saved_session()?
+        let h = fake_host()
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST))?
+        pass(mut e, mut h, 0)?
+        assert count(h.events, "LoggedOut") == 0 && count_containing(h.events, "Offline") == 1
+        assert load(TEST_DIR, "session") is .Some(_)
+        // The same refusal, confirmed by the service, does sign out.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 200u16, hosts_body())
+        http.ClientStubCtrl.on_post("/v2/remote/sessions/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
+        let _ = retry(mut e, mut h)?
+        assert count(h.events, "LoggedOut") == 1 && load(TEST_DIR, "session") is .None
+    }
+}
+
+test "a rejected session leaves a pending code and a newer sign-in alone" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
+        saved_session()?
+        save(TEST_DIR, "challenge", r#"{"email":"user@example.com","challengeId":"c1"}"#)?
+        let h = fake_host()
+        let e = Engine.new(TEST_DIR)
+        e.start()
+        pump(mut e, mut h)?
+        assert count(h.events, "LoggedOut") == 1
+        assert load(TEST_DIR, "session") is .None && load(TEST_DIR, "challenge") is .Some(_)
+
+        // Another process signs in while this one still holds the old token.
+        let old = Account.from_token(TEST_DIR, "user@example.com", "old-token")
+        saved_session()?
+        old.forget_rejected()
+        assert load(TEST_DIR, "session") is .Some(_)
+    }
+}
+
+priv fn last_steps(h: FakeHost) -> str {
+    let out = ""
+    for i in 0..h.events.len() {
+        if h.events[i].starts_with("TurnSteps ") { out = h.events[i].clone() }
+    }
+    out
+}
+
+test "progress events build the turn's step list and running calls fill the gaps" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"sleep 20","callId":"c2"}"#)?
+        assert last_steps(h) == "TurnSteps a1 sleep 20"
+        assert h.events[h.events.len() - 1] == "TurnProgress a1 sleep 20"
+
+        // The snapshot adds a call that started earlier, before the one already listed.
+        host_event(mut e, mut h, r#"{"type":"running-turn-steps","agentId":"a1","turnId":"t1","steps":[{"callId":"c1","detail":"ls"},{"callId":"c2","detail":"sleep 20"}]}"#)?
+        assert last_steps(h) == "TurnSteps a1 ls|sleep 20"
+
+        // The same call again changes its line; a repeated line without a call adds nothing.
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"sleep 20 s","callId":"c2"}"#)?
+        assert last_steps(h) == "TurnSteps a1 ls|sleep 20 s"
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"Reviewing"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"Reviewing"}"#)?
+        assert last_steps(h) == "TurnSteps a1 ls|sleep 20 s|Reviewing"
+
+        // A page read during the turn is followed by its steps.
+        h.muted = "/conversation-page"
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        let id = ""
+        for i in 0..h.requests.len() {
+            if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
+        }
+        h.events = []
+        respond(mut h, id, r#"{"agentId":"a1","activeTurnId":"t1","revision":1,"messages":[]}"#)?
+        pump(mut e, mut h)?
+        assert h.events[0] == "PageLoaded a1" && h.events[1] == "TurnSteps a1 ls|sleep 20 s|Reviewing"
+
+        // A finished turn leaves nothing behind.
+        host_event(mut e, mut h, r#"{"type":"turn-completed","agentId":"a1","turnId":"t1","status":"completed"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"after"}"#)?
+        assert last_steps(h) == "TurnSteps a1 after"
+    }
+}
+
+test "an unreadable page reply does not block the conversation" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        h.muted = "/conversation-page"
+        command(mut e, mut h, obt_model.Command.OpenAgent("a1"))?
+        let id = ""
+        for i in 0..h.requests.len() {
+            if h.requests[i].contains("/conversation-page") { id = h.ids[i].clone() }
+        }
+        h.muted = ""
+        forget_seen(mut h)
+        respond(mut h, id, r#"{"agentId":5}"#)?
+        pump(mut e, mut h)?
+        assert count(h.events, "Failure unreadable server reply") == 1
+        // No retry on its own, or a host that keeps failing would be asked in a loop.
+        assert count_containing(h.requests, "/conversation-page") == 0
+        host_event(mut e, mut h, r#"{"type":"conversation-invalidated","agentId":"a1"}"#)?
+        assert count_containing(h.requests, "/conversation-page") == 1
+        assert count(h.events, "PageLoaded a1") == 1
+    }
+}
+
+test "a host without the prompt list connects without an error" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.prompts = ""
+        let e = connected(mut h)?
+        assert count_containing(h.requests, "/v1/agent-prompts/list") == 1
+        assert count_containing(h.events, "Failure") == 0 && e.phase == Phase.Online
     }
 }

@@ -274,8 +274,8 @@ priv fn md_event(mut s: Inl, ev: md.Inline) {
         .EndImage => inl_text(mut s, "]", St { ink: .Dim }),
         .Break { kind } => {
             match kind {
-                .Soft => inl_text(mut s, " ", inl_style(s)),
-                .Hard => { s.flow.add("\n", St {}) },
+                // Chat text keeps its line breaks, as in the other OpenBot clients.
+                .Soft | .Hard => { s.flow.add("\n", St {}) },
             }
         },
     }

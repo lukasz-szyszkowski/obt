@@ -48,6 +48,8 @@ pub struct Page {
     pub older_cursor: str
     // true: older messages to prepend. false: replaces the latest part of the conversation.
     pub older: bool
+    /// How long the active turn had run when the page was read; 0 when unknown.
+    pub turn_age_ms: u64
 }
 
 pub struct Delta {
@@ -122,6 +124,8 @@ pub enum Event {
     Offline(str, u64)
     Agents(Vec<Agent>)
     PageLoaded(Page)
+    // agent_id, reason. An older page did not arrive; it may be asked for again.
+    OlderFailed(str, str)
     TextDelta(Delta)
     TurnStarted(str, str)
     // agent_id, step description
@@ -168,7 +172,7 @@ pub enum Command {
 }
 
 test "the shared types carry a page and a command" {
-    let page = Page { agent_id: "a", active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false }
+    let page = Page { agent_id: "a", active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false, turn_age_ms: 0 }
     let ev = Event.PageLoaded(move page)
     assert ev is .PageLoaded(p) && p.revision == 1
     assert Command.Send("a", "hello", "c1") is .Send(_, text, _) && text == "hello"

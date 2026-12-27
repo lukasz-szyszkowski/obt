@@ -33,8 +33,10 @@ pub enum Change {
     Text(obt_model.Delta)
     Started(Turn)
     Completed { turn: Turn, status: str }
-    Progress { agent_id: str, detail: str }
-    Steps { agent_id: str, steps: Vec<obt_model.Step> }
+    /// `shown` is the status line, `step` the line to add to the turn's list.
+    Progress { agent_id: str, turn_id: str, shown: str, step: obt_model.Step }
+    /// The tool calls still running, sent when the client catches up.
+    Steps { agent_id: str, turn_id: str, steps: Vec<obt_model.Step> }
     Asked(obt_model.Prompt)
     Approve(obt_model.Approval)
     Resolved(Ref)
@@ -166,11 +168,26 @@ pub fn decode_message(c: std.json.Cursor, names: Map<str, str>) -> obt_model.Mes
     }
 }
 
-pub fn decode_page(body: str, older: bool, names: Map<str, str>) -> obt_model.Page fails { std.json.Bad, LinkError } {
+/// Time since a host timestamp; 0 when unreadable or ahead of this machine's clock.
+fn age_of(at: str, now_unix_ms: i64) -> u64 {
+    try {
+        let age = now_unix_ms - std.time.parse_rfc3339(at)?.ns / 1000000
+        if age > 0 { age.to_u64() } else { 0u64 }
+    } catch { std.Malformed { .. } => 0u64 }
+}
+
+pub fn decode_page(body: str, older: bool, names: Map<str, str>, now_unix_ms: i64) -> obt_model.Page
+    fails { std.json.Bad, LinkError } {
     let c = std.json.Cursor.new(body)
+    let active_turn_id = text_or(c, "activeTurnId")?
+    let turn_age_ms: u64 = 0
     let messages: Vec<obt_model.Message> = []
     for item_json in items(c, "messages")? {
         let item = std.json.Cursor.new(item_json)
+        // Only the message that started a turn carries its start time.
+        if turn_age_ms == 0 && !active_turn_id.is_empty() && text_or(item, "turnId")? == active_turn_id {
+            turn_age_ms = age_of(text_or(item, "turnStartedAt")?, now_unix_ms)
+        }
         messages.push(decode_message(item, names)?)
     }
     let older_cursor = ""
@@ -179,11 +196,12 @@ pub fn decode_page(body: str, older: bool, names: Map<str, str>) -> obt_model.Pa
     }
     obt_model.Page {
         agent_id: agent_id_of(c)?,
-        active_turn_id: text_or(c, "activeTurnId")?,
+        active_turn_id,
         revision: c.u64_or("revision", 0)?,
         messages,
         older_cursor,
         older,
+        turn_age_ms,
     }
 }
 
@@ -259,6 +277,24 @@ fn decode_steps(c: std.json.Cursor) -> Vec<obt_model.Step> fails { std.json.Bad,
     out
 }
 
+/// With several calls open the host describes them together in `openCalls`.
+fn decode_progress(c: std.json.Cursor) -> Change fails { std.json.Bad } {
+    let detail = text_or(c, "detail")?
+    let shown = detail.clone()
+    if c.opt_field("openCalls")? is .Some(open) {
+        if open.kind()? is .Object {
+            let count = open.u64_or("count", 0)?
+            shown = if count > 1 { "$count steps running" } else { text_or(open, "detail")? }
+        }
+    }
+    Change.Progress {
+        agent_id: agent_id_of(c)?,
+        turn_id: text_or(c, "turnId")?,
+        shown,
+        step: obt_model.Step { call_id: text_or(c, "callId")?, detail, error: text_or(c, "error")? },
+    }
+}
+
 fn turn_of(c: std.json.Cursor) -> Turn fails { std.json.Bad } {
     Turn { agent_id: agent_id_of(c)?, turn_id: text_or(c, "turnId")? }
 }
@@ -281,11 +317,9 @@ pub fn decode_event(payload: str) -> Change fails { std.json.Bad, LinkError } {
     if kind == "turn-completed" {
         return Change.Completed { turn: turn_of(c)?, status: text_or(c, "status")? }
     }
-    if kind == "turn-progress" {
-        return Change.Progress { agent_id: agent_id_of(c)?, detail: text_or(c, "detail")? }
-    }
+    if kind == "turn-progress" { return decode_progress(c)? }
     if kind == "running-turn-steps" {
-        return Change.Steps { agent_id: agent_id_of(c)?, steps: decode_steps(c)? }
+        return Change.Steps { agent_id: agent_id_of(c)?, turn_id: text_or(c, "turnId")?, steps: decode_steps(c)? }
     }
     if kind == "prompt" { return Change.Asked(decode_prompt(c)?) }
     if kind == "approval" { return Change.Approve(decode_approval(c.field("approval")?)?) }

@@ -10,7 +10,7 @@ pub fn App.draw<Msg>(mut app: App, mut v: tui.View<Msg>) {
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
     app.wm = v.width_method
-    app.panel_overflow = false
+    app.panel_step = 0
     let lines: Vec<Line> = match app.screen {
         .Start => app.start_screen(cols),
         .Email | .Code => app.login_screen(cols),
@@ -401,7 +401,12 @@ priv fn App.permit_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line
     let max_from = if body.len() > inner { body.len() - inner } else { 0 }
     if app.chats[c].panel_scroll > max_from { app.chats[c].panel_scroll = max_from }
     let from = app.chats[c].panel_scroll
-    app.panel_overflow = max_from > 0
+    // Never step over lines a small panel has not shown.
+    if max_from > 0 { app.panel_step = if inner >= 3 { 3 } else { 1 } }
+    if app.chats[c].asks[0].request_id != app.shown_ask {
+        app.shown_ask = app.chats[c].asks[0].request_id.clone()
+        app.shown_ms = app.now_ms
+    }
     let foot = line("  Ctrl+Y allow   Ctrl+N deny", St { bold: true })
     if max_from > 0 {
         let left = max_from - from
@@ -469,7 +474,7 @@ priv fn App.query_rows(mut app: App, c: u64, width: u64, room: u64) -> Vec<Line>
 
 priv fn App.activity_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     if app.chats[c].since_ms == 0 { app.chats[c].since_ms = app.now_ms }
-    let seconds = if app.now_ms > app.chats[c].since_ms { (app.now_ms - app.chats[c].since_ms) / 1000 } else { 0 }
+    let seconds = (app.now_ms.saturating_sub(app.chats[c].since_ms) + app.chats[c].before_ms) / 1000
     let time = if seconds < 60 { "$seconds s" } else { "${seconds / 60} min ${seconds % 60} s" }
     let online = app.link == .Online
     let mark = if online { tui.kit.spinner_glyph(app.now_ms / 250) } else { "·" }
@@ -483,7 +488,8 @@ priv fn App.activity_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     let n = app.chats[c].steps.len()
     let what = app.chats[c].progress.clone()
     let failed = false
-    if n > 0 {
+    // The status line may describe more than the last step, e.g. several running calls.
+    if n > 0 && (what.is_empty() || what == app.chats[c].steps[n - 1].detail) {
         what = app.chats[c].steps[n - 1].detail.clone()
         if !app.chats[c].steps[n - 1].error.is_empty() {
             failed = true
@@ -543,6 +549,7 @@ priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line
     let cursor = app.chats[c].older_cursor.clone()
     if app.chats[c].loaded && at_top && app.link == .Online && !cursor.is_empty() && cursor != app.chats[c].asked_cursor {
         app.chats[c].asked_cursor = cursor.clone()
+        app.chats[c].older_failed = false
         app.emit(.LoadOlder(app.current.clone(), move cursor))
     }
     app.mark_read(c)
@@ -550,7 +557,7 @@ priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line
     let note = if !app.chats[c].list.is_following_tail() && app.chats[c].new_below {
         "── ↓ new messages (End) "
     } else if at_top && !app.chats[c].older_cursor.is_empty() && app.chats[c].older_cursor == app.chats[c].asked_cursor {
-        "── ⋯ loading older "
+        if app.chats[c].older_failed { "── older not loaded, scroll up to retry " } else { "── ⋯ loading older " }
     } else if !app.chats[c].list.is_following_tail() {
         "── ↑ scrolled up (End) "
     } else {

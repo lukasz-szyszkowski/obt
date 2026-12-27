@@ -31,6 +31,7 @@ fn kind_of(event: obt_model.Event) -> str {
         .Offline(_, _) => "Offline",
         .Agents(_) => "Agents",
         .PageLoaded(_) => "PageLoaded",
+        .OlderFailed(_, _) => "OlderFailed",
         .TextDelta(_) => "TextDelta",
         .TurnStarted(_, _) => "TurnStarted",
         .TurnProgress(_, _) => "TurnProgress",
@@ -273,6 +274,7 @@ fn drive(
             .TurnSteps(_, _) => (),
             .InputResolved(_, _) => (),
             .Queue(_, _) => (),
+            .OlderFailed(_, _) => (),
         }
     }
 }

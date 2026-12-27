@@ -5,7 +5,7 @@ namespace obt_net
 
 // Only what the client really handles. "long-capability-lists-v1" and "open-providers-v1"
 // make the host settle on protocol 9.
-const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1"
+const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1 agent-activity turn-started-at-v1"
 
 pub struct Auth {
     pub host_id: str
@@ -143,8 +143,14 @@ pub fn Team.receive(mut t: Team, frame: [u8], now_ms: u64, mut out: Vec<Incoming
     }
 }
 
+/// Every frame of both channels names the protocol version.
+fn check_version(json: std.json.Cursor) fails { LinkError, std.json.Bad } {
+    if json.u64_or("version", 0)? != 2 { fail LinkError { why: "the host sent an unknown frame version" } }
+}
+
 fn Team.rpc(mut t: Team, text: str, mut out: Vec<Incoming>) fails { LinkError, std.json.Bad } {
     let json = std.json.Cursor.new(text)
+    check_version(json)?
     let kind = json.str_or("type", "")?
     if kind == "response" {
         // Until the host signature is verified, trust nothing but `auth-ready`.
@@ -205,6 +211,7 @@ fn Team.send_auth_complete(mut t: Team) fails { LinkError } {
 fn Team.event(mut t: Team, text: str, mut out: Vec<Incoming>) fails { LinkError, std.json.Bad } {
     if t.stage == Stage.AwaitReady { return }
     let json = std.json.Cursor.new(text)
+    check_version(json)?
     let kind = json.str_or("type", "")?
     if kind == "event-reset" {
         let next = json.u64_or("nextSequence", 1)?
@@ -215,7 +222,11 @@ fn Team.event(mut t: Team, text: str, mut out: Vec<Incoming>) fails { LinkError,
     }
     if kind != "event" { return }
     let sequence = json.u64_or("sequence", 0)?
-    if sequence <= t.seen { return }
+    if sequence <= t.seen {
+        // The host repeats an event when it missed our acknowledgement.
+        t.ack_due = true
+        return
+    }
     if sequence != t.seen + 1 { fail LinkError { why: "a server event was lost" } }
     t.seen = sequence
     t.ack_due = true

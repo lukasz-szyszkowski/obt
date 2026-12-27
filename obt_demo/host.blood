@@ -216,6 +216,7 @@ fn Demo.page(d: Demo, agent_id: str, cursor: str) -> obt_model.Page {
         messages,
         older_cursor: if start == 0 { "" } else { "$start" },
         older: !cursor.is_empty(),
+        turn_age_ms: 0,
     }
 }
 

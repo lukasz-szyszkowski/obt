@@ -49,8 +49,12 @@ pub struct App {
     pub view_w: u64
     pub view_h: u64
     pub wm: ui.tokens.WidthMethod
-    // Whether the approval panel does not fit, so PgUp/PgDn scroll it instead.
-    pub panel_overflow: bool
+    // Lines PgUp/PgDn move an approval panel that does not fit; 0 when it fits.
+    pub panel_step: u64
+    // The approval last drawn and when it first appeared: only that one can be answered.
+    pub shown_ask: str
+    pub shown_ms: u64
+    pub decide_ms: u64
 }
 
 /// `prefix` must differ on every run: the host drops a repeated client_id as a duplicate.
@@ -84,7 +88,10 @@ pub fn App.new(prefix: str) -> App {
         view_w: 80,
         view_h: 20,
         wm: .Unicode,
-        panel_overflow: false,
+        panel_step: 0,
+        shown_ask: "",
+        shown_ms: 0,
+        decide_ms: 0,
     }
 }
 
@@ -223,6 +230,11 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
         .PageLoaded(page) => {
             let c = app.chat_at(page.agent_id)
             app.chats[c].apply_page(move page, app.view_w, app.view_h.to_i64())
+            if app.chats[c].before_ms > 0 && app.chats[c].since_ms == 0 { app.chats[c].since_ms = app.now_ms }
+        },
+        .OlderFailed(agent, reason) => {
+            if app.chat_index(agent) is .Some(c) { app.chats[c].older_failed = true }
+            app.notice = clean_line(reason)
         },
         .TextDelta(delta) => {
             if app.chat_index(delta.agent_id) is .Some(c) { app.chats[c].delta(move delta, app.view_w) }
@@ -232,6 +244,7 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
             app.chats[c].end_turn()
             app.chats[c].turn_id = if turn.is_empty() { "?" } else { turn.clone() }
             app.chats[c].since_ms = app.now_ms
+            app.chats[c].seen_start = true
             if app.agent_index(agent) is .Some(a) { app.agents[a].busy = true }
         },
         .TurnProgress(agent, what) => {
@@ -245,6 +258,8 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
                 safe.push(obt_model.Step { call_id: s.call_id.clone(), detail: clean_line(s.detail), error: clean_line(s.error) })
             }
             app.chats[c].steps = move safe
+            // A status line that followed these steps arrives next.
+            app.chats[c].progress = ""
         },
         .TurnCompleted(agent, status) => app.turn_completed(agent, status),
         .PromptAsked(prompt) => app.prompt_asked(move prompt),
@@ -307,7 +322,11 @@ priv fn App.online(mut app: App, name: str) {
     app.link = .Online
     app.screen = .Chats
     app.notice = ""
-    for i in 0..app.chats.len() { app.chats[i].asked_cursor = "" }
+    for i in 0..app.chats.len() {
+        app.chats[i].asked_cursor = ""
+        // The host may count revisions anew after a restart, so a new connection starts over.
+        app.chats[i].revision = 0
+    }
     // History may have moved on during the gap.
     if was_offline && !app.current.is_empty() { app.emit(.OpenAgent(app.current.clone())) }
 }
@@ -402,6 +421,8 @@ priv fn App.queued(mut app: App, agent: str, move items: Vec<obt_model.QueueItem
     let fresh: Vec<str> = []
     let safe: Vec<obt_model.QueueItem> = []
     for item in move items {
+        // The host also lists the message the agent is working on; only "queued" ones are waiting.
+        if item.status != "queued" { continue }
         let is_new = true
         for old in app.chats[c].queue {
             if old.id == item.id { is_new = false }

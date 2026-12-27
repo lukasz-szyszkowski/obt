@@ -112,3 +112,42 @@ test "data before the host proves its key is ignored" {
     host.send_text(CHANNEL_RPC, r#"{"version":2,"type":"auth-confirmed","clientNonce":"cn","hostNonce":""}"#)?
     assert (try client_read(mut team, mut host)) is .Err(_)
 }
+
+test "a repeated event is acknowledged again" {
+    let host = new_host()
+    let team = connect(mut host)?
+    let _ = host_read(mut team, mut host)?
+    let event = r#"{"version":2,"type":"event","sequence":1,"payload":{"type":"agents-changed"}}"#
+    host.send_text(CHANNEL_EVENTS, event)?
+    assert client_read(mut team, mut host)?.len() == 1
+    assert host_read(mut team, mut host)?.len() == 1
+    host.send_text(CHANNEL_EVENTS, event)?
+    assert client_read(mut team, mut host)?.len() == 0
+    let again = host_read(mut team, mut host)?
+    assert again.len() == 1 && text_of(again[0].text, "type") == "event-ack"
+    assert again[0].text.contains("\"throughSequence\":1")
+}
+
+priv fn refused_after_login(channel: u8, frame: str) -> bool fails { LinkError } {
+    let host = new_host()
+    let team = connect(mut host)?
+    host.send_text(channel, frame)?
+    let got = try client_read(mut team, mut host)
+    got is .Err(error) && error.why == "the host sent an unknown frame version"
+}
+
+test "frames of another version are refused" {
+    assert refused_after_login(CHANNEL_RPC, r#"{"version":3,"type":"response","requestId":"r1","result":{"status":200}}"#)?
+    assert refused_after_login(CHANNEL_RPC, r#"{"type":"response","requestId":"r1","result":{"status":200}}"#)?
+    assert refused_after_login(CHANNEL_EVENTS, r#"{"version":1,"type":"event","sequence":1,"payload":{}}"#)?
+    assert refused_after_login(CHANNEL_EVENTS, r#"{"type":"event-reset","nextSequence":9}"#)?
+}
+
+test "a sign-in reply without the version is refused" {
+    let host = new_host()
+    let team = Team.start(Link.new([1u8; 32], [2u8; 32], 0), test_auth(), [CLIENT_SEED_BYTE; 32], "cn")?
+    let _ = host_read(mut team, mut host)?
+    host.send_text(CHANNEL_RPC, r#"{"type":"auth-ready","clientNonce":"cn","hostNonce":"hn","signature":"x"}"#)?
+    let got = try client_read(mut team, mut host)
+    assert got is .Err(error) && error.why == "the host sent an unknown frame version"
+}

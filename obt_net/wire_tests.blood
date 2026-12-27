@@ -7,7 +7,7 @@ test "a conversation page keeps order, cursor and attachment notes" {
         "pageInfo":{"hasOlder":true,"olderCursor":"c+1"}}"#
     let names: Map<str, str> = Map.new()
     names.insert("a2", "Second")
-    let page = decode_page(body, false, names)?
+    let page = decode_page(body, false, names, 0)?
     assert page.agent_id == "a1" && page.revision == 7 && page.older_cursor == "c+1" && page.active_turn_id == ""
     assert page.messages.len() == 2
     assert page.messages[0].author == obt_model.Author.User && page.messages[0].extra == "attachment: a.png"
@@ -42,4 +42,26 @@ test "unread counts and the send body" {
     let reads = decode_reads(r#"{"a":{"unreadCount":2},"b":{"unreadCount":0}}"#)?
     assert (reads.get("a") ?? 0) == 2
     assert send_body("x\ny", "c1") == r#"{"text":"x\ny","attachmentDraftIds":[],"clientMessageId":"c1","replyToMessageId":null}"#
+}
+
+test "the running turn's age comes from the message that started it and is never negative" {
+    let body = r#"{"agentId":"a","activeTurnId":"t2","revision":1,"messages":[
+        {"id":"m1","turnId":"t1","author":"user","text":"a","turnStartedAt":"2026-01-01T10:00:00.000Z"},
+        {"id":"m2","turnId":"t2","author":"user","text":"b","turnStartedAt":"2026-01-01T11:00:00.000Z"}]}"#
+    let started = std.time.parse_rfc3339("2026-01-01T11:00:00.000Z")?.ns / 1000000
+    let names: Map<str, str> = Map.new()
+    assert decode_page(body, false, names, started + 90_000)?.turn_age_ms == 90_000
+    // The host clock is ahead of this one.
+    assert decode_page(body, false, names, started - 90_000)?.turn_age_ms == 0
+    let odd = r#"{"agentId":"a","activeTurnId":"t2","revision":1,"messages":[{"id":"m","turnId":"t2","turnStartedAt":"soon"}]}"#
+    assert decode_page(odd, false, names, started)?.turn_age_ms == 0
+}
+
+test "turn progress carries the call and describes several open calls" {
+    let one = decode_event(r#"{"type":"turn-progress","agentId":"a","turnId":"t","detail":"sleep 20","callId":"c1"}"#)?
+    assert one is .Progress { turn_id, shown, step, .. } && turn_id == "t" && shown == "sleep 20" && step.call_id == "c1"
+    let many = decode_event(r#"{"type":"turn-progress","agentId":"a","turnId":"t","detail":"ls","openCalls":{"count":2,"detail":"pwd","activity":"working"}}"#)?
+    assert many is .Progress { shown, step, .. } && shown == "2 steps running" && step.detail == "ls"
+    let left = decode_event(r#"{"type":"turn-progress","agentId":"a","turnId":"t","detail":"Reviewing","openCalls":{"count":1,"detail":"pwd","activity":"working"}}"#)?
+    assert left is .Progress { shown, .. } && shown == "pwd"
 }

@@ -65,10 +65,16 @@ pub struct Chat {
     pub loaded: bool
     pub older_cursor: str
     pub asked_cursor: str
+    // The last older page did not arrive: only scrolling up asks again.
+    pub older_failed: bool
     pub pages: Vec<Older>
     pub revision: u64
     pub turn_id: str
     pub since_ms: u64
+    // How long the turn had already run at `since_ms`.
+    pub before_ms: u64
+    // Whether `since_ms` is the start of the turn, seen as it happened.
+    pub seen_start: bool
     pub progress: str
     pub steps: Vec<obt_model.Step>
     pub draft: tui.TextInputState
@@ -94,10 +100,13 @@ pub fn Chat.new(id: str) -> Chat {
         loaded: false,
         older_cursor: "",
         asked_cursor: "",
+        older_failed: false,
         pages: [],
         revision: 0,
         turn_id: "",
         since_ms: 0,
+        before_ms: 0,
+        seen_start: false,
         progress: "",
         steps: [],
         draft: tui.TextInputState.multiline(),
@@ -266,7 +275,7 @@ priv fn known(ids: Vec<str>, id: str) -> bool {
 /// An older page is prepended; the newest page replaces the tail of the conversation.
 pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i64) {
     let at = anchor(c, vh)
-    let obt_model.Page { agent_id: _, active_turn_id, revision, messages, older_cursor, older } = move page
+    let obt_model.Page { agent_id: _, active_turn_id, revision, messages, older_cursor, older, turn_age_ms } = move page
     if older {
         let fresh: Vec<Entry> = []
         for m in move messages {
@@ -279,6 +288,9 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
         relayout(mut c, at, width, vh)
         return
     }
+
+    // A reply that was overtaken by deltas would roll the conversation back.
+    if c.loaded && revision != 0 && revision < c.revision { return }
 
     let first = if messages.len() > 0 { messages[0].id.clone() } else { "" }
     let keep = c.entries.len()
@@ -357,6 +369,11 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
         c.end_turn()
         c.turn_id = move active_turn_id
     }
+    // A start seen here is more exact than the host's clock.
+    if turn_age_ms > 0 && !c.turn_id.is_empty() && !c.seen_start {
+        c.before_ms = turn_age_ms
+        c.since_ms = 0
+    }
     relayout(mut c, at, width, vh)
     if added && !c.list.is_following_tail() { c.new_below = true }
 }
@@ -391,6 +408,8 @@ pub fn Chat.delta(mut c: Chat, move d: obt_model.Delta, width: u64) {
 pub fn Chat.end_turn(mut c: Chat) {
     c.turn_id = ""
     c.since_ms = 0
+    c.before_ms = 0
+    c.seen_start = false
     c.progress = ""
     c.steps = []
 }
@@ -403,6 +422,10 @@ pub fn Chat.to_bottom(mut c: Chat, vh: i64) {
 pub fn Chat.to_top(mut c: Chat, vh: i64) {
     c.list.scroll_to(0, vh)
     if c.list.total_rows() > vh { c.list.set_follow_tail(false, vh) }
+}
+
+pub fn Chat.retry_older(mut c: Chat) {
+    if c.older_failed { c.asked_cursor = "" }
 }
 
 /// Scrolls by `dy` lines. Formats the rows coming into view first so the view does not jump.

@@ -1,12 +1,21 @@
 namespace obt_net
 
-// HTTPS to the account service and the directory. The session token goes only to the sign-in
-// and relay session routes; everything else uses the short-lived access token.
+// HTTPS to the account service and the directory. Requests carry the short-lived access token;
+// the session token goes to the sign-in and relay session routes, and wherever the access token
+// is refused or cannot be had. The saved session is only dropped when `/v1/me` rejects it.
 
 const API: str = "https://api.openbot.run"
 const SESSION_FILE: str = "session"
 const CHALLENGE_FILE: str = "challenge"
 const HOSTS_FILE: str = "hosts"
+
+// Access token lifetimes (ms), as in the official client.
+const MAX_LIFETIME_MS: u64 = 3600000
+const MIN_LIFETIME_MS: u64 = 10000
+const CLOCK_SKEW_LIMIT_MS: i64 = 60000
+
+/// `ApiError.code` set by this client once the service has confirmed that the session is over.
+pub const SESSION_REVOKED: str = "client_session_revoked"
 
 pub struct ApiError {
     /// 0 when the server sent no response.
@@ -48,7 +57,19 @@ fn bearer_header(token: str) -> Headers { Headers { token: token.clone(), idempo
 
 fn no_headers() -> Headers { Headers { token: "", idempotency: "" } }
 
+struct Reply {
+    text: str
+    /// The `Date` header of the service, when it sent a readable one.
+    server_ms: Option<i64>
+}
+
 fn http_call(verb: Verb, path: str, headers: Headers, body: str) -> str
+    needs { http.Client } fails { ApiError } {
+    let reply = http_reply(verb, path, headers, body)?
+    reply.text.clone()
+}
+
+fn http_reply(verb: Verb, path: str, headers: Headers, body: str) -> Reply
     needs { http.Client } fails { ApiError } {
     let url = "${API}${path}"
     let request = if verb == Verb.Get { http.ClientRequest.get(url) } else { http.ClientRequest.post(url) }
@@ -70,8 +91,12 @@ fn http_call(verb: Verb, path: str, headers: Headers, body: str) -> str
         std.Malformed { .. } => fail bad_reply(),
     }
     let status = response.status.to_u64()
-    if status >= 200 && status < 300 { return text }
-    fail api_error(status, text)
+    if status < 200 || status >= 300 { fail api_error(status, text) }
+    let server_ms: Option<i64> = .None
+    if response.headers.get("Date") is .Some(date) {
+        if http.parse_date(date) is .Some(at) { server_ms = .Some(at.ns / 1000000) }
+    }
+    Reply { text, server_ms }
 }
 
 pub fn api_error(status: u64, body: str) -> ApiError {
@@ -153,6 +178,13 @@ pub fn email_verify(dir: str, email: str, code: str) -> Account
     Account.from_token(dir, stored, token)
 }
 
+/// Removes the saved session once the service has rejected it, but only if it is still that one:
+/// a newer sign-in made by another process stays, and so does a pending code request.
+pub fn Account.forget_rejected(a: Account) needs { std.sys.Fs } {
+    if Account.restore(a.dir) is .Some(saved) && saved.session != a.session { return }
+    let _ = erase(a.dir, SESSION_FILE)
+}
+
 /// Removes the session from disk; revoking it on the server is best effort.
 pub fn Account.sign_out(a: Account) needs { http.Client, std.sys.Fs } {
     // Best effort: the local session goes away even when the service cannot be reached.
@@ -167,38 +199,92 @@ pub fn Account.forget(dir: str) needs { std.sys.Fs } {
     let _ = erase(dir, CHALLENGE_FILE)
 }
 
-fn Account.bearer(mut a: Account) -> str needs { http.Client, std.sys.Clock } fails { ApiError } {
+/// The token for an ordinary request: an access token, or the session token when the service
+/// gives none. It never fails: the request itself shows whether the session is still good.
+fn Account.bearer(mut a: Account) -> str needs { http.Client, std.sys.Clock } {
     if a.access.len() > 0 && now_ms() < a.access_until_ms { return a.access.clone() }
-    let reply = try { http_call(Verb.Post, "/v1/auth/access-token", bearer_header(a.session), "")? } catch {
-        ApiError { status, code, message } => {
-            // An older service has no access tokens.
-            if status == 404 { return a.session.clone() }
-            fail ApiError { status, code, message }
+    let answer = try { http_reply(Verb.Post, "/v1/auth/access-token", bearer_header(a.session), "")? } catch {
+        ApiError { status, .. } => {
+            // An older service has no access tokens. Other failures may pass, so ask again next time.
+            if status == 404 { return a.session_only() }
+            return a.session.clone()
         },
     }
-    let token = field_of(reply, "accessToken")?
-    let expires = try { std.json.Cursor.new(reply).u64_or("expiresAt", 0)? } catch {
-        std.json.Bad { .. } => fail bad_reply(),
+    let (token, expires) = try {
+        let json = std.json.Cursor.new(answer.text)
+        (json.str_or("accessToken", "")?, json.u64_or("expiresAt", 0)?)
+    } catch {
+        std.json.Bad { .. } => ("", 0u64),
     }
-    let wall = (std.time.wall_ns() / 1000000).to_u64()
-    let life = if expires > wall { expires - wall } else { 0 }
-    // The local clock may be wrong, so stay within the documented lifetime (10-60 min).
-    let life = std.num.min<u64>(std.num.max<u64>(life, 60000), 3600000)
+    // A local clock that is far off would misjudge `expiresAt`: then the service's clock counts.
+    let now = std.time.wall_ns() / 1000000
+    if answer.server_ms is .Some(server) {
+        if server - now > CLOCK_SKEW_LIMIT_MS || now - server > CLOCK_SKEW_LIMIT_MS { now = server }
+    }
+    let wall = std.num.max<i64>(now, 0).to_u64()
+    let life = if expires > wall { std.num.min<u64>(expires - wall, MAX_LIFETIME_MS) } else { 0 }
+    if token.len() == 0 || life < MIN_LIFETIME_MS { return a.session_only() }
     a.access = token.clone()
     a.access_until_ms = now_ms() + life / 5 * 4
     token
 }
 
+/// Stays on the session token and does not ask for an access token again for an hour.
+fn Account.session_only(mut a: Account) -> str needs { std.sys.Clock } {
+    a.access = a.session.clone()
+    a.access_until_ms = now_ms() + MAX_LIFETIME_MS
+    a.session.clone()
+}
+
 fn Account.authorized(mut a: Account, verb: Verb, path: str, body: str) -> str
     needs { http.Client, std.sys.Clock } fails { ApiError } {
-    let token = a.bearer()?
-    try { http_call(verb, path, bearer_header(token), body)? } catch {
+    let token = a.bearer()
+    if token != a.session {
+        // A refused access token says nothing about the session: go on to a fresh one, then to
+        // the session token itself.
+        try { return http_call(verb, path, bearer_header(token), body)? } catch {
+            ApiError { status, code, message } => {
+                if status != 401 { fail ApiError { status, code, message } }
+                a.access = ""
+                if code == "access_token_expired" {
+                    let fresh = a.bearer()
+                    if fresh != a.session {
+                        try { return http_call(verb, path, bearer_header(fresh), body)? } catch {
+                            ApiError { status, code, message } => {
+                                if status != 401 { fail ApiError { status, code, message } }
+                                a.access = ""
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+    a.with_session(verb, path, body)?
+}
+
+/// A request with the session token. After a 401 the session is checked before it counts as over.
+fn Account.with_session(a: Account, verb: Verb, path: str, body: str) -> str
+    needs { http.Client } fails { ApiError } {
+    try { http_call(verb, path, bearer_header(a.session), body)? } catch {
         ApiError { status, code, message } => {
-            if status != 401 || code != "access_token_expired" { fail ApiError { status, code, message } }
-            a.access = ""
-            let fresh = a.bearer()?
-            http_call(verb, path, bearer_header(fresh), body)?
+            if status == 401 && a.session_rejected() {
+                fail ApiError { status, code: SESSION_REVOKED, message: "the sign-in has expired" }
+            }
+            fail ApiError { status, code, message }
         },
+    }
+}
+
+/// `true` only for a readable 401 from `/v1/me`. No network, 5xx, 429 or a reply that cannot be
+/// understood all leave the session alone.
+fn Account.session_rejected(a: Account) -> bool needs { http.Client } {
+    try {
+        let _ = http_call(Verb.Get, "/v1/me", bearer_header(a.session), "")?
+        false
+    } catch {
+        // `http_401` is the code given to a reply without a readable error.
+        ApiError { status, code, .. } => status == 401 && code != "http_401",
     }
 }
 
@@ -285,7 +371,7 @@ pub fn Account.ticket(mut a: Account, host_id: str, client_pem: str, session_id:
         }
     }
     // The service accepts only the session token on this route.
-    let reply = http_call(Verb.Post, "/v2/remote/sessions/", bearer_header(a.session), client_key_body(host_id, client_pem))?
+    let reply = a.with_session(Verb.Post, "/v2/remote/sessions/", client_key_body(host_id, client_pem))?
     try {
         let json = std.json.Cursor.new(reply)
         let id = json.str_or("sessionId", "")?

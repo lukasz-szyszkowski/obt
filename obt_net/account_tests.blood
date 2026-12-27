@@ -1,0 +1,215 @@
+namespace obt_net
+
+// The account service is stubbed; files stay in memory.
+
+const ACCOUNT_DIR: str = "/cfg/obt"
+/// Thu, 01 Jan 2026 00:00:00 GMT.
+const SERVICE_NOW_MS: u64 = 1767225600000
+const SERVICE_DATE: str = "Thu, 01 Jan 2026 00:00:00 GMT"
+
+priv fn json_reply(path: str, body: str, date: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if date.len() > 0 { headers.set("Date", date)? }
+    http.StubRoute {
+        matcher: http.StubMatch.Exact { path: path.clone() },
+        reply: http.StubReply.Ok { status: 200u16, headers, body: std.bytes.of_str(body) },
+    }
+}
+
+priv fn token_service(expires_at: u64, date: str) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let body = "{\"accessToken\":\"access-token\",\"expiresAt\":${expires_at}}"
+    let routes: Vec<http.StubRoute> = [
+        json_reply("/v1/auth/access-token", body, date)?,
+        json_reply("/v1/x", "{}", "")?,
+    ]
+    http.ClientStubConfig { routes }
+}
+
+/// The `Authorization` header of every request to `/v1/x`, and the number of token requests.
+priv fn seen() -> (Vec<str>, u64) needs { http.ClientStubCtrl } {
+    let calls = http.ClientStubCtrl.requests()
+    let used: Vec<str> = []
+    let issued = 0u64
+    for i in 0..calls.len() {
+        if calls[i].url.ends_with("/v1/auth/access-token") { issued += 1 }
+        if calls[i].url.ends_with("/v1/x") { used.push(calls[i].headers.get("Authorization") ?? "") }
+    }
+    (used, issued)
+}
+
+priv fn call_twice(mut a: Account) needs { http.Client, std.sys.Clock } fails { ApiError } {
+    let _ = a.authorized(Verb.Get, "/v1/x", "")?
+    let _ = a.authorized(Verb.Get, "/v1/x", "")?
+}
+
+test "an access token is used and cached while it lasts" {
+    provide { http.Client.Stub(token_service(1800000, "")?), std.sys.Clock.Test } {
+        let a = Account.from_token(ACCOUNT_DIR, "user@example.com", "session-token")
+        call_twice(mut a)?
+        let (used, issued) = seen()
+        assert used.len() == 2 && used[0] == "Bearer access-token" && used[1] == "Bearer access-token" && issued == 1
+    }
+}
+
+test "a token about to expire is not used, and is not asked for again for an hour" {
+    provide { http.Client.Stub(token_service(9999, "")?), std.sys.Clock.Test } {
+        let a = Account.from_token(ACCOUNT_DIR, "user@example.com", "session-token")
+        call_twice(mut a)?
+        let (used, issued) = seen()
+        assert used[0] == "Bearer session-token" && used[1] == "Bearer session-token" && issued == 1
+        std.sys.Clock.Test.advance(std.time.millis(3600000))
+        let _ = a.authorized(Verb.Get, "/v1/x", "")?
+        let (_, later) = seen()
+        assert later == 2
+    }
+}
+
+test "the service clock decides when the local clock is far off" {
+    // Half an hour of life by the service's clock; the local clock is a year ahead.
+    provide { http.Client.Stub(token_service(SERVICE_NOW_MS + 1800000, SERVICE_DATE)?), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis((SERVICE_NOW_MS + 31536000000).to_i64()))
+        let a = Account.from_token(ACCOUNT_DIR, "user@example.com", "session-token")
+        let _ = a.authorized(Verb.Get, "/v1/x", "")?
+        // Still the same token well after a minute: its lifetime was read correctly.
+        std.sys.Clock.Test.advance(std.time.millis(600000))
+        let _ = a.authorized(Verb.Get, "/v1/x", "")?
+        let (used, issued) = seen()
+        assert used[0] == "Bearer access-token" && used[1] == "Bearer access-token" && issued == 1
+    }
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+
+priv fn is_uuid_v4(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36u64 {
+        let c = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !is_hex(c) {
+            return false
+        }
+    }
+    let variant = text.byte(19)
+    text.byte(14) == '4' && (variant == '8' || variant == '9' || variant == 'a' || variant == 'b')
+}
+
+test "the sign-in request carries a UUID v4 idempotency key" {
+    let routes: Vec<http.StubRoute> = [json_reply("/v1/auth/email/start", r#"{"challengeId":"c1"}"#, "")?]
+    provide { http.Client.Stub(http.ClientStubConfig { routes }), std.sys.MemFs, std.sys.Random.Fixed } {
+        email_start(ACCOUNT_DIR, "user@example.com")?
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1 && is_uuid_v4(calls[0].headers.get("Idempotency-Key") ?? "")
+    }
+}
+
+/// Sends requests made with the session token to `<url>-session`, so that the stub can answer
+/// them differently from requests made with an access token.
+priv layer BySessionToken: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let sent = req.clone()
+        if (sent.headers.get("Authorization") ?? "") == "Bearer session-token" { sent.url = "${sent.url}-session" }
+        http.Client.open(sent)?
+    }
+    ..
+}
+
+const REFUSED: str = r#"{"error":{"code":"unauthorized","message":"no"}}"#
+const EXPIRED: str = r#"{"error":{"code":"access_token_expired","message":"old"}}"#
+
+priv fn text_route(path: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute {
+        matcher: http.StubMatch.Exact { path: path.clone() },
+        reply: http.StubReply.Ok { status, headers: http.ClientHeaders.new(), body: std.bytes.of_str(body) },
+    }
+}
+
+/// An access token is issued; the routes answer the two kinds of bearer as given.
+priv fn two_bearers(move x: http.StubRoute, move with_session: http.StubRoute, move me: http.StubRoute) -> http.ClientStubConfig {
+    let token = text_route("/v1/auth/access-token-session", 200u16, r#"{"accessToken":"access-token","expiresAt":1800000}"#)
+    let routes: Vec<http.StubRoute> = [token, x, with_session, me]
+    http.ClientStubConfig { routes }
+}
+
+/// Which bearer each request to `/v1/x` carried, in order.
+priv fn bearers() -> str needs { http.ClientStubCtrl } {
+    let calls = http.ClientStubCtrl.requests()
+    let out = ""
+    for i in 0..calls.len() {
+        if calls[i].url.ends_with("/v1/x") { out.push("access ") }
+        if calls[i].url.ends_with("/v1/x-session") { out.push("session ") }
+        if calls[i].url.ends_with("/v1/me-session") { out.push("check ") }
+    }
+    out
+}
+
+/// The result of one authorized request: the body, or "status code".
+priv fn outcome() -> str needs { http.Client, std.sys.Clock } {
+    let a = Account.from_token(ACCOUNT_DIR, "user@example.com", "session-token")
+    try { a.authorized(Verb.Get, "/v1/x", "")? } catch {
+        ApiError { status, code, .. } => "${status} ${code}",
+    }
+}
+
+test "a refused access token is retried with the session token" {
+    let config = two_bearers(
+        text_route("/v1/x", 401u16, REFUSED),
+        text_route("/v1/x-session", 200u16, "{}"),
+        text_route("/v1/me-session", 200u16, "{}"),
+    )
+    provide { http.Client.Stub(config), BySessionToken, std.sys.Clock.Test } {
+        assert outcome() == "{}"
+        assert bearers() == "access session "
+    }
+}
+
+test "an expired access token is renewed once, then the session token is used" {
+    let config = two_bearers(
+        text_route("/v1/x", 401u16, EXPIRED),
+        text_route("/v1/x-session", 200u16, "{}"),
+        text_route("/v1/me-session", 200u16, "{}"),
+    )
+    provide { http.Client.Stub(config), BySessionToken, std.sys.Clock.Test } {
+        assert outcome() == "{}"
+        assert bearers() == "access access session "
+    }
+}
+
+test "only a confirmed rejection of the session token revokes it" {
+    let config = two_bearers(
+        text_route("/v1/x", 401u16, REFUSED),
+        text_route("/v1/x-session", 401u16, REFUSED),
+        text_route("/v1/me-session", 401u16, REFUSED),
+    )
+    provide { http.Client.Stub(config), BySessionToken, std.sys.Clock.Test } {
+        assert outcome() == "401 ${SESSION_REVOKED}"
+        assert bearers() == "access session check "
+    }
+}
+
+test "an unconfirmed rejection is an ordinary error" {
+    let config = two_bearers(
+        text_route("/v1/x", 401u16, REFUSED),
+        text_route("/v1/x-session", 401u16, REFUSED),
+        text_route("/v1/me-session", 200u16, "{}"),
+    )
+    provide { http.Client.Stub(config), BySessionToken, std.sys.Clock.Test } {
+        assert outcome() == "401 unauthorized"
+    }
+}
+
+test "without an access token the request goes with the session token" {
+    // 404, 401, 429, 500, an unreadable reply and no answer at all from the token route.
+    let replies: Vec<(u16, str)> = [
+        (404u16, REFUSED), (401u16, REFUSED), (429u16, "{}"), (500u16, "{}"), (200u16, "<html>"), (0u16, ""),
+    ]
+    for i in 0..replies.len() {
+        let (status, body) = replies[i].clone()
+        let routes: Vec<http.StubRoute> = [text_route("/v1/x-session", 200u16, "{}")]
+        if status > 0u16 { routes.push(text_route("/v1/auth/access-token-session", status, body)) }
+        provide { http.Client.Stub(http.ClientStubConfig { routes }), BySessionToken, std.sys.Clock.Test } {
+            assert outcome() == "{}"
+            assert bearers() == "session "
+        }
+    }
+}

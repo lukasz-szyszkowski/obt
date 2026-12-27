@@ -50,7 +50,7 @@ priv fn msg(id: str, author: obt_model.Author, text: str) -> obt_model.Message {
 }
 
 priv fn page(agent_id: str, move messages: Vec<obt_model.Message>, older_cursor: str, older: bool) -> obt_model.Event {
-    .PageLoaded(obt_model.Page { agent_id: agent_id.clone(), active_turn_id: "", revision: 1, messages, older_cursor: older_cursor.clone(), older })
+    .PageLoaded(obt_model.Page { agent_id: agent_id.clone(), active_turn_id: "", revision: 1, messages, older_cursor: older_cursor.clone(), older, turn_age_ms: 0 })
 }
 
 priv fn delta(agent_id: str, message_id: str, text: str, revision: u64) -> obt_model.Event {
@@ -325,6 +325,45 @@ test "the top of history asks for older once per cursor and does not move the vi
     }
 }
 
+test "a failed older page is asked for again only after scrolling up" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        app.apply(page("a1", numbered(100, 160), "c1", false))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_HOME)
+        let _ = draw(mut t, mut app)
+        assert has(sent_commands(mut app), "older a1 c1")
+
+        app.apply(.OlderFailed("a1", "the server is not responding"))
+        let failed = draw(mut t, mut app)
+        assert failed.contains("the server is not responding")
+        assert failed.contains("scroll up to retry") && !failed.contains("loading older")
+        let _ = draw(mut t, mut app)
+        assert !has(sent_commands(mut app), "older")
+        press(mut app, terminal.KEY_PAGE_DOWN)
+        let _ = draw(mut t, mut app)
+        assert !has(sent_commands(mut app), "older")
+
+        press(mut app, terminal.KEY_HOME)
+        assert draw(mut t, mut app).contains("loading older")
+        assert has(sent_commands(mut app), "older a1 c1")
+
+        app.apply(.OlderFailed("a1", "the server is not responding"))
+        let _ = draw(mut t, mut app)
+        press(mut app, terminal.KEY_PAGE_UP)
+        let _ = draw(mut t, mut app)
+        let asked = sent_commands(mut app)
+        assert asked.len() == 1 && asked[0] == "older a1 c1"
+
+        app.apply(.OlderFailed("a1", "the server is not responding"))
+        let _ = draw(mut t, mut app)
+        let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, b"")
+        let _ = draw(mut t, mut app)
+        assert has(sent_commands(mut app), "older a1 c1")
+    }
+}
+
 test "turn: last step, duration, extra marker, and no animation when idle" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
@@ -354,6 +393,29 @@ test "turn: last step, duration, extra marker, and no animation when idle" {
         let _ = t.draw { mut v => app.draw(mut v) }
         assert t.ansi_len() == 0
     }
+}
+
+test "turn: time from the host after a restart, and a status line over the steps" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.set_now(5000)
+    app.apply(.PageLoaded(obt_model.Page { agent_id: "a1", active_turn_id: "t1", revision: 2, messages: [], older_cursor: "", older: false, turn_age_ms: 90_000 }))
+    app.set_now(10_000)
+    assert draw(mut t, mut app).contains("1 min 35 s")
+
+    app.apply(.TurnSteps("a1", [obt_model.Step { call_id: "1", detail: "reading a file", error: "" }]))
+    app.apply(.TurnProgress("a1", "2 steps running"))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("2 steps running") && !screen.contains("reading a file")
+    app.apply(.TurnSteps("a1", [obt_model.Step { call_id: "1", detail: "reading a file", error: "denied" }]))
+    app.apply(.TurnProgress("a1", "reading a file"))
+    assert draw(mut t, mut app).contains("reading a file: denied")
+
+    // A start seen as it happened is not replaced by the host's clock.
+    app.apply(.TurnStarted("a1", "t2"))
+    app.apply(.PageLoaded(obt_model.Page { agent_id: "a1", active_turn_id: "t2", revision: 3, messages: [], older_cursor: "", older: false, turn_age_ms: 600_000 }))
+    app.set_now(12_000)
+    assert draw(mut t, mut app).contains("Working · 2 s")
 }
 
 test "Enter sends, Alt+Enter and Ctrl+J break the line, paste does not send" {
@@ -534,7 +596,17 @@ test "a question does not take over a message being typed" {
 }
 
 priv fn approval(agent_id: str, command: str) -> obt_model.Event {
-    .ApprovalAsked(obt_model.Approval { request_id: "7", agent_id: agent_id.clone(), kind: "command", command: command.clone(), cwd: "/srv/app", reason: "cleanup", detail: "" })
+    request(agent_id, "7", command)
+}
+
+/// Shows the screen and lets the time pass after which an approval can be answered.
+priv fn read_it(mut t: tui.TestApp<u8>, mut app: App) {
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 1500)
+}
+
+priv fn request(agent_id: str, request_id: str, command: str) -> obt_model.Event {
+    .ApprovalAsked(obt_model.Approval { request_id: request_id.clone(), agent_id: agent_id.clone(), kind: "command", command: command.clone(), cwd: "/srv/app", reason: "cleanup", detail: "" })
 }
 
 test "approval needs its own key, Enter never grants it" {
@@ -552,11 +624,13 @@ test "approval needs its own key, Enter never grants it" {
         press(mut app, terminal.KEY_ENTER)
         let out = sent_commands(mut app)
         assert !has(out, "approval")
+        read_it(mut t, mut app)
         let _ = ctrl(mut app, 'y')
         assert has(sent_commands(mut app), "approval 7 true")
         assert !draw(mut t, mut app).contains("Approval required")
 
         app.apply(approval("a1", "ls"))
+        read_it(mut t, mut app)
         let _ = ctrl(mut app, 'n')
         assert has(sent_commands(mut app), "approval 7 false")
     }
@@ -790,4 +864,126 @@ test "works with tmux-256color and screen-256color capabilities" {
         // No truecolor.
         assert !t.ansi_str().contains("38;2;")
     }
+}
+
+test "one key press answers at most one approval, and holding it does not reach the next" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo one"))
+    app.apply(request("a1", "2", "echo two"))
+    app.apply(request("a1", "3", "echo three"))
+    // Not drawn yet, and then not long enough on screen.
+    let _ = ctrl(mut app, 'y')
+    assert draw(mut t, mut app).contains("echo one")
+    app.set_now(400)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+
+    app.set_now(2000)
+    let _ = ctrl(mut app, 'y')
+    let _ = ctrl(mut app, 'y')
+    let _ = ctrl(mut app, 'n')
+    let out = sent_commands(mut app)
+    assert out.len() == 1 && out[0] == "approval 1 true"
+
+    // The key is held: the first repeat after half a second, then every 30 ms.
+    let _ = draw(mut t, mut app)
+    app.set_now(2500)
+    for _ in 0..100u64 {
+        let _ = ctrl(mut app, 'y')
+        let _ = draw(mut t, mut app)
+        app.set_now(app.now_ms + 30)
+    }
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 400)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 2 true")
+}
+
+test "a request replaced between two frames cannot be answered by the key meant for the old one" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(request("a1", "1", "echo old"))
+    read_it(mut t, mut app)
+    app.apply(.InputResolved("a1", "1"))
+    app.apply(request("a1", "2", "rm -rf build"))
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    assert draw(mut t, mut app).contains("rm -rf build")
+    app.set_now(app.now_ms + 200)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 1500)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 2 true")
+}
+
+test "every line of a long command can be reached even in a tiny panel" {
+    // Below the supported size the panel is left with a single line.
+    let tried = sizes()
+    tried.push(Size { cols: 60, rows: 10 })
+    for s in tried {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = online()
+        // Activity, queue and a notice leave the panel as little room as it can get.
+        app.apply(.TurnStarted("a1", "t1"))
+        app.apply(.Queue("a1", [obt_model.QueueItem { id: "k", text: "later", status: "queued", error: "" }]))
+        app.apply(.Failure("something went wrong"))
+        let command = "echo line0"
+        for i in 1..60u64 { command.push("\necho line$i;") }
+        app.apply(approval("a1", command))
+        let seen = draw(mut t, mut app)
+        assert seen.contains("PgDn:") && seen.contains("more")
+        for _ in 0..80u64 {
+            press(mut app, terminal.KEY_PAGE_DOWN)
+            seen.push("\n")
+            seen.push(draw(mut t, mut app))
+        }
+        for i in 1..60u64 { assert seen.contains("echo line$i;") }
+    }
+}
+
+test "a late page does not roll back newer text, older pages and a new connection still apply" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "start")], "c1", false))
+    app.apply(delta("a1", "m2", " and more", 9))
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "start")], "c1", false))
+    assert draw(mut t, mut app).contains("start and more")
+
+    app.apply(page("a1", [msg("m0", .User, "from long ago")], "", true))
+    assert draw(mut t, mut app).contains("from long ago")
+
+    app.apply(.Offline("gone", 1))
+    app.apply(.Online("home"))
+    app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "counted anew")], "", false))
+    assert draw(mut t, mut app).contains("counted anew")
+}
+
+test "the message the agent is working on is not listed as waiting" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "do it now")
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(.Queue("a1", [obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" }]))
+    let screen = draw(mut t, mut app)
+    assert !screen.contains("Queued") && screen.contains("› do it now")
+    app.apply(.Queue("a1", [
+        obt_model.QueueItem { id: "k1", text: "do it now", status: "running", error: "" },
+        obt_model.QueueItem { id: "k2", text: "and then this", status: "queued", error: "" },
+    ]))
+    assert draw(mut t, mut app).contains("Queued: 1 · and then this")
+}
+
+test "markdown: single line breaks stay, also in lists and quotes" {
+    let out: Vec<Line> = []
+    markdown(mut out, "one\ntwo\nthree\n\n- item\n  more\n\n> said\n> again", 40, .Unicode)
+    let plain = ""
+    for l in out {
+        plain.push(l.plain())
+        plain.push("\n")
+    }
+    assert plain.contains("one\ntwo\nthree\n")
+    assert plain.contains("• item\n  more\n")
+    assert plain.contains("│ said\n│ again\n")
 }

@@ -17,6 +17,10 @@ pub const WINDOW_BYTES: u64 = 524288
 pub const ACK_BYTES: u64 = 16384
 pub const PING_AFTER_MS: u64 = 20000
 pub const DEAD_AFTER_MS: u64 = 40000
+/// Longest wait for an acknowledgement while the window holds data back.
+pub const STALL_AFTER_MS: u64 = 60000
+/// Unsent bytes held behind the window; more means the other side is not reading.
+pub const MAX_WAITING: u64 = 8388608
 
 const CHUNK_MAGIC: u32 = 0x4f425732u32
 const CHUNK_HEADER: u64 = 17
@@ -85,6 +89,8 @@ pub struct Link {
     heard_at: u64
     pinged: bool
     next_message: u32
+    /// Since when `waiting` has made no progress; set by [[Link.tick]], which knows the time.
+    stalled_since: Option<u64>
 }
 
 pub fn Link.new(tx_key: [u8; 32], rx_key: [u8; 32], now_ms: u64) -> Link {
@@ -99,6 +105,7 @@ pub fn Link.new(tx_key: [u8; 32], rx_key: [u8; 32], now_ms: u64) -> Link {
         heard_at: now_ms,
         pinged: false,
         next_message: 1u32,
+        stalled_since: .None,
     }
 }
 
@@ -155,6 +162,9 @@ pub fn Link.send_text(mut l: Link, channel: u8, text: str) fails { LinkError } {
         }
     }
     l.pump()?
+    let held: u64 = 0
+    for i in 0..l.waiting.len() { held += l.waiting[i].len() }
+    if held > MAX_WAITING { fail LinkError { why: "too much unsent data" } }
 }
 
 pub struct Inbound {
@@ -175,6 +185,7 @@ pub fn Link.receive(mut l: Link, frame: [u8], now_ms: u64) -> Option<Inbound> fa
         if count < ACK_BYTES || count > l.outstanding { fail LinkError { why: "bad acknowledgement" } }
         l.outstanding -= count
         l.pump()?
+        l.stalled_since = if l.waiting.len() > 0 { .Some(now_ms) } else { .None }
         return .None
     }
     if header == RECORD_PING {
@@ -237,8 +248,16 @@ fn Link.assemble(mut l: Link, channel: u8, chunk: [u8]) -> Option<Inbound> fails
     .Some(Inbound { channel, text })
 }
 
-/// Sends a ping after 20 s of silence and fails after 40 s.
+/// Sends a ping after 20 s of silence and fails after 40 s, or after 60 s without an
+/// acknowledgement that the window is waiting for.
 pub fn Link.tick(mut l: Link, now_ms: u64) fails { LinkError } {
+    if l.waiting.len() == 0 {
+        l.stalled_since = .None
+    } else if l.stalled_since is .Some(since) {
+        if now_ms >= since + STALL_AFTER_MS { fail LinkError { why: "the server stopped acknowledging data" } }
+    } else {
+        l.stalled_since = .Some(now_ms)
+    }
     let silent = if now_ms > l.heard_at { now_ms - l.heard_at } else { 0 }
     if silent >= DEAD_AFTER_MS { fail LinkError { why: "the server has been silent for 40 s" } }
     if silent >= PING_AFTER_MS && !l.pinged {
@@ -249,5 +268,9 @@ pub fn Link.tick(mut l: Link, now_ms: u64) fails { LinkError } {
 
 /// The latest moment at which [[Link.tick]] must run again.
 pub fn Link.next_tick(l: Link) -> u64 {
-    l.heard_at + if l.pinged { DEAD_AFTER_MS } else { PING_AFTER_MS }
+    let silence = l.heard_at + if l.pinged { DEAD_AFTER_MS } else { PING_AFTER_MS }
+    if l.waiting.len() == 0 { return silence }
+    // A stall not yet timed is due at once, so that the next tick can start its clock.
+    let stall = if l.stalled_since is .Some(since) { since + STALL_AFTER_MS } else { l.heard_at }
+    std.num.min<u64>(silence, stall)
 }

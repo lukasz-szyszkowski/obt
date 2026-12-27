@@ -42,3 +42,70 @@ test "the host list keeps keys and ignores unknown fields" {
     let hosts = decode_hosts(r#"{"hosts":[{"hostId":"h1","name":"Home","devicePublicKey":"K","role":"owner","x":{}}]}"#)?
     assert hosts.len() == 1 && hosts[0].id == "h1" && hosts[0].name == "Home" && hosts[0].online && hosts[0].key_pem == "K"
 }
+
+/// A host list with two hosts; the first carries `handovers` as its key handover list.
+priv fn list_with(handovers: str) -> str {
+    "{\"hosts\":[{\"hostId\":\"h\",\"name\":\"n\",\"devicePublicKey\":\"K\",\"keyHandovers\":${handovers}},{\"hostId\":\"h2\",\"name\":\"m\",\"devicePublicKey\":\"L\"}]}"
+}
+
+priv fn entries(count: u64) -> str {
+    let out = "["
+    for i in 0..count {
+        if i > 0 { out.push(",") }
+        out.push("{\"hostId\":\"h\",\"issuedAt\":1}")
+    }
+    out.push("]")
+    out
+}
+
+test "a broken key handover entry does not hide the host list" {
+    let broken: Vec<str> = [
+        "[5]",
+        "[{\"hostId\":\"h\",\"issuedAt\":\"soon\"}]",
+        "[{\"hostId\":\"h\",\"issuedAt\":-1}]",
+        "[{\"hostId\":7}]",
+        "[{\"hostId\":\"h\"},null]",
+        "7",
+    ]
+    for i in 0..broken.len() {
+        let hosts = decode_hosts(list_with(broken[i]))?
+        assert hosts.len() == 2 && hosts[0].handovers.len() == 0 && hosts[1].id == "h2"
+    }
+}
+
+test "more than 32 key handovers count as none" {
+    assert decode_hosts(list_with(entries(32)))?[0].handovers.len() == 32
+    let hosts = decode_hosts(list_with(entries(33)))?
+    assert hosts.len() == 2 && hosts[0].handovers.len() == 0
+}
+
+test "a changed key stays refused when the handover list is broken" {
+    let old = pem_of_key(std.crypto.ed25519_public([1u8; 32]))
+    let new = pem_of_key(std.crypto.ed25519_public([2u8; 32]))
+    let step = signed_handover([1u8; 32], [2u8; 32], [1u8; 32])
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hosts")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("hostId", "h")
+    w.field_str("devicePublicKey", new)
+    w.key("keyHandovers")
+    w.begin_array()
+    // A valid step followed by a broken one: the whole chain is dropped.
+    w.begin_object()
+    w.field_str("hostId", step.host_id)
+    w.field_u64("issuedAt", step.issued_at)
+    w.field_str("previousPublicKey", step.previous_key)
+    w.field_str("publicKey", step.next_key)
+    w.field_str("previousSignature", step.previous_signature)
+    w.field_str("signature", step.next_signature)
+    w.end_object()
+    w.u64(5)
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    let hosts = decode_hosts(w.finish())?
+    assert hosts.len() == 1 && trusted_key(old, hosts[0]) == old
+}

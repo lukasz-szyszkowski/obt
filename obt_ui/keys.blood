@@ -2,6 +2,11 @@ namespace obt_ui
 
 // Keys, paste and the mouse wheel.
 
+// An approval accepts an answer this long after it appears. Longer than the usual delay before a
+// held key starts to repeat, and repeats closer together than REPEAT_MS never count.
+const ARM_MS: u64 = 1000
+const REPEAT_MS: u64 = 150
+
 @derive(Copy)
 priv struct Key {
     priv code: u32
@@ -167,6 +172,7 @@ priv fn App.server_key(mut app: App, k: Key) -> tui.Action {
 priv fn App.scroll(mut app: App, dy: i64) {
     if app.current.is_empty() { return }
     let c = app.chat_at(app.current)
+    if dy < 0 { app.chats[c].retry_older() }
     app.chats[c].scroll(dy, app.view_w, app.wm, app.view_h.to_i64())
 }
 
@@ -198,9 +204,10 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     let page = if app.view_h > 2 { vh - 1 } else { 1 }
     if k.code == terminal.KEY_PAGE_UP || k.code == terminal.KEY_PAGE_DOWN {
         let up = k.code == terminal.KEY_PAGE_UP
-        if app.panel_overflow {
-            if !up { app.chats[c].panel_scroll += 3 }
-            if up { app.chats[c].panel_scroll = if app.chats[c].panel_scroll > 3 { app.chats[c].panel_scroll - 3 } else { 0 } }
+        let step = app.panel_step
+        if step > 0 {
+            if !up { app.chats[c].panel_scroll += step }
+            if up { app.chats[c].panel_scroll = app.chats[c].panel_scroll.saturating_sub(step) }
         } else {
             app.scroll(if up { 0 - page } else { page })
         }
@@ -222,6 +229,12 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     // Allow and deny have their own keys, which plain typing cannot produce.
     if app.chats[c].asks.len() > 0 && app.chats[c].asks[0].is_permit {
         if k.ctrl('y') || k.ctrl('n') {
+            let repeated = app.now_ms < app.decide_ms + REPEAT_MS
+            app.decide_ms = app.now_ms
+            // A key pressed before the request could be read must not answer it.
+            if repeated || app.chats[c].asks[0].request_id != app.shown_ask || app.now_ms < app.shown_ms + ARM_MS {
+                return .Redraw
+            }
             let id = app.chats[c].asks[0].request_id.clone()
             app.emit(.AnswerApproval(id.clone(), k.ctrl('y')))
             app.remove_ask(c, id)
@@ -240,6 +253,7 @@ priv fn App.chat_key(mut app: App, k: Key) -> tui.Action {
     let empty = app.chats[c].draft.is_empty()
     if empty && k.typed() && k.code == '?' { return app.open(.Help) }
     if empty && k.plain(terminal.KEY_HOME) {
+        app.chats[c].retry_older()
         app.chats[c].to_top(vh)
         return .Redraw
     }

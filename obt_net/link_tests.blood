@@ -97,3 +97,62 @@ test "silence brings one ping and then a failure" {
     a.tick(42000)?
     assert (try a.tick(62500)) is .Err(_)
 }
+
+/// Keeps `to` hearing from the other side, so that only the missing acknowledgements count.
+priv fn keep_alive(mut from: Link, mut to: Link, now: u64) fails { LinkError } {
+    from.control([RECORD_PING])?
+    let frames = from.take_out()
+    for i in 0..frames.len() {
+        let _ = to.receive(frames[i].view_of(), now)?
+    }
+}
+
+test "a window without acknowledgements breaks the connection after 60 s" {
+    let (a, b) = pair(0)
+    a.send_text(CHANNEL_RPC, long_text(1500000))?
+    // The stall is not timed yet, so a tick is due at once.
+    assert a.next_tick() == 0
+    a.tick(1000)?
+    keep_alive(mut b, mut a, 30000)?
+    a.tick(60999)?
+    keep_alive(mut b, mut a, 50000)?
+    assert a.next_tick() == 61000
+    let broken = try a.tick(61000)
+    assert broken is .Err(error) && error.why == "the server stopped acknowledging data"
+}
+
+test "an acknowledgement restarts the 60 s wait" {
+    let (a, b) = pair(0)
+    a.send_text(CHANNEL_RPC, long_text(1500000))?
+    a.tick(0)?
+    let frames = a.take_out()
+    for i in 0..frames.len() {
+        let _ = b.receive(frames[i].view_of(), 0)?
+    }
+    let acks = b.take_out()
+    for i in 0..acks.len() {
+        let _ = a.receive(acks[i].view_of(), 50000)?
+    }
+    a.tick(61000)?
+    keep_alive(mut b, mut a, 100000)?
+    a.tick(109999)?
+    assert (try a.tick(110000)) is .Err(_)
+}
+
+test "data piling up behind the window is bounded" {
+    let (a, _) = pair(0)
+    let text = long_text(2000000)
+    let sent = 0u64
+    let failed = false
+    while sent < 8 && !failed {
+        match try a.send_text(CHANNEL_RPC, text) {
+            .Ok(_) => sent += 1,
+            .Err(error) => {
+                assert error.why == "too much unsent data"
+                failed = true
+            },
+        }
+    }
+    // Four such messages fit in the window and the 8 MiB behind it.
+    assert failed && sent == 4
+}

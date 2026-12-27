@@ -8,6 +8,7 @@ const REQUEST_MS: u64 = 60000
 const SEND_GIVE_UP_MS: u64 = 120000
 const AGENTS_DEBOUNCE_MS: u64 = 300
 const PAGE_SIZE: str = "50"
+const STEP_LIMIT: u64 = 200
 const NEVER: u64 = 9223372036854775807
 
 pub enum Action {
@@ -93,6 +94,8 @@ pub struct Engine {
     have_agents: bool
     reads: Map<str, u64>
     busy: Map<str, str>
+    /// Step lines of running turns by turn id; the host only sends them one at a time.
+    steps: Map<str, Vec<obt_model.Step>>
     open_agent: str
     prompts: Map<str, str>
     approvals: Map<str, str>
@@ -124,6 +127,7 @@ pub fn Engine.new(dir: str) -> Engine {
         have_agents: false,
         reads: Map.new(),
         busy: Map.new(),
+        steps: Map.new(),
         open_agent: "",
         prompts: Map.new(),
         approvals: Map.new(),
@@ -166,7 +170,7 @@ pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.R
 }
 
 fn Engine.logged_out(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Fs } {
-    Account.forget(e.dir)
+    if e.account is .Some(account) { account.forget_rejected() }
     e.account = .None
     e.forget_server()
     e.hosts = []
@@ -175,10 +179,10 @@ fn Engine.logged_out(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.
     e.emit(obt_model.Event.LoggedOut)
 }
 
-/// Account service error: an expired session signs out, anything else waits for a retry.
+/// Account service error: a session confirmed as over signs out, anything else waits for a retry.
 fn Engine.account_failed(mut e: Engine, error: ApiError)
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if error.status == 401 {
+    if error.code == SESSION_REVOKED {
         e.logged_out()
         return
     }
@@ -259,6 +263,8 @@ fn Engine.disconnect(mut e: Engine) {
     e.pending = []
     e.page_loading = ""
     e.page_dirty = false
+    // The host sends the running calls again after a reconnect.
+    e.steps = Map.new()
 }
 
 fn Engine.lost(mut e: Engine, why: str) needs { std.sys.Clock, std.sys.Random } {
@@ -645,8 +651,12 @@ fn Engine.want_failed(mut e: Engine, want: Want, why: str) {
             e.emit(obt_model.Event.SendFailed(client_id.clone(), why.clone()))
         },
         .Page { agent_id, older } => {
-            if !older && e.page_loading == agent_id { e.page_loading = "" }
-            e.emit(obt_model.Event.Failure(why.clone()))
+            if older {
+                e.emit(obt_model.Event.OlderFailed(agent_id.clone(), why.clone()))
+            } else {
+                if e.page_loading == agent_id { e.page_loading = "" }
+                e.emit(obt_model.Event.Failure(why.clone()))
+            }
         },
         .ApprovalRead { .. } => (),
         _ => e.emit(obt_model.Event.Failure(why.clone())),
@@ -674,13 +684,17 @@ fn Engine.response(mut e: Engine, id: str, status: u64, body: str)
             e.lost("the server did not report its version (${status})")
             return
         }
+        // Hosts older than the prompt list have no such route.
+        if want is .PromptList && status == 404 { return }
         e.want_failed(want, error_text(status, body))
         return
     }
+    let asked = want.clone()
     try {
         e.accept(want, body)?
     } catch {
-        std.json.Bad { .. } => e.emit(obt_model.Event.Failure("unreadable server reply")),
+        // Also releases what waits for the reply; the next change asks again.
+        std.json.Bad { .. } => e.want_failed(asked, "unreadable server reply"),
         LinkError { why } => fail LinkError { why },
     }
 }
@@ -699,7 +713,8 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
             e.emit_agents()
         },
         .Page { agent_id, older } => {
-            let page = decode_page(body, older, e.names())?
+            let page = decode_page(body, older, e.names(), std.time.wall_ns() / 1000000)?
+            let turn = page.active_turn_id.clone()
             if !older && e.page_loading == agent_id {
                 e.page_loading = ""
                 if page.active_turn_id.len() > 0 {
@@ -707,6 +722,9 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
                 }
             }
             e.emit(obt_model.Event.PageLoaded(page))
+            // Steps that came before the page would be dropped as belonging to another turn.
+            let lines = e.steps.get(turn) ?? []
+            if lines.len() > 0 { e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines)) }
             if !older && e.page_dirty && agent_id == e.open_agent { e.fetch_latest()? }
         },
         .Queue { agent_id } => {
@@ -773,6 +791,50 @@ fn Engine.schedule_agents(mut e: Engine) needs { std.sys.Clock } {
     if e.agents_due_ms == NEVER { e.agents_due_ms = now_ms() + AGENTS_DEBOUNCE_MS }
 }
 
+// ---- turn steps ----
+
+/// Updates the line of the same call or adds one, as the official client does. False: no change.
+fn add_step(mut lines: Vec<obt_model.Step>, step: obt_model.Step) -> bool {
+    let n = lines.len()
+    if step.call_id.is_empty() {
+        if n > 0 && lines[n - 1].detail == step.detail && lines[n - 1].error == step.error { return false }
+    } else {
+        for i in 0..n {
+            let same_call = lines[i].call_id == step.call_id
+            // The line may have been announced before the call had an id.
+            let announced = i + 1 == n && lines[i].call_id.is_empty() && lines[i].error.is_empty() && lines[i].detail == step.detail
+            if same_call || announced {
+                if same_call && lines[i].detail == step.detail { return false }
+                lines[i].call_id = step.call_id.clone()
+                lines[i].detail = step.detail.clone()
+                return true
+            }
+        }
+    }
+    lines.push(step.clone())
+    if lines.len() > STEP_LIMIT { let _ = lines.try_remove(0) }
+    true
+}
+
+/// Puts the running calls nobody saw start before the first later call that is already listed.
+fn add_running(mut lines: Vec<obt_model.Step>, running: Vec<obt_model.Step>) {
+    let before = lines.len()
+    let i = running.len()
+    while i > 0 {
+        i -= 1
+        let known: Option<u64> = .None
+        for j in 0..lines.len() {
+            if lines[j].call_id == running[i].call_id { known = .Some(j) }
+        }
+        match known {
+            .Some(j) => before = j,
+            .None => try { lines.insert(before, running[i].clone())? } catch {
+                std.NotFound { .. } => lines.push(running[i].clone()),
+            },
+        }
+    }
+}
+
 // ---- host events ----
 
 fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails { LinkError } {
@@ -789,15 +851,27 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
         },
         .Completed { turn, status } => {
             let _ = e.busy.remove(turn.agent_id)
+            let _ = e.steps.remove(turn.turn_id)
             e.emit(obt_model.Event.TurnCompleted(turn.agent_id.clone(), status.clone()))
             e.emit_agents()
             e.schedule_agents()
             if turn.agent_id == e.open_agent { e.fetch_latest()? }
         },
-        .Progress { agent_id, detail } => {
-            if detail.len() > 0 { e.emit(obt_model.Event.TurnProgress(agent_id.clone(), detail.clone())) }
+        .Progress { agent_id, turn_id, shown, step } => {
+            let lines = e.steps.get(turn_id) ?? []
+            if !step.detail.trim().is_empty() && add_step(mut lines, step) {
+                e.steps.insert(turn_id.clone(), lines.clone())
+                e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines))
+            }
+            // After the steps: the status line wins over the last step.
+            if shown.len() > 0 { e.emit(obt_model.Event.TurnProgress(agent_id.clone(), shown.clone())) }
         },
-        .Steps { agent_id, steps } => e.emit(obt_model.Event.TurnSteps(agent_id.clone(), steps.clone())),
+        .Steps { agent_id, turn_id, steps } => {
+            let lines = e.steps.get(turn_id) ?? []
+            add_running(mut lines, steps)
+            e.steps.insert(turn_id.clone(), lines.clone())
+            e.emit(obt_model.Event.TurnSteps(agent_id.clone(), lines))
+        },
         .Asked(prompt) => {
             e.prompts.insert(prompt.request_id.clone(), prompt.agent_id.clone())
             e.emit(obt_model.Event.PromptAsked(prompt.clone()))
@@ -894,6 +968,8 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
         .RequestCode(email) => e.request_code(email),
         .VerifyCode(email, code) => e.verify_code(email, code),
         .Logout => {
+            // The relay session can only be ended while the account is still signed in.
+            e.forget_server()
             if e.account is .Some(account) { account.sign_out() }
             e.logged_out()
         },

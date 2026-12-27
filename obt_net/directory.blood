@@ -13,6 +13,8 @@ pub struct Handover {
     pub next_signature: str
 }
 
+const HANDOVER_LIMIT: u64 = 32
+
 pub struct Host {
     pub id: str
     pub name: str
@@ -25,21 +27,10 @@ pub fn decode_hosts(body: str) -> Vec<Host> fails { std.json.Bad } {
     let out: Vec<Host> = []
     let list = std.json.Cursor.new(body).field("hosts")?
     while list.next_elem()? is .Some(item) {
+        // A broken or oversized chain counts as none: the pinned key then stays in force.
         let handovers: Vec<Handover> = []
         if item.opt_field("keyHandovers")? is .Some(steps) {
-            if steps.kind()? is .Array {
-                let walk = steps
-                while walk.next_elem()? is .Some(step) {
-                    handovers.push(Handover {
-                        host_id: step.str_or("hostId", "")?,
-                        issued_at: step.u64_or("issuedAt", 0)?,
-                        previous_key: step.str_or("previousPublicKey", "")?,
-                        next_key: step.str_or("publicKey", "")?,
-                        previous_signature: step.str_or("previousSignature", "")?,
-                        next_signature: step.str_or("signature", "")?,
-                    })
-                }
-            }
+            handovers = try { decode_handovers(steps)? } catch { std.json.Bad { .. } => Vec.new() }
         }
         out.push(Host {
             id: item.str_or("hostId", "")?,
@@ -48,6 +39,24 @@ pub fn decode_hosts(body: str) -> Vec<Host> fails { std.json.Bad } {
             online: item.bool_or("online", true)?,
             key_pem: item.str_or("devicePublicKey", "")?,
             handovers,
+        })
+    }
+    out
+}
+
+fn decode_handovers(steps: std.json.Cursor) -> Vec<Handover> fails { std.json.Bad } {
+    let out: Vec<Handover> = []
+    if !(steps.kind()? is .Array) { return out }
+    let walk = steps
+    while walk.next_elem()? is .Some(step) {
+        if out.len() >= HANDOVER_LIMIT { return Vec.new() }
+        out.push(Handover {
+            host_id: step.str_or("hostId", "")?,
+            issued_at: step.u64_or("issuedAt", 0)?,
+            previous_key: step.str_or("previousPublicKey", "")?,
+            next_key: step.str_or("publicKey", "")?,
+            previous_signature: step.str_or("previousSignature", "")?,
+            next_signature: step.str_or("signature", "")?,
         })
     }
     out
