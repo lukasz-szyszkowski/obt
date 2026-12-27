@@ -1,12 +1,21 @@
 namespace obt_ui
 
-// The window that finds things by typing. So far it switches agents.
+// The window that finds servers, agents, channels, folders, threads and actions by typing, the
+// list of servers, renaming a thread and the question before signing out.
 
 const RECENT: u64 = 20
+const RECENT_SHOWN: u64 = 5
+const SUGGESTED_SHOWN: u64 = 3
+const PALETTE_COLS: u64 = 72
+const PALETTE_ROWS: u64 = 16
+const TITLE_CHARS: u64 = 120
 
 /// What the window searches.
 @derive(Copy, Eq)
 pub enum Scope { All, Agents, Channels, Threads, Servers, Actions }
+
+@derive(Copy, Eq)
+enum PaletteView { Find, Rename, SignOut }
 
 pub struct Palette {
     pub finder: tui.TextInputState
@@ -14,68 +23,444 @@ pub struct Palette {
     pub scope: Scope
     // Last choices, newest first, in a form only the palette reads.
     pub recent: Vec<str>
+    view: PaletteView
+    // The thread being renamed, and its new title.
+    renaming: obt_model.ChatRef
+    field: tui.TextInputState
+    back: Panel
 }
 
 pub fn Palette.new() -> Palette {
-    Palette { finder: tui.TextInputState.single_line(), pick: 0, scope: .All, recent: [] }
+    Palette {
+        finder: tui.TextInputState.single_line(), pick: 0, scope: .All, recent: [], view: .Find,
+        renaming: obt_model.ChatRef.main(""), field: tui.TextInputState.single_line(), back: .None,
+    }
 }
 
+/// One entry of the window.
+struct PaletteItem {
+    // Which narrowing keeps it; `All` for what only the full list holds.
+    kind: Scope
+    // How the list of recent choices names it.
+    key: str
+    act: Act
+    mark: str
+    title: str
+    detail: str
+    // Shortcut or state at the right edge.
+    right: str
+    // Time of the last change, for the age at the right edge: from the host, or since a request.
+    updated_at: str
+    since_ms: u64
+    // The agent or channel of a thread: searched like a name.
+    also: str
+    // More words it is found by.
+    words: str
+    // Heading above it; "" for none.
+    section: str
+    // It needs the host and there is no connection.
+    off: bool
+}
+
+fn item(kind: Scope, key: str, move act: Act, mark: str, title: str) -> PaletteItem {
+    PaletteItem {
+        kind, key: key.clone(), act, mark: mark.clone(), title: title.clone(), detail: "", right: "",
+        updated_at: "", since_ms: 0, also: "", words: "", section: "", off: false,
+    }
+}
+
+// ---- opening ----
+
 pub fn App.open_palette(mut app: App, scope: Scope) -> tui.Action {
-    app.panel = .Palette
+    let back = app.return_to(app.palette.back)
+    app.card_disarm()
+    app.palette.back = back
+    app.palette.view = .Find
     app.palette.finder = tui.TextInputState.single_line()
     app.palette.pick = 0
     app.palette.scope = scope
+    if scope == .Servers {
+        for i in 0..app.servers.len() {
+            if app.servers[i].id == app.server_id { app.palette.pick = i }
+        }
+    }
+    app.panel = .Palette
     .Redraw
 }
 
-/// Indexes of agents matching the typed text, best first.
-pub fn App.matches(app: App) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let needle = app.palette.finder.text()
-    if needle.is_empty() {
-        for i in 0..app.agents.len() { out.push(i) }
-        return out
+/// The window that renames a thread.
+fn App.open_rename(mut app: App, chat: obt_model.ChatRef) -> tui.Action {
+    if !app.features.rename || !real_thread(chat) { return .Redraw }
+    let back = app.return_to(app.palette.back)
+    let title = if app.listed_thread(chat) is .Some(t) { t.title.clone() } else { "" }
+    app.card_disarm()
+    app.palette.back = back
+    app.palette.view = .Rename
+    app.palette.renaming = chat.clone()
+    app.palette.field = tui.TextInputState.single_line()
+    if !title.is_empty() { app.palette.field.set_text(move title) }
+    app.panel = .Palette
+    .Redraw
+}
+
+/// Actions that open a window of their own.
+pub fn App.palette_act(mut app: App, act: Act) -> tui.Action {
+    match act {
+        .RenameThread => {
+            // From the list it is the selected row, not the thread on screen.
+            let chat = app.current.clone()
+            if app.list_row() is .Some(row) && row.target is .Some(.Chat(c)) { chat = c.clone() }
+            return app.open_rename(chat)
+        },
+        .SignOut => {
+            let back = app.return_to(app.palette.back)
+            app.card_disarm()
+            app.palette.back = back
+            app.palette.view = .SignOut
+            // Cancel is chosen at first: a stray Enter must not sign out.
+            app.palette.pick = 0
+            app.panel = .Palette
+        },
+        _ => {},
     }
-    let matcher = fuzzy.Matcher.new(.Smart)
-    let scores: Vec<i64> = []
-    for i in 0..app.agents.len() {
-        if matcher.score_only(needle, app.agents[i].name) is .Some(score) {
-            let at = out.len()
-            while at > 0 && scores[at - 1] < score { at -= 1 }
-            out.insert(at, i) catch { std.NotFound { .. } => out.push(i) }
-            scores.insert(at, score) catch { std.NotFound { .. } => scores.push(score) }
+    .Redraw
+}
+
+// ---- entries ----
+
+/// The key of a conversation in the list of recent choices.
+fn recent_key(chat: obt_model.ChatRef) -> str {
+    if chat.is_unknown() { return recent_key(chat.root()) }
+    if !chat.is_main() { return "/${chat.owner_key()}/${chat.thread_id}" }
+    if chat.is_agent() { "@${chat.owner_id}" } else { "#${chat.owner_id}" }
+}
+
+priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, mark: str) -> str {
+    let permit = false
+    let question = false
+    if chat.is_main() {
+        let (p, q) = app.asking(chat)
+        permit = p
+        question = q
+    } else if app.chat_index(chat) is .Some(c) {
+        for i in 0..app.chats[c].cards.asks.len() {
+            if app.chats[c].cards.asks[i].is_permit { permit = true } else { question = true }
+        }
+    }
+    if permit { "!" } else if question { "?" } else { mark.clone() }
+}
+
+priv fn App.where_it_is(app: App, owner_id: str) -> str {
+    let folder = app.folder_of(owner_id)
+    if folder.is_empty() { "" } else { app.folder_path(folder) }
+}
+
+priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
+    for a in app.agents {
+        let chat = obt_model.ChatRef.main(a.id)
+        let it = item(.Agents, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "@"), a.name)
+        it.detail = app.where_it_is(a.id)
+        it.also = it.detail.clone()
+        it.words = a.title.clone()
+        it.updated_at = a.updated_at.clone()
+        out.push(move it)
+    }
+    for c in app.channels {
+        if c.archived || !c.parent_id.is_empty() { continue }
+        let chat = obt_model.ChatRef.channel(c.id)
+        let it = item(.Channels, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "#"), c.name)
+        it.detail = app.where_it_is(c.id)
+        it.also = it.detail.clone()
+        it.words = c.title.clone()
+        it.updated_at = c.updated_at.clone()
+        out.push(move it)
+    }
+}
+
+priv fn App.thread_item(app: App, chat: obt_model.ChatRef, title: str, updated_at: str, mut out: Vec<PaletteItem>) {
+    let name = if title.is_empty() { "Thread" } else { title.clone() }
+    let it = item(.Threads, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "/"), name)
+    it.detail = app.owner_label(chat)
+    it.also = it.detail.clone()
+    it.updated_at = updated_at.clone()
+    out.push(move it)
+}
+
+priv fn App.threads_of(app: App, owner: obt_model.ChatRef, mut out: Vec<PaletteItem>) {
+    let listed = try { app.threads.get(owner.owner_key())? } catch { std.NotFound { .. } => return }
+    for t in listed {
+        if t.state == .Archived { continue }
+        let chat = obt_model.ChatRef { kind: owner.kind, owner_id: owner.owner_id.clone(), thread_id: t.id.clone() }
+        app.thread_item(chat, t.title, t.updated_at, mut out)
+    }
+}
+
+priv fn App.thread_items(app: App, mut out: Vec<PaletteItem>) {
+    for a in app.agents { app.threads_of(obt_model.ChatRef.main(a.id), mut out) }
+    for c in app.channels {
+        if c.archived { continue }
+        if c.parent_id.is_empty() {
+            app.threads_of(obt_model.ChatRef.channel(c.id), mut out)
+            continue
+        }
+        // A thread of a channel that only the list of channels knows about.
+        let chat = obt_model.ChatRef { kind: .Channel, owner_id: c.parent_id.clone(), thread_id: c.id.clone() }
+        if app.listed_thread(chat).is_none() { app.thread_item(chat, c.name, c.updated_at, mut out) }
+    }
+}
+
+/// What is known of a server: of the connected one from what is on screen, else as last seen.
+priv fn App.server_note(app: App, i: u64) -> str {
+    let here = app.servers[i].id == app.server_id
+    let waiting = if here { app.waiting().len() } else { app.servers[i].waiting.len() }
+    let unread = if here { app.unread_mains().len() } else { app.servers[i].unread }
+    let news = if waiting > 0 { "$waiting waiting" } else if unread > 0 { "$unread unread" } else { "" }
+    if here {
+        return match app.link {
+            .Online => news,
+            .Connecting => "connecting…",
+            .Offline => "offline",
+        }
+    }
+    let seen = app.servers[i].seen_ms
+    let age = if seen > 0 && app.wall_ms > seen + 60000 { "${age_text(app.wall_ms - seen)} ago" } else { "" }
+    match app.servers[i].state {
+        .Connecting => "connecting…",
+        .Offline => if age.is_empty() { "offline" } else { "offline · seen $age" },
+        .Online => if age.is_empty() || news.is_empty() { news } else { "$news · $age" },
+        .Unknown => if news.is_empty() { "unknown" } else if age.is_empty() { news } else { "$news · $age" },
+    }
+}
+
+priv fn App.server_glyph(app: App, i: u64) -> str {
+    let state = app.servers[i].state
+    if app.servers[i].id == app.server_id {
+        state = match app.link {
+            .Online => .Online,
+            .Connecting => .Connecting,
+            .Offline => .Offline,
+        }
+    }
+    match state {
+        .Online => "●",
+        .Connecting => "◌",
+        .Offline => "○",
+        .Unknown => "·",
+    }
+}
+
+/// `window`: the list of servers, which shows states instead of the shortcut.
+priv fn App.server_items(app: App, window: bool, mut out: Vec<PaletteItem>) {
+    let shortcut = keys_of(.Palette(.Servers))
+    for i in 0..app.servers.len() {
+        let here = app.servers[i].id == app.server_id
+        let note = app.server_note(i)
+        let id = app.servers[i].id.clone()
+        let mark = if window { app.server_glyph(i) } else { ":" }
+        let it = item(.Servers, ":$id", .SelectServer(id), mark, app.servers[i].name)
+        if window {
+            it.detail = if here { "current" } else { "" }
+            it.right = move note
+        } else {
+            it.detail = if note.is_empty() { "server" } else { "server · $note" }
+            it.right = shortcut.clone()
+        }
+        it.words = "server vps machine"
+        out.push(move it)
+    }
+}
+
+priv fn App.folder_items(app: App, mut out: Vec<PaletteItem>) {
+    for id in app.folder_order() {
+        let it = item(.All, "f$id", .Menu(.Folder(id.clone())), "▸", app.folder_path(id))
+        it.detail = "folder"
+        it.words = "folder"
+        out.push(move it)
+    }
+}
+
+priv fn App.action_items(app: App, mut out: Vec<PaletteItem>) {
+    let offline = app.link != .Online
+    for spec in app.actions() {
+        let it = item(.Actions, ">${spec.id}", spec.act.clone(), ">", spec.title)
+        it.right = spec.keys.clone()
+        it.words = spec.words.clone()
+        it.off = offline && needs_host(spec.act)
+        if it.off { it.right = "offline" }
+        out.push(move it)
+    }
+}
+
+/// Everything that can be found, in the order that breaks ties.
+priv fn App.all_items(app: App, servers_window: bool) -> Vec<PaletteItem> {
+    let out: Vec<PaletteItem> = []
+    app.chat_items(mut out)
+    app.server_items(servers_window, mut out)
+    app.thread_items(mut out)
+    app.folder_items(mut out)
+    app.action_items(mut out)
+    out
+}
+
+priv fn App.waiting_items(app: App, mut out: Vec<PaletteItem>) {
+    for w in app.waiting() {
+        let chat = if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
+        let title = if !w.thread_title.is_empty() { w.thread_title.clone() } else if w.chat.is_main() { "Main" } else { "Thread" }
+        let mark = if w.kind == .Approval { "!" } else { "?" }
+        let it = item(.All, recent_key(chat), .OpenChat(chat.clone()), mark, title)
+        let who = if w.channel_name.is_empty() { w.agent_name.clone() } else { "# ${w.channel_name}" }
+        it.detail = "$who · ${app.server_name}"
+        it.since_ms = w.since_ms
+        it.section = "WAITING FOR YOU"
+        out.push(move it)
+    }
+}
+
+// ---- searching ----
+
+/// The narrowing in force and the words typed, without the leading sign.
+priv fn App.query(app: App) -> (Scope, str) {
+    let text = app.palette.finder.text()
+    if text.is_empty() { return (app.palette.scope, "") }
+    let scope: Scope = match text.byte(0) {
+        64u8 => .Agents,
+        35u8 => .Channels,
+        47u8 => .Threads,
+        58u8 => .Servers,
+        62u8 => .Actions,
+        _ => return (app.palette.scope, text.trim().clone()),
+    }
+    (scope, text[1..text.len()].clone().trim().clone())
+}
+
+priv fn has_key(list: Vec<PaletteItem>, key: str) -> bool {
+    for x in list {
+        if x.key == key { return true }
+    }
+    false
+}
+
+/// Whether a word of `words` starts with `term`, whatever the case.
+priv fn starts_word(words: str, term: str) -> bool {
+    let n = words.len()
+    let m = term.len()
+    if m == 0 || m > n { return false }
+    for at in 0..=n - m {
+        if at > 0 && words.byte(at - 1) != 32u8 { continue }
+        let same = for i in 0..m {
+            if lower_byte(words.byte(at + i)) != lower_byte(term.byte(i)) { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// How well an entry matches every typed word; None when one of them does not.
+priv fn rank(mut matcher: fuzzy.Matcher, terms: Vec<str>, it: PaletteItem) -> Option<i64> {
+    let total: i64 = 0
+    for term in terms {
+        let best: i64 = std.i64.MIN
+        if matcher.score_only(term, it.title) is .Some(s) { best = s * 2 }
+        if !it.also.is_empty() && matcher.score_only(term, it.also) is .Some(s) { best = std.num.max<i64>(best, s) }
+        if starts_word(it.words, term) { best = std.num.max<i64>(best, term.len().to_i64() * 24) }
+        if best == std.i64.MIN { return .None }
+        total += best
+    }
+    .Some(total)
+}
+
+priv fn App.recent_at(app: App, key: str) -> Option<u64> {
+    for i in 0..app.palette.recent.len() {
+        if app.palette.recent[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Waiting chats, then the last choices, then what fits this place.
+priv fn App.home_items(app: App) -> Vec<PaletteItem> {
+    let out: Vec<PaletteItem> = []
+    app.waiting_items(mut out)
+    let all = app.all_items(false)
+    let here = recent_key(app.current)
+    let server = ":${app.server_id}"
+    let shown: u64 = 0
+    for key in app.palette.recent {
+        if shown == RECENT_SHOWN { break }
+        if key == here || key == server || has_key(out, key) { continue }
+        for x in all {
+            if x.key != key { continue }
+            let it = x.clone()
+            it.section = "RECENT"
+            out.push(move it)
+            shown += 1
+            break
+        }
+    }
+    let suggested: [str; 11] = [
+        ">rename", ">archive", ">stop", ">reconnect", ">new-thread", ">queue", ">next-waiting",
+        ">mouse", ">menu", ">copy-reply", ">help",
+    ]
+    let offered: u64 = 0
+    for i in 0..11u64 {
+        if offered == SUGGESTED_SHOWN { break }
+        if has_key(out, suggested[i]) { continue }
+        for x in all {
+            if x.key != suggested[i] { continue }
+            let it = x.clone()
+            it.section = "SUGGESTED"
+            out.push(move it)
+            offered += 1
+            break
         }
     }
     out
 }
 
-priv fn App.palette_rows(app: App, width: u64, height: u64) -> Vec<Line> {
-    let out: Vec<Line> = [line("Go to agent", St { ink: .Accent, bold: true })]
-    out.push(field_line(app, app.palette.finder.text(), app.palette.finder.caret(), false, true, width, "› "))
-    let found = app.matches()
-    let room = if height > 4 { height - 4 } else { 1 }
-    let from = window_start(found.len(), room, app.palette.pick)
-    for i in from..found.len() {
-        if i >= from + room { break }
-        let a = found[i]
-        let on = i == app.palette.pick
-        let l = line(if on { "❯ " } else { "  " }, St { ink: .Accent, bold: true })
-        l.add(app.cut(app.agents[a].name, if width > 4 { width - 4 } else { 1 }), St { reverse: on })
-        let used = l.cols(app.wm)
-        if !app.agents[a].title.is_empty() && width > used + 6 { l.add(app.cut("  ${app.agents[a].title}", width - used), dim()) }
-        out.push(move l)
+/// The entries for what is typed, in the order shown.
+fn App.matches(app: App) -> Vec<PaletteItem> {
+    let (scope, needle) = app.query()
+    let window = app.palette.scope == .Servers
+    if needle.is_empty() && scope == .All { return app.home_items() }
+    let out: Vec<PaletteItem> = []
+    let all = app.all_items(window)
+    if needle.is_empty() {
+        // One kind: the recent choices first, the rest as the host orders them.
+        if scope != .Servers {
+            for key in app.palette.recent {
+                for x in all {
+                    if x.kind == scope && x.key == key { out.push(x.clone()) }
+                }
+            }
+        }
+        for x in all {
+            if x.kind == scope && !has_key(out, x.key) { out.push(x.clone()) }
+        }
+        return out
     }
-    if found.len() == 0 { out.push(line("  No matches.", dim())) }
-    out.push(blank())
-    out.push(app.one("↑↓ select · Enter open · Esc close", dim(), width))
+    let terms: Vec<str> = []
+    for t in needle.split(" ") {
+        if !t.is_empty() { terms.push(t.clone()) }
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let scored: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        if scope != .All && all[i].kind != scope { continue }
+        let .Some(score) = rank(mut matcher, terms, all[i]) else { continue }
+        if all[i].mark == "!" || all[i].mark == "?" { score += 30 }
+        if app.recent_at(all[i].key) is .Some(at) && at < RECENT { score += (RECENT - at).to_i64() }
+        scored.push((score, i))
+    }
+    scored.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    for hit in scored {
+        let (_, i) = hit
+        out.push(all[i].clone())
+    }
     out
 }
 
-pub fn App.palette_draw(app: App, mut screen: Vec<Line>) {
-    let area = app.layout
-    let rows = app.palette_rows(area.body_w, area.body_h)
-    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
-}
+// ---- input ----
 
 priv fn App.remember(mut app: App, choice: str) {
     let recent: Vec<str> = [choice.clone()]
@@ -85,25 +470,65 @@ priv fn App.remember(mut app: App, choice: str) {
     app.palette.recent = move recent
 }
 
-pub fn App.palette_input(mut app: App, input: Input) -> tui.Action {
+/// Puts back the last thing undone in the message box.
+priv fn App.redo_edit(mut app: App) {
+    let c = app.chat_at(app.current)
+    let _ = app.chats[c].draft.handle_key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT })
+}
+
+priv fn App.run_item(mut app: App, it: PaletteItem) -> tui.Action {
+    if it.off { return .Redraw }
+    app.remember(it.key)
+    app.panel = app.palette.back
+    match it.act {
+        .SelectServer(id) => if id != app.server_id { return app.perform(.SelectServer(id.clone())) },
+        .ArchiveThread => app.archive_thread(app.current.clone()),
+        // "This thread" is the one on screen, whatever row the list has selected.
+        .RenameThread => return app.open_rename(app.current.clone()),
+        .Redo => app.redo_edit(),
+        _ => return app.perform(it.act.clone()),
+    }
+    .Redraw
+}
+
+priv fn App.step_pick(mut app: App, count: u64, dy: i64) -> tui.Action {
+    if count == 0 { return .None }
+    let to = std.num.clamp<i64>(app.palette.pick.to_i64() + dy, 0, count.to_i64() - 1).to_u64()
+    if to == app.palette.pick { return .None }
+    app.palette.pick = to
+    .Redraw
+}
+
+priv fn App.close_palette(mut app: App) -> tui.Action {
+    app.panel = app.palette.back
+    .Redraw
+}
+
+priv fn App.find_input(mut app: App, input: Input) -> tui.Action {
     match input {
         .Key(k) => {
-            let found = app.matches()
-            if k.code == terminal.KEY_ESCAPE || k.ctrl('k') {
-                app.panel = .None
-            } else if k.code == terminal.KEY_UP {
-                if app.palette.pick > 0 { app.palette.pick -= 1 }
-            } else if k.code == terminal.KEY_DOWN {
-                if app.palette.pick + 1 < found.len() { app.palette.pick += 1 }
-            } else if k.plain(terminal.KEY_ENTER) {
-                if app.palette.pick < found.len() {
-                    let id = app.agents[found[app.palette.pick]].id.clone()
-                    app.remember("@$id")
-                    app.switch_to(obt_model.ChatRef.main(id))
+            if k.code == terminal.KEY_ESCAPE { return app.close_palette() }
+            if app.key_act(k) is .Some(act) {
+                if act == Act.Palette(.All) || act == Act.Palette(.Agents) { return app.close_palette() }
+                if act == Act.Palette(.Servers) {
+                    app.panel = app.palette.back
+                    return app.open_palette(.Servers)
                 }
-            } else if app.palette.finder.handle_key(k.event()) == .Changed {
-                app.palette.pick = 0
+                if act == Act.Reconnect && app.palette.scope == .Servers {
+                    app.emit(.Reconnect)
+                    return .Redraw
+                }
             }
+            if k.code == terminal.KEY_UP { return app.step_pick(app.matches().len(), -1) }
+            if k.code == terminal.KEY_DOWN { return app.step_pick(app.matches().len(), 1) }
+            if k.code == terminal.KEY_PAGE_UP { return app.step_pick(app.matches().len(), -8) }
+            if k.code == terminal.KEY_PAGE_DOWN { return app.step_pick(app.matches().len(), 8) }
+            if k.plain(terminal.KEY_ENTER) {
+                let found = app.matches()
+                if app.palette.pick >= found.len() { return .Redraw }
+                return app.run_item(found[app.palette.pick])
+            }
+            if app.palette.finder.handle_key(k.event()) == .Changed { app.palette.pick = 0 }
             .Redraw
         },
         .Paste(text) => {
@@ -111,15 +536,275 @@ pub fn App.palette_input(mut app: App, input: Input) -> tui.Action {
             app.palette.pick = 0
             .Redraw
         },
+        .Wheel(dy) => app.step_pick(app.matches().len(), dy),
+    }
+}
+
+priv fn App.rename_input(mut app: App, input: Input) -> tui.Action {
+    match input {
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE { return app.close_palette() }
+            if k.plain(terminal.KEY_ENTER) {
+                let title = app.palette.field.text().trim().clone()
+                // An empty or too long title stays in the box.
+                if title.is_empty() || char_count(title) > TITLE_CHARS { return .Redraw }
+                let chat = app.palette.renaming.clone()
+                let old = if app.listed_thread(chat) is .Some(t) { t.title.clone() } else { "" }
+                app.panel = app.palette.back
+                if app.link != .Online {
+                    app.notice = "Offline. The thread was not renamed."
+                } else if title != old && app.features.rename {
+                    app.emit(.RenameThread(move chat, move title))
+                }
+                return .Redraw
+            }
+            let _ = app.palette.field.handle_key(k.event())
+            .Redraw
+        },
+        .Paste(text) => {
+            let _ = app.palette.field.paste(text.trim())
+            .Redraw
+        },
         .Wheel(_) => .None,
     }
 }
 
-/// Actions that open a window of their own.
-pub fn App.palette_act(mut app: App, act: Act) -> tui.Action {
-    match act {
-        .SignOut => app.emit(.Logout),
-        _ => {},
+priv fn App.sign_out_input(mut app: App, input: Input) -> tui.Action {
+    match input {
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE { return app.close_palette() }
+            if k.code == terminal.KEY_UP { return app.step_pick(2, -1) }
+            if k.code == terminal.KEY_DOWN { return app.step_pick(2, 1) }
+            if k.plain(terminal.KEY_TAB) {
+                app.palette.pick = 1 - std.num.min<u64>(app.palette.pick, 1)
+                return .Redraw
+            }
+            if k.plain(terminal.KEY_ENTER) {
+                if app.palette.pick == 1 { app.emit(.Logout) }
+                return app.close_palette()
+            }
+            .None
+        },
+        .Paste(_) => .None,
+        .Wheel(dy) => app.step_pick(2, if dy < 0 { -1 } else { 1 }),
     }
-    .Redraw
+}
+
+pub fn App.palette_input(mut app: App, input: Input) -> tui.Action {
+    match app.palette.view {
+        .Find => app.find_input(input),
+        .Rename => app.rename_input(input),
+        .SignOut => app.sign_out_input(input),
+    }
+}
+
+// ---- drawing ----
+
+/// "now", "5m", "3h", "2d".
+fn age_text(ms: u64) -> str {
+    let minutes = ms / 60000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    let hours = minutes / 60
+    if hours < 24 { "${hours}h" } else { "${hours / 24}d" }
+}
+
+/// Milliseconds since 1970 of a time of the host.
+fn host_ms(text: str, limit: u64) -> Option<u64> {
+    let at = try std.time.parse_rfc3339(text)
+    let start = try std.time.parse_rfc3339("1970-01-01T00:00:00Z")
+    let .Ok(when) = at else { return .None }
+    let .Ok(epoch) = start else { return .None }
+    // `Timestamp` gives no number, so it is searched for.
+    let low: u64 = 0
+    let high = limit
+    while low < high {
+        let mid = low + (high - low + 1) / 2
+        let probe = try std.time.add(epoch, std.time.millis(mid.to_i64()))
+        let .Ok(t) = probe else { return .None }
+        if t <= when { low = mid } else { high = mid - 1 }
+    }
+    .Some(low)
+}
+
+priv fn App.right_text(app: App, it: PaletteItem) -> str {
+    if !it.right.is_empty() || app.wall_ms == 0 { return it.right.clone() }
+    if it.since_ms > 0 { return age_text(app.wall_ms.saturating_sub(it.since_ms)) }
+    if it.updated_at.is_empty() { return "" }
+    if host_ms(it.updated_at, app.wall_ms) is .Some(at) { return age_text(app.wall_ms - at) }
+    ""
+}
+
+/// The name with the typed letters in bold.
+priv fn App.marked_name(app: App, mut out: Line, name: str, terms: Vec<str>, base: St) {
+    let bold: Vec<u64> = []
+    let matcher = fuzzy.Matcher.new(.Smart)
+    for term in terms {
+        let .Some(found) = matcher.match_indices(term, name) else { continue }
+        for p in found.positions { bold.push(p) }
+    }
+    let strong = base
+    strong.bold = true
+    strong.underline = true
+    let start: u64 = 0
+    let on = false
+    let pos: u64 = 0
+    while pos < name.len() {
+        let hit = bold.contains(pos)
+        if hit != on {
+            if pos > start { out.add(name[start..pos].clone(), if on { strong } else { base }) }
+            start = pos
+            on = hit
+        }
+        pos = std.text.next_grapheme(name, pos)
+    }
+    if name.len() > start { out.add(name[start..name.len()].clone(), if on { strong } else { base }) }
+}
+
+priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on: bool) -> Line {
+    let right = app.right_text(it)
+    let right_cols = ui.tokens.str_width_with(right, app.wm)
+    let mark_st: St = if it.mark == "!" {
+        St { ink: .Warn, bold: true }
+    } else if it.mark == "?" {
+        St { ink: .Accent, bold: true }
+    } else {
+        St { ink: .Dim }
+    }
+    let l = line(if on { "▌" } else { " " }, St { ink: .Accent, bold: true })
+    l.add(it.mark, mark_st)
+    l.add(" ", St {})
+    let used = l.cols(app.wm)
+    let keep = if right_cols > 0 { right_cols + 3 } else { 1 }
+    let room = if inner > used + keep { inner - used - keep } else { 1 }
+    let name = if it.kind == .Actions { app.cut(it.title, room) } else { app.name_fit(it.title, room) }
+    app.marked_name(mut l, name, terms, if it.off { dim() } else { St {} })
+    let taken = l.cols(app.wm) - used
+    if !it.detail.is_empty() && room > taken + 9 { l.add("   ${app.cut(it.detail, room - taken - 3)}", dim()) }
+    if right_cols > 0 {
+        let at = l.cols(app.wm)
+        if inner > at + right_cols + 1 { l.add(spaces(inner - at - right_cols - 1), St {}) }
+        l.add(right, dim())
+    }
+    if !it.off && !(it.act == Act.ArchiveThread) && !(it.act == Act.Redo) {
+        for s in 0..l.spans.len() { l.spans[s].hit = .Some(it.act.clone()) }
+    }
+    l
+}
+
+priv fn App.empty_note(app: App, scope: Scope, needle: str) -> str {
+    if !needle.is_empty() { return "Nothing matches “$needle”." }
+    match scope {
+        .Agents => "No agents on this server yet.",
+        .Channels => "No channels on this server.",
+        .Threads => "No threads yet.",
+        .Servers => "No servers on this account. Add one in the OpenBot app, then press Ctrl+R.",
+        _ => "Type to search.",
+    }
+}
+
+priv fn App.find_window(app: App, width: u64, height: u64) -> Vec<Line> {
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let servers = app.palette.scope == .Servers
+    let (scope, needle) = app.query()
+    let terms: Vec<str> = []
+    for t in needle.split(" ") {
+        if !t.is_empty() { terms.push(t.clone()) }
+    }
+    // The list of servers has no input line until something is typed.
+    let input = !servers || !app.palette.finder.is_empty()
+    let around: u64 = if input { 6 } else { 4 }
+    let total = std.num.min<u64>(PALETTE_ROWS, height)
+    let room = if total > around { total - around } else { 1 }
+
+    let found = app.matches()
+    // Headings take rows of their own; `at[i]` is the entry of row i, or none.
+    let at: Vec<Option<u64>> = []
+    let section = ""
+    let picked: u64 = 0
+    for i in 0..found.len() {
+        if found[i].section != section {
+            section = found[i].section.clone()
+            if !section.is_empty() { at.push(.None) }
+        }
+        if i == app.palette.pick { picked = at.len() }
+        at.push(.Some(i))
+    }
+    let from = window_start(at.len(), room, picked)
+    let rows: Vec<Line> = []
+    let marked: u64 = std.u64.MAX
+    for r in from..at.len() {
+        if r >= from + room { break }
+        match at[r] {
+            .Some(i) => {
+                let on = i == app.palette.pick
+                if on { marked = rows.len() }
+                rows.push(app.item_row(found[i], terms, inner, on))
+            },
+            // The heading of the entry below.
+            .None => {
+                // A heading with nothing under it is left out.
+                if r + 1 < from + room && at.get_view(r + 1) is .Some(.Some(i)) { rows.push(app.one(" ${found[i].section}", St { ink: .Dim, bold: true }, inner)) }
+            },
+        }
+    }
+    if found.len() == 0 { app.wrapped(mut rows, app.empty_note(scope, needle), dim(), inner, " ") }
+
+    let foot = if servers {
+        app.one(if app.link == .Online { " Enter switch · Esc close" } else { " Enter switch · Ctrl+R reconnect · Esc close" }, dim(), inner)
+    } else {
+        let keys = " ↑↓ select · Enter run"
+        let signs = "@agent #channel /thread :server >action "
+        if ui.tokens.str_width_with(keys, app.wm) + signs.len() + 2 > inner { signs = "@ # / : > " }
+        let l = line(app.cut(keys, inner), dim())
+        let used = l.cols(app.wm)
+        if inner > used + signs.len() { l.add("${spaces(inner - used - signs.len())}$signs", dim()) }
+        l
+    }
+    let sections: Vec<Vec<Line>> = []
+    if input { sections.push([field_line(app, app.palette.finder.text(), app.palette.finder.caret(), false, true, inner, " › ")]) }
+    let list_section = sections.len()
+    sections.push(move rows)
+    sections.push([foot])
+    let title = if servers { "Servers" } else if app.palette.scope == .Agents { "Go to agent" } else if app.palette.scope == .Channels { "Go to channel" } else if app.palette.scope == .Threads { "Go to thread" } else { "" }
+    app.window(title, sections, width, list_section, marked)
+}
+
+priv fn App.rename_window(app: App, width: u64) -> Vec<Line> {
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let body: Vec<Line> = [field_line(app, app.palette.field.text(), app.palette.field.caret(), false, true, inner, " › ")]
+    let typed = char_count(app.palette.field.text().trim())
+    if typed == 0 || typed > TITLE_CHARS { body.push(app.one("  A title has 1 to $TITLE_CHARS characters.", St { ink: .Warn }, inner)) }
+    app.window("Rename thread", [body, [app.one(" Enter save · Esc cancel", dim(), inner)]], width, 2, 0)
+}
+
+priv fn App.sign_out_window(app: App, width: u64) -> Vec<Line> {
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let body: Vec<Line> = []
+    app.wrapped(mut body, "Unsent drafts are removed from this computer.", St {}, inner, "  ")
+    body.push(blank())
+    let marked: u64 = body.len() + std.num.min<u64>(app.palette.pick, 1)
+    let choices: [str; 2] = ["Cancel", "Sign out"]
+    for i in 0..2u64 {
+        let l = line(if i == app.palette.pick { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(choices[i], St {})
+        body.push(move l)
+    }
+    app.window("Sign out?", [body, [app.one(" ↑↓ choose · Enter run · Esc cancel", dim(), inner)]], width, 0, marked)
+}
+
+pub fn App.palette_draw(app: App, mut screen: Vec<Line>) {
+    let cols = app.layout.cols
+    let width = if cols < 80 { cols } else { PALETTE_COLS }
+    let rows = match app.palette.view {
+        .Find => app.find_window(width, screen.len()),
+        .Rename => app.rename_window(std.num.min<u64>(width, 64)),
+        .SignOut => app.sign_out_window(std.num.min<u64>(width, 52)),
+    }
+    let w = match app.palette.view {
+        .Find => width,
+        .Rename => std.num.min<u64>(width, 64),
+        .SignOut => std.num.min<u64>(width, 52),
+    }
+    app.place_window(mut screen, move rows, 0, cols, w)
 }

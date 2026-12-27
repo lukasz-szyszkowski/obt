@@ -1,69 +1,190 @@
 namespace obt_ui
 
-// The help window.
+// The help window, made from the key table, and the frame the other windows share.
+
+const HELP_COLS: u64 = 64
+const KEY_COLS: u64 = 20
 
 @derive(Copy)
 pub struct Help {
     // First line shown.
     pub from: u64
+    // What gets the focus back.
+    back: Panel
 }
 
 pub fn Help.new() -> Help {
-    Help { from: 0 }
+    Help { from: 0, back: .None }
+}
+
+/// Where the focus returns after a window: only the list is a place to go back to.
+fn App.return_to(app: App, kept: Panel) -> Panel {
+    if app.panel == .Agents {
+        .Agents
+    } else if app.panel == .None {
+        .None
+    } else {
+        kept
+    }
 }
 
 pub fn App.open_help(mut app: App) -> tui.Action {
+    app.card_disarm()
+    app.help.back = app.return_to(app.help.back)
     app.panel = .Help
     app.help.from = 0
     .Redraw
 }
 
-priv fn App.help_rows(app: App, width: u64, height: u64) -> Vec<Line> {
-    let keys: [(str, str); 13] = [
-        ("Enter", "send"),
-        ("Alt+Enter, Ctrl+J", "new line"),
-        ("↑ ↓ in empty box", "earlier messages"),
-        ("PgUp PgDn, Shift+↑↓", "scroll (wheel too)"),
-        ("Home End", "start and end"),
-        ("Ctrl+K", "quick agent switch"),
-        ("Ctrl+L, Alt+↑↓", "agent list"),
-        ("Ctrl+O", "message queue"),
-        ("Tab", "question ⇄ message"),
-        ("Ctrl+Y, Ctrl+N", "allow, deny"),
-        ("Esc", "interrupt the turn"),
-        ("Ctrl+R", "reconnect"),
-        ("Ctrl+C ×2", "quit"),
-    ]
-    let rows: Vec<Line> = []
-    for i in 0..13u64 {
-        let (name, what) = keys[i]
-        let pad = ui.tokens.str_width_with(name, app.wm)
-        let l = line(name, St { bold: true })
-        l.add(spaces(if pad < 22 { 22 - pad } else { 1 }), St {})
-        l.add(app.cut(what, if width > 22 { width - 22 } else { 1 }), dim())
-        rows.push(move l)
+// ---- windows ----
+
+/// One row between the side borders. The selected one is marked and highlighted.
+priv fn App.window_row(app: App, content: Line, inner: u64, on: bool) -> Line {
+    let ground: Ground = if on { .Select } else { .Card }
+    let body = columns(content, 0, inner, app.wm)
+    let used = body.cols(app.wm)
+    if inner > used { body.add(spaces(inner - used), St {}) }
+    let out = line("│", St { ink: .Rule, ground: .Card })
+    for s in body.spans {
+        let part = s.clone()
+        part.st.ground = ground
+        out.spans.push(move part)
     }
-    let out: Vec<Line> = [line("Help · Esc closes", St { ink: .Accent, bold: true })]
-    let room = if height > 1 { height - 1 } else { 1 }
-    let max_from = if rows.len() > room { rows.len() - room } else { 0 }
-    let from = if app.help.from > max_from { max_from } else { app.help.from }
-    for i in from..rows.len() {
-        if i >= from + room { break }
-        out.push(rows[i].clone())
-    }
+    out.add("│", St { ink: .Rule, ground: .Card })
     out
 }
 
+/// A bordered window `width` columns wide: the title in the top edge, a rule between the
+/// sections. Row `marked` of the first section that has it is the selected one.
+fn App.window(app: App, title: str, sections: Vec<Vec<Line>>, width: u64, marked_section: u64, marked: u64) -> Vec<Line> {
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let edge = St { ink: .Rule, ground: .Card }
+    let top = line("╭", edge)
+    if !title.is_empty() && inner > 6 {
+        let name = app.cut(title, inner - 4)
+        top.add("─ ", edge)
+        top.add(name, St { ink: .Accent, bold: true, ground: .Card })
+        top.add(" ", edge)
+    }
+    let used = top.cols(app.wm)
+    if width > used + 1 { top.add(rule(width - used - 1), edge) }
+    top.add("╮", edge)
+    let out: Vec<Line> = [top]
+    for s in 0..sections.len() {
+        if s > 0 { out.push(line("├${rule(inner)}┤", edge)) }
+        for i in 0..sections[s].len() {
+            out.push(app.window_row(sections[s][i], inner, s == marked_section && i == marked))
+        }
+    }
+    out.push(line("╰${rule(inner)}╯", edge))
+    out
+}
+
+/// Puts a window over the screen, centered between `left` and `left + space`, in the upper third.
+fn App.place_window(app: App, mut screen: Vec<Line>, move rows: Vec<Line>, left: u64, space: u64, width: u64) {
+    let x = left + if space > width { (space - width) / 2 } else { 0 }
+    let y = if screen.len() > rows.len() { (screen.len() - rows.len()) / 3 } else { 0 }
+    put(mut screen, x, y, width, rows, app.wm)
+}
+
+// ---- help ----
+
+priv fn App.help_lines(app: App, width: u64) -> Vec<Line> {
+    let table = key_table()
+    let places: [(KeyPlace, str); 6] = [
+        (.Anywhere, "Anywhere"),
+        (.Message, "Message box"),
+        (.Card, "Approval"),
+        (.Question, "Question"),
+        (.List, "Chat list"),
+        (.Queue, "Message queue"),
+    ]
+    let out: Vec<Line> = []
+    for p in 0..6u64 {
+        let (place, name) = places[p]
+        if p > 0 { out.push(blank()) }
+        out.push(line(" $name", St { ink: .Title, bold: true }))
+        for row in table {
+            // Keys that only work for a while are listed with those that always do.
+            let shown_here = row.place == place || (place == .Anywhere && (row.place == .Offline || row.place == .Undo))
+            if !shown_here { continue }
+            let what = row.text.clone()
+            if row.act is .Some(act) {
+                if !app.permitted(act) { continue }
+                what = app.spec_of(act.clone()).label.clone()
+                if row.place == .Offline { what.push(" (offline)") }
+                if act == Act.Stop { what = "Back; stop the turn" }
+                if act == Act.Quit { what = "Copy selection; quit" }
+            }
+            let l = line("  ", St {})
+            l.add(row.label, St { bold: true })
+            let used = l.cols(app.wm)
+            l.add(spaces(if used < KEY_COLS { KEY_COLS - used } else { 1 }), St {})
+            used = l.cols(app.wm)
+            if width > used { l.add(app.cut(what, width - used), dim()) }
+            out.push(move l)
+        }
+    }
+    out.push(blank())
+    out.push(line(" Mouse", St { ink: .Title, bold: true }))
+    out.push(app.one("  The wheel scrolls what is under the pointer.", dim(), width))
+    out.push(app.one("  Select text with Shift+drag (iTerm2: Option).", dim(), width))
+    out
+}
+
+/// Lines of text a help window has room for on a screen of `height` lines.
+priv fn help_room(height: u64) -> u64 {
+    if height > 5 { height - 4 } else { 1 }
+}
+
 pub fn App.help_draw(app: App, mut screen: Vec<Line>) {
-    let area = app.layout
-    let rows = app.help_rows(area.body_w, area.body_h)
-    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+    let cols = app.layout.cols
+    let width = if cols < HELP_COLS { cols } else { HELP_COLS }
+    let inner = if width > 2 { width - 2 } else { 1 }
+    let lines = app.help_lines(inner)
+    let room = help_room(screen.len())
+    let max_from = if lines.len() > room { lines.len() - room } else { 0 }
+    let from = if app.help.from > max_from { max_from } else { app.help.from }
+    let body: Vec<Line> = []
+    for i in from..lines.len() {
+        if i >= from + room { break }
+        body.push(lines[i].clone())
+    }
+    let foot = if max_from == 0 {
+        " Esc close"
+    } else if from < max_from {
+        " ↑↓ scroll · Esc close · ↓ ${max_from - from} more"
+    } else {
+        " ↑↓ scroll · Esc close"
+    }
+    let rows = app.window("Help", [body, [app.one(foot, dim(), inner)]], width, 2, 0)
+    app.place_window(mut screen, move rows, 0, cols, width)
 }
 
 pub fn App.help_input(mut app: App, input: Input) -> tui.Action {
-    let .Key(k) = input else { return .None }
-    if k.code == terminal.KEY_ESCAPE || k.code == terminal.KEY_F1 || k.code == '?' || k.code == 'q' || k.plain(terminal.KEY_ENTER) { app.panel = .None }
-    if k.code == terminal.KEY_UP && app.help.from > 0 { app.help.from -= 1 }
-    if k.code == terminal.KEY_DOWN { app.help.from += 1 }
+    let room = help_room(app.layout.body_h)
+    let width = if app.layout.cols < HELP_COLS { app.layout.cols } else { HELP_COLS }
+    let count = app.help_lines(if width > 2 { width - 2 } else { 1 }).len()
+    let max_from = if count > room { count - room } else { 0 }
+    let from = if app.help.from > max_from { max_from } else { app.help.from }
+    let step: i64 = 0
+    match input {
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE || k.code == terminal.KEY_F1 || k.code == '?' || k.code == 'q' || k.plain(terminal.KEY_ENTER) {
+                app.panel = app.help.back
+                return .Redraw
+            }
+            if app.key_act(k) is .Some(act) && act is .Palette(scope) { return app.open_palette(scope) }
+            if k.code == terminal.KEY_UP { step = -1 }
+            if k.code == terminal.KEY_DOWN { step = 1 }
+            if k.code == terminal.KEY_PAGE_UP { step = 0 - room.to_i64() }
+            if k.code == terminal.KEY_PAGE_DOWN { step = room.to_i64() }
+        },
+        .Wheel(dy) => step = dy,
+        .Paste(_) => return .None,
+    }
+    let to = std.num.clamp<i64>(from.to_i64() + step, 0, max_from.to_i64()).to_u64()
+    if to == from { return .None }
+    app.help.from = to
     .Redraw
 }

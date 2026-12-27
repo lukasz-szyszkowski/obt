@@ -1,5 +1,45 @@
 namespace obt_ui
 
+priv fn pal_thread(id: str, title: str) -> obt_model.Thread {
+    obt_model.Thread { id: id.clone(), host_thread_id: "h-$id", title: title.clone(), state: .Idle, outcome: .None, hold: "", turn_id: "", updated_at: "2026-12-26T10:00:00Z", unread: 0 }
+}
+
+priv fn pal_channel(id: str, name: str, archived: bool) -> obt_model.Channel {
+    obt_model.Channel { id: id.clone(), parent_id: "", name: name.clone(), title: "", lead_agent_id: "", member_ids: ["a1"], archived, unread: 0, active_tasks: 0, open_tasks: 0, preview_author: "", preview: "", updated_at: "", stopped_agent_ids: [] }
+}
+
+priv fn pal_features() -> obt_model.Features {
+    obt_model.Features { threads: true, rename: true, archived: true, thread_reads: true, older_pages: true, channels: true, folders: true, pins: true, edit_folders: true, channel_threads: true }
+}
+
+/// Two servers, three agents, a channel, a folder and a thread.
+priv fn pal_app() -> App {
+    let app = App.new("test")
+    app.apply(.Servers([server("s1", "vps-frankfurt", .Online), server("s2", "home", .Unknown)]))
+    app.choose_server(0)
+    app.apply(.Online("vps-frankfurt"))
+    app.apply(.Supports(pal_features()))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot"), agent("a3", "Chronicler")]))
+    app.apply(.Channels([pal_channel("c1", "Launch room", false), pal_channel("c2", "Old room", true)]))
+    app.apply(.Folders(obt_model.FolderLayout { folders: [obt_model.Folder { id: "f1", name: "Operations", parent_id: "" }], unfiled_at: 1, placed: [obt_model.Placement { chat_id: "a3", folder_id: "f1" }], order: [] }))
+    app.apply(.Threads(on("a2"), [pal_thread("t1", "Fix flaky deploy")]))
+    app.apply(page("a1", [], "", false))
+    let _ = app.take_commands()
+    app
+}
+
+/// "mark title" of every entry for the typed text.
+priv fn pal_found(mut app: App, typed: str) -> Vec<str> {
+    app.palette.finder.set_text(typed.clone())
+    let out: Vec<str> = []
+    for it in app.matches() { out.push("${it.mark} ${it.title}") }
+    out
+}
+
+priv fn pal_side(owner: str, thread: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: owner.clone(), thread_id: thread.clone() }
+}
+
 test "Ctrl+K picks an agent by part of the name" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
@@ -8,9 +48,253 @@ test "Ctrl+K picks an agent by part of the name" {
         assert draw(mut t, mut app).contains("Go to agent")
         type_text(mut app, "rel")
         let screen = draw(mut t, mut app)
-        assert screen.contains("❯ Release Bot")
+        assert screen.contains("▌@ Release Bot")
         press(mut app, terminal.KEY_ENTER)
         assert app.current == on("a2") && app.panel == .None
         assert has(sent_commands(mut app), "open a2")
     }
+}
+
+test "one field finds servers, agents, channels, folders, threads and actions" {
+    let app = pal_app()
+    let _ = app.open_palette(.All)
+    assert pal_found(mut app, "vps")[0] == ": vps-frankfurt"
+    assert pal_found(mut app, "release")[0] == "@ Release Bot"
+    assert pal_found(mut app, "launch")[0] == "# Launch room"
+    assert pal_found(mut app, "flaky")[0] == "/ Fix flaky deploy"
+    assert pal_found(mut app, "sign out")[0] == "> Sign out…"
+    let by_folder = pal_found(mut app, "operat")
+    // The folder itself and what is in it.
+    assert by_folder.contains("▸ Operations") && by_folder.contains("@ Chronicler")
+    // Every word has to match, each in the name or in the name of the agent.
+    assert pal_found(mut app, "release flaky")[0] == "/ Fix flaky deploy"
+    assert !pal_found(mut app, "old room").contains("# Old room")
+    assert pal_found(mut app, "qqqq").len() == 0
+}
+
+test "a sign narrows the search to one kind" {
+    let app = pal_app()
+    let _ = app.open_palette(.All)
+    let agents = pal_found(mut app, "@")
+    assert agents.len() == 3 && agents[0] == "@ Tester"
+    assert std.text.join(pal_found(mut app, "#"), ",") == "# Launch room"
+    assert std.text.join(pal_found(mut app, "/"), ",") == "/ Fix flaky deploy"
+    assert std.text.join(pal_found(mut app, ":"), ",") == ": vps-frankfurt,: home"
+    for it in pal_found(mut app, ">") { assert it.starts_with("> ") }
+    assert std.text.join(pal_found(mut app, ":ho"), ",") == ": home"
+}
+
+test "stop, interrupt and cancel find the running turn" {
+    let app = pal_app()
+    app.apply(.TurnStarted(on("a1"), "t1"))
+    let _ = app.open_palette(.All)
+    for word in ["stop", "interrupt", "cancel"] { assert pal_found(mut app, word)[0] == "> Stop" }
+    app.palette.finder.set_text("interrupt")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "interrupt a1") && app.panel == .None
+}
+
+test "approving and denying are never listed and an entry only opens the card" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = pal_app()
+        app.apply(request("a2", "9", "rm -rf /tmp/build"))
+        let _ = ctrl(mut app, 'p')
+        for typed in ["", "allow", "deny", "approve", "yes", "no", ">", "rm -rf"] {
+            app.palette.finder.set_text(typed.clone())
+            for it in app.matches() {
+                assert !(it.act == Act.Allow) && !(it.act == Act.Deny)
+                assert !it.title.starts_with("Allow") && !it.title.starts_with("Deny")
+            }
+        }
+        app.palette.finder.set_text("")
+        app.palette.pick = 0
+        let screen = draw(mut t, mut app)
+        assert screen.contains("WAITING FOR YOU") && screen.contains("▌! Main   Release Bot")
+        // The keys of the card do nothing while the window covers it.
+        app.set_now(app.now_ms + 5000)
+        let _ = ctrl(mut app, 'y')
+        press(mut app, terminal.KEY_ENTER)
+        assert app.current == on("a2") && app.panel == .None
+        for c in sent_commands(mut app) { assert !c.starts_with("approval") }
+    }
+}
+
+test "the last choices are on top, and a shortcut stands next to its action" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = pal_app()
+        let _ = ctrl(mut app, 'p')
+        type_text(mut app, "chron")
+        press(mut app, terminal.KEY_ENTER)
+        let _ = ctrl(mut app, 'p')
+        type_text(mut app, "launch")
+        press(mut app, terminal.KEY_ENTER)
+        app.switch_to(on("a1"))
+        let _ = ctrl(mut app, 'p')
+        let found = app.matches()
+        assert found[0].section == "RECENT" && found[0].title == "Launch room" && found[1].title == "Chronicler"
+        assert found[2].section == "SUGGESTED"
+        let screen = draw(mut t, mut app)
+        assert screen.contains("RECENT") && screen.contains("Launch room")
+        // Within one kind the recent ones lead too.
+        app.palette.finder.set_text("@")
+        assert app.matches()[0].title == "Chronicler"
+
+        app.palette.finder.set_text("new thread")
+        app.palette.pick = 0
+        let with_key = draw(mut t, mut app)
+        assert with_key.contains("New thread with Tester") && with_key.contains("Ctrl+T │")
+    }
+}
+
+test "an action the server does not allow is not found" {
+    let app = pal_app()
+    app.apply(.Supports(obt_model.Features { threads: false, rename: false, archived: false, thread_reads: false, older_pages: false, channels: false, folders: false, pins: false, edit_folders: false, channel_threads: false }))
+    let _ = app.open_palette(.All)
+    for typed in ["new thread", "pin", "move to folder", "archived"] {
+        for it in pal_found(mut app, typed) {
+            assert !it.starts_with("> New thread") && !it.starts_with("> Pin") && !it.starts_with("> Move") && !it.starts_with("> Show archived")
+        }
+    }
+}
+
+test "without a connection what needs the host is grey and does not run" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = pal_app()
+    app.apply(.Offline("gone", 5))
+    let _ = app.take_commands()
+    let _ = ctrl(mut app, 'p')
+    app.palette.finder.set_text("pin tester")
+    let screen = draw(mut t, mut app)
+    assert screen.contains("Pin Tester") && screen.contains("offline │")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.panel == .Palette && app.take_commands().len() == 0 && app.pins.top.len() == 0
+}
+
+test "Ctrl+G lists the servers and switches to the chosen one" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = pal_app()
+        app.apply(request("a2", "9", "ls"))
+        let _ = ctrl(mut app, 'g')
+        let screen = draw(mut t, mut app)
+        assert screen.contains("╭─ Servers") && screen.contains("▌● vps-frankfurt   current") && screen.contains("1 waiting")
+        assert screen.contains("· home") && screen.contains("unknown") && screen.contains("Enter switch · Esc close")
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, terminal.KEY_ENTER)
+        assert app.server_id == "s2" && app.panel == .None
+        assert has(sent_commands(mut app), "server s2")
+
+        // Offline and while connecting the list still opens.
+        app.apply(.Offline("gone", 5))
+        let _ = app.take_commands()
+        let _ = ctrl(mut app, 'g')
+        assert draw(mut t, mut app).contains("Ctrl+R reconnect · Esc close")
+        let _ = ctrl(mut app, 'r')
+        assert has(sent_commands(mut app), "reconnect") && app.panel == .Palette
+    }
+}
+
+test "a server last seen offline shows its age" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = App.new("test")
+    let office = server("s2", "office", .Offline)
+    office.seen_ms = 1000
+    app.apply(.Servers([server("s1", "home", .Online), office]))
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.set_wall(1000 + 3 * 3600000)
+    let _ = app.open_palette(.Servers)
+    assert draw(mut t, mut app).contains("offline · seen 3h ago")
+}
+
+test "renaming a thread takes a title of 1 to 120 characters" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = pal_app()
+        app.switch_to(pal_side("a2", "t1"))
+        let _ = app.take_commands()
+        let _ = app.perform(.RenameThread)
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Rename thread") && screen.contains("Fix flaky deploy")
+        let _ = ctrl(mut app, 'u')
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .Palette && app.take_commands().len() == 0
+        assert draw(mut t, mut app).contains("1 to 120 characters")
+        type_text(mut app, "Źródła deploy")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .None && has(sent_commands(mut app), "rename a2/t1 Źródła deploy")
+    }
+}
+
+test "signing out asks first and Enter alone cancels" {
+    for s in sizes() {
+        let t = tui.TestApp.new<u8>(s.cols, s.rows)
+        let app = pal_app()
+        let _ = ctrl(mut app, 'p')
+        type_text(mut app, "sign out")
+        press(mut app, terminal.KEY_ENTER)
+        assert draw(mut t, mut app).contains("Sign out?")
+        press(mut app, terminal.KEY_ENTER)
+        assert app.panel == .None && !has(sent_commands(mut app), "logout")
+
+        let _ = app.perform(.SignOut)
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, terminal.KEY_ENTER)
+        assert has(sent_commands(mut app), "logout")
+    }
+}
+
+test "redo from the palette puts back an edit undone in the message box" {
+    let app = pal_app()
+    type_text(mut app, "abc")
+    let _ = ctrl(mut app, 'z')
+    let undone = app.chats[0].draft.text()
+    assert undone != "abc"
+    let _ = ctrl(mut app, 'p')
+    type_text(mut app, "redo")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.chats[0].draft.text() == "abc"
+}
+
+test "a search without a result says so, and Esc gives the list its focus back" {
+    let t = tui.TestApp.new<u8>(60, 15)
+    let app = pal_app()
+    let _ = app.focus_list()
+    let _ = app.open_palette(.All)
+    type_text(mut app, "qqqq")
+    assert draw(mut t, mut app).contains("Nothing matches “qqqq”.")
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .Agents
+}
+
+test "a long list scrolls with the selection and 500 entries are searched" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    let many: Vec<obt_model.Agent> = []
+    for i in 0..500u64 { many.push(agent("b$i", "Worker number $i")) }
+    app.apply(.Agents(move many))
+    let _ = app.open_palette(.Agents)
+    assert app.matches().len() == 500
+    // the best of five, so that a busy machine does not fail the 10 ms budget
+    provide { std.sys.Clock.Live } {
+        for typed in ["", "w", "numb 49"] {
+            app.palette.finder.set_text(typed.clone())
+            let best: u64 = 1000000000
+            for _ in 0..5u64 {
+                let start = std.sys.Clock.now()
+                assert app.matches().len() > 0
+                let took = std.sys.Clock.now() - start
+                if took < best { best = took }
+            }
+            assert best < 10000000
+        }
+    }
+    app.palette.finder.set_text("")
+    for _ in 0..30u64 { press(mut app, terminal.KEY_DOWN) }
+    assert draw(mut t, mut app).contains("▌@ Worker number 30 ")
+    type_text(mut app, "number 499")
+    assert app.matches()[0].title == "Worker number 499" && app.palette.pick == 0
+    assert app.palette_input(.Wheel(-3)) == .None
 }

@@ -1,7 +1,14 @@
 namespace obt_ui
 
-// The menu of actions of a row, moving to a folder and folder names. So far the window only shows
-// what it is about.
+// The menu of actions of a row, moving to a folder and folder names. Changes to folders, pins and
+// unread marks show at once; a refusal of the host takes them back.
+
+/// How long Ctrl+Z takes back a move or an archiving.
+const UNDO_MS: u64 = 8000
+const MENU_MIN: u64 = 36
+const MENU_MAX: u64 = 56
+const NAME_CHARS: u64 = 120
+const CHANGES_KEPT: u64 = 40
 
 @derive(Eq)
 pub enum MenuTarget {
@@ -11,18 +18,77 @@ pub enum MenuTarget {
     Folder(str)
 }
 
+@derive(Copy, Eq)
+enum MenuView { Actions, Move, Name }
+
+/// A change shown before the host answered.
+enum Change {
+    Place { chat: obt_model.ChatRef, from: str, to: str, before: str }
+    Pins { from: Vec<obt_model.ChatRef>, to: Vec<obt_model.ChatRef> }
+    Rename { id: str, from: str, to: str }
+    // `chat` moves into the folder once the host made it; `known` are the folders from before.
+    Create { name: str, parent: str, known: Vec<str>, chat: Option<obt_model.ChatRef> }
+    Read { chat: obt_model.ChatRef, unread: u64 }
+}
+
+/// What Ctrl+Z does.
+enum Reverse {
+    Move { chat: obt_model.ChatRef, to: str, before: str }
+    // `left`: the thread was on screen and the main chat took its place.
+    Unarchive { chat: obt_model.ChatRef, left: bool }
+}
+
+struct Undoable {
+    what: Reverse
+    until_ms: u64
+}
+
 pub struct Menu {
     pub target: Option<MenuTarget>
     pub pick: u64
+    view: MenuView
+    // What to move to, or a folder name.
+    field: tui.TextInputState
+    // The folder that is renamed, or the parent of a new one.
+    folder: str
+    renaming: bool
+    // Opened on a row that waits for the user.
+    only_open: bool
+    back: Panel
+    changes: Vec<Change>
+    undo: Option<Undoable>
 }
 
 pub fn Menu.new() -> Menu {
-    Menu { target: .None, pick: 0 }
+    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, back: .None, changes: [], undo: .None }
 }
 
+struct MenuRow {
+    label: str
+    act: Act
+}
+
+/// A row of the folder window.
+struct MoveRow {
+    label: str
+    // "" for no folder.
+    folder: str
+    // Name of the folder the row would make.
+    create: str
+}
+
+// ---- opening ----
+
 pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
+    let waiting = app.list_row() is .Some(row) && row.kind == .Waiting && row.target is .Some(under) && under == target
+    let back = app.return_to(app.menu.back)
+    app.card_disarm()
     app.menu.target = .Some(target.clone())
+    app.menu.view = .Actions
+    app.menu.only_open = waiting
     app.menu.pick = 0
+    if app.menu_rows().len() == 0 { return .Redraw }
+    app.menu.back = back
     app.panel = .Menu
     .Redraw
 }
@@ -32,27 +98,777 @@ pub fn App.context_menu(mut app: App, act: Act) -> tui.Action {
     match act {
         .OpenChat(chat) => app.open_menu(.Chat(chat.clone())),
         .ToggleFolder(id) => app.open_menu(.Folder(id.clone())),
+        .Menu(target) => app.open_menu(target),
         _ => .None,
     }
 }
 
-pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
-    let area = app.layout
-    let rows: Vec<Line> = [line("Actions", St { ink: .Accent, bold: true }), app.one("Esc close", dim(), area.body_w)]
-    put(mut screen, area.body_x, 0, area.cols - area.body_x, rows, app.wm)
+priv fn App.open_move(mut app: App, chat: obt_model.ChatRef) {
+    let back = app.return_to(app.menu.back)
+    app.card_disarm()
+    app.menu.target = .Some(.Chat(chat.root()))
+    app.menu.view = .Move
+    app.menu.field = tui.TextInputState.single_line()
+    app.menu.pick = 0
+    app.menu.back = back
+    app.panel = .Menu
 }
 
-pub fn App.menu_input(mut app: App, input: Input) -> tui.Action {
-    if input is .Key(k) && k.code == terminal.KEY_ESCAPE { app.panel = .None }
-    .Redraw
+priv fn App.open_name(mut app: App, folder: str, renaming: bool) {
+    let back = app.return_to(app.menu.back)
+    let name = if renaming { app.folder_name(folder) } else { "" }
+    app.card_disarm()
+    app.menu.view = .Name
+    app.menu.folder = folder.clone()
+    app.menu.renaming = renaming
+    app.menu.field = tui.TextInputState.single_line()
+    if !name.is_empty() { app.menu.field.set_text(move name) }
+    app.menu.back = back
+    app.panel = .Menu
 }
 
-/// Actions of the menu that are not carried out yet.
-pub fn App.menu_act(mut app: App, act: Act) -> tui.Action {
-    .Redraw
+// ---- rows ----
+
+priv fn App.offer(app: App, move act: Act, mut out: Vec<MenuRow>) {
+    if app.available(act) { out.push(MenuRow { label: app.spec_of(act.clone()).label.clone(), act }) }
+}
+
+priv fn menu_row(app: App, move act: Act) -> MenuRow {
+    MenuRow { label: app.spec_of(act.clone()).label.clone(), act }
+}
+
+/// What the menu lists for its target.
+fn App.menu_rows(app: App) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    let .Some(target) = app.menu.target else { return out }
+    match target {
+        .Chat(chat) => {
+            if chat.owner_id.is_empty() { return out }
+            out.push(menu_row(app, .OpenChat(chat.clone())))
+            if app.menu.only_open { return out }
+            if chat.is_main() {
+                app.chat_menu(chat, mut out)
+            } else {
+                app.offer(.MarkRead(chat.clone()), mut out)
+                if real_thread(chat) && app.features.rename { out.push(menu_row(app, .RenameThread)) }
+                if app.working(chat) { out.push(menu_row(app, .Stop)) }
+                if real_thread(chat) && app.features.threads { out.push(menu_row(app, .ArchiveThread)) }
+            }
+        },
+        .Folder(id) => {
+            out.push(menu_row(app, .ToggleFolder(id.clone())))
+            if app.folder_unread(id).len() > 0 { out.push(MenuRow { label: "Mark as read", act: .MarkAllRead }) }
+            app.offer(.RenameFolder(id.clone()), mut out)
+            app.offer(.NewFolder(id.clone()), mut out)
+        },
+    }
+    out
+}
+
+/// Rows of an agent or a channel.
+priv fn App.chat_menu(app: App, chat: obt_model.ChatRef, mut out: Vec<MenuRow>) {
+    let threads = app.features.threads && (chat.is_agent() || app.features.channel_threads)
+    if threads { out.push(menu_row(app, .NewThread)) }
+    app.offer(.MarkRead(chat.clone()), mut out)
+    app.offer(.Pin(chat.clone()), mut out)
+    app.offer(.Unpin(chat.clone()), mut out)
+    app.offer(.MoveToFolder(chat.clone()), mut out)
+    app.offer(.ToggleThreads(chat.clone()), mut out)
+    if chat.is_agent() {
+        if app.working(chat) { out.push(menu_row(app, .Stop)) }
+    } else {
+        // The row may be another channel than the one on screen: running it opens that one.
+        if app.features.channels { out.push(menu_row(app, .Members)) }
+        if app.features.channels && app.active_tasks(chat).len() > 0 { out.push(menu_row(app, .StopAll)) }
+    }
+}
+
+// ---- folders ----
+
+fn App.folder_of(app: App, chat_id: str) -> str {
+    for p in app.folders.placed {
+        if p.chat_id != chat_id { continue }
+        for f in app.folders.folders {
+            if f.id == p.folder_id { return f.id.clone() }
+        }
+    }
+    ""
+}
+
+priv fn App.parent_folder(app: App, id: str) -> str {
+    for f in app.folders.folders {
+        if f.id == id { return f.parent_id.clone() }
+    }
+    ""
+}
+
+priv fn App.folder_known(app: App, id: str) -> bool {
+    for f in app.folders.folders {
+        if f.id == id { return true }
+    }
+    false
+}
+
+/// "Operations / Backups".
+fn App.folder_path(app: App, id: str) -> str {
+    let out = app.folder_name(id)
+    let at = app.parent_folder(id)
+    // The count ends a loop of parents.
+    for _ in 0..app.folders.folders.len() {
+        if at.is_empty() || !app.folder_known(at) { break }
+        out = "${app.folder_name(at)} / $out"
+        at = app.parent_folder(at)
+    }
+    out
+}
+
+priv fn App.inside(app: App, folder: str, ancestor: str) -> bool {
+    let at = folder.clone()
+    for _ in 0..=app.folders.folders.len() {
+        if at.is_empty() { return false }
+        if at == ancestor { return true }
+        at = app.parent_folder(at)
+    }
+    false
+}
+
+priv fn App.folder_unread(app: App, id: str) -> Vec<obt_model.ChatRef> {
+    let out: Vec<obt_model.ChatRef> = []
+    for chat in app.unread_mains() {
+        if app.inside(app.folder_of(chat.owner_id), id) { out.push(chat.clone()) }
+    }
+    out
+}
+
+/// All folders, each followed by the ones inside it, else in the host's order.
+fn App.folder_order(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    let open: Vec<str> = []
+    let i = app.folders.folders.len()
+    while i > 0 {
+        i -= 1
+        let parent = app.folders.folders[i].parent_id.clone()
+        if parent.is_empty() || !app.folder_known(parent) { open.push(app.folders.folders[i].id.clone()) }
+    }
+    while open.len() > 0 {
+        let .Ok(id) = try open.pop() else { break }
+        if out.contains(id) { continue }
+        let j = app.folders.folders.len()
+        while j > 0 {
+            j -= 1
+            if app.folders.folders[j].parent_id == id { open.push(app.folders.folders[j].id.clone()) }
+        }
+        out.push(move id)
+    }
+    // Folders that are each other's parents are still listed.
+    for f in app.folders.folders {
+        if !out.contains(f.id) { out.push(f.id.clone()) }
+    }
+    out
+}
+
+/// Rows of the folder window for what is typed.
+fn App.move_rows(app: App) -> Vec<MoveRow> {
+    let typed = app.menu.field.text().trim().clone()
+    let out: Vec<MoveRow> = []
+    if typed.is_empty() { out.push(MoveRow { label: "No folder", folder: "", create: "" }) }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let exact = false
+    for id in app.folder_order() {
+        let path = app.folder_path(id)
+        if same_word(path, typed) || same_word(app.folder_name(id), typed) { exact = true }
+        if !typed.is_empty() && matcher.score_only(typed, path).is_none() { continue }
+        out.push(MoveRow { label: move path, folder: id.clone(), create: "" })
+    }
+    if !typed.is_empty() && !exact { out.push(MoveRow { label: "+ New folder “$typed”", folder: "", create: typed.clone() }) }
+    out
+}
+
+/// Equal apart from the case of letters.
+priv fn same_word(a: str, b: str) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    for i in 0..a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+// ---- changes ----
+
+priv fn App.record(mut app: App, move change: Change) {
+    app.menu.changes.push(move change)
+    if app.menu.changes.len() > CHANGES_KEPT { let _ = app.pull_change(0) }
+}
+
+priv fn App.pull_change(mut app: App, at: u64) -> Option<Change> {
+    let out: Option<Change> = .None
+    let kept: Vec<Change> = []
+    let i: u64 = 0
+    for change in move std.mem.replace(mut app.menu.changes, []) {
+        if i == at { out = .Some(move change) } else { kept.push(move change) }
+        i += 1
+    }
+    app.menu.changes = move kept
+    out
+}
+
+priv fn App.set_folder(mut app: App, chat_id: str, folder: str) {
+    let placed: Vec<obt_model.Placement> = []
+    for p in app.folders.placed {
+        if p.chat_id != chat_id { placed.push(p.clone()) }
+    }
+    if !folder.is_empty() { placed.push(obt_model.Placement { chat_id: chat_id.clone(), folder_id: folder.clone() }) }
+    app.folders.placed = move placed
+}
+
+/// The chat after `chat_id` in its folder, so that a move can be taken back to the same place.
+priv fn App.next_in_folder(app: App, chat_id: str, folder: str) -> str {
+    let past = false
+    for id in app.folders.order {
+        if id == chat_id {
+            past = true
+        } else if past && app.folder_of(id) == folder {
+            return id.clone()
+        }
+    }
+    ""
+}
+
+/// Puts a chat into a folder ("" for none), before the chat `before` ("" for last).
+priv fn App.place_chat(mut app: App, chat: obt_model.ChatRef, to: str, before: str) -> bool {
+    let from = app.folder_of(chat.owner_id)
+    if from == to { return false }
+    let was_before = app.next_in_folder(chat.owner_id, from)
+    app.set_folder(chat.owner_id, to)
+    app.emit(.PlaceChat(chat.root(), to.clone(), before.clone()))
+    app.record(.Place { chat: chat.root(), from, to: to.clone(), before: was_before })
+    true
+}
+
+priv fn App.move_chat(mut app: App, chat: obt_model.ChatRef, to: str) {
+    let from = app.folder_of(chat.owner_id)
+    let before = app.next_in_folder(chat.owner_id, from)
+    if app.place_chat(chat, to, "") { app.offer_undo(.Move { chat: chat.root(), to: move from, before }) }
+}
+
+priv fn App.create_folder(mut app: App, name: str, parent: str, move chat: Option<obt_model.ChatRef>) {
+    let known: Vec<str> = []
+    for f in app.folders.folders { known.push(f.id.clone()) }
+    app.emit(.CreateFolder(name.clone(), parent.clone()))
+    app.record(.Create { name: name.clone(), parent: parent.clone(), known, chat })
+}
+
+priv fn App.rename_folder(mut app: App, id: str, name: str) {
+    for i in 0..app.folders.folders.len() {
+        if app.folders.folders[i].id != id { continue }
+        let from = app.folders.folders[i].name.clone()
+        if from == name { return }
+        app.folders.folders[i].name = name.clone()
+        app.emit(.RenameFolder(id.clone(), name.clone()))
+        app.record(.Rename { id: id.clone(), from, to: name.clone() })
+        return
+    }
+}
+
+/// The host sent the folders: a chat that waits for its new folder moves there, and the changes
+/// made before are settled.
+pub fn App.folders_listed(mut app: App) {
+    let moves: Vec<(obt_model.ChatRef, str)> = []
+    let kept: Vec<Change> = []
+    for change in move std.mem.replace(mut app.menu.changes, []) {
+        let settled = false
+        match change {
+            .Place { .. } => settled = true,
+            .Rename { .. } => settled = true,
+            .Create { name, parent, known, chat } => {
+                for f in app.folders.folders {
+                    if f.name == name && f.parent_id == parent && !known.contains(f.id) {
+                        if chat is .Some(c) { moves.push((c.clone(), f.id.clone())) }
+                        settled = true
+                        break
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !settled { kept.push(move change) }
+    }
+    app.menu.changes = move kept
+    for m in moves {
+        let (chat, folder) = m
+        app.move_chat(chat, folder)
+    }
+}
+
+/// The host sent the pins: earlier changes of them are settled.
+pub fn App.pins_listed(mut app: App) {
+    let kept: Vec<Change> = []
+    for change in move std.mem.replace(mut app.menu.changes, []) {
+        if !(change is .Pins { .. }) { kept.push(move change) }
+    }
+    app.menu.changes = move kept
+}
+
+priv fn App.set_pinned(mut app: App, chat: obt_model.ChatRef, on: bool) {
+    let root = chat.root()
+    if root.owner_id.is_empty() || app.pinned(root) == on { return }
+    let top: Vec<obt_model.ChatRef> = []
+    for p in app.pins.top {
+        if !(p == root) { top.push(p.clone()) }
+    }
+    if on { top.push(root.clone()) }
+    let from = app.pins.top.clone()
+    app.pins.top = top.clone()
+    app.emit(.SetPins(app.pins.clone()))
+    app.record(.Pins { from, to: move top })
+}
+
+priv fn App.set_unread(mut app: App, chat: obt_model.ChatRef, unread: u64) {
+    if chat.is_main() {
+        if chat.is_agent() {
+            if app.agent_index(chat.owner_id) is .Some(a) { app.agents[a].unread = unread }
+        } else if app.listed_channel(chat.owner_id) is .Some(c) {
+            app.channels[c].unread = unread
+        }
+        return
+    }
+    let key = chat.owner_key()
+    let listed = try { app.threads.get(key)?.clone() } catch { std.NotFound { .. } => return }
+    for i in 0..listed.len() {
+        if listed[i].id == chat.thread_id { listed[i].unread = unread }
+    }
+    app.threads.insert(key.clone(), move listed)
+}
+
+/// Main conversations are read by the network one after another; a thread needs its last message.
+priv fn App.mark_chats_read(mut app: App, move chats: Vec<obt_model.ChatRef>) {
+    if chats.len() == 0 { return }
+    for chat in chats {
+        app.record(.Read { chat: chat.clone(), unread: app.unread_of(chat) })
+        app.set_unread(chat, 0)
+    }
+    app.emit(.MarkAllRead(move chats))
+}
+
+priv fn App.mark_chat_read(mut app: App, chat: obt_model.ChatRef) {
+    if app.unread_of(chat) == 0 { return }
+    if chat.is_main() {
+        app.mark_chats_read([chat.clone()])
+        return
+    }
+    let last = app.last_message(chat)
+    if last.is_empty() { return }
+    app.record(.Read { chat: chat.clone(), unread: app.unread_of(chat) })
+    app.set_unread(chat, 0)
+    app.emit(.MarkRead(chat.clone(), move last))
+}
+
+// ---- undo ----
+
+priv fn App.offer_undo(mut app: App, move what: Reverse) {
+    let until_ms = app.now_ms + UNDO_MS
+    app.menu.undo = .Some(Undoable { what, until_ms })
+    app.redraw_at(until_ms)
+}
+
+/// Whether Ctrl+Z still takes back a move or an archiving.
+fn App.undo_live(app: App) -> bool {
+    app.menu.undo is .Some(u) && app.now_ms < u.until_ms
+}
+
+fn App.undo_word(app: App) -> str {
+    let .Some(u) = app.menu.undo else { return "" }
+    match u.what {
+        .Move { .. } => "Moved",
+        .Unarchive { .. } => "Archived",
+    }
+}
+
+/// Call at every draw: the offer to undo leaves the screen on time.
+pub fn App.menu_wake(mut app: App) {
+    if app.menu.undo is .Some(u) && app.now_ms < u.until_ms { app.redraw_at(u.until_ms) }
+}
+
+priv fn App.undo_last(mut app: App) {
+    if !app.undo_live() { return }
+    let .Some(u) = std.mem.replace(mut app.menu.undo, .None) else { return }
+    match u.what {
+        .Move { chat, to, before } => { let _ = app.place_chat(chat, to, before) },
+        .Unarchive { chat, left } => {
+            app.emit(.RestoreThread(chat.clone()))
+            if left && app.current == chat.root() { app.switch_to(chat) }
+        },
+    }
+}
+
+/// Archives a thread and offers to take it back. A working thread has to be stopped first.
+fn App.archive_thread(mut app: App, chat: obt_model.ChatRef) {
+    if !app.features.threads || !real_thread(chat) { return }
+    if app.working(chat) {
+        app.notice = "Stop the thread first."
+        return
+    }
+    let thread = chat.clone()
+    app.emit(.ArchiveThread(thread.clone()))
+    let left = app.current == thread
+    // Nothing can be written to an archived thread.
+    if left { app.switch_to(thread.root()) }
+    app.offer_undo(.Unarchive { chat: move thread, left })
+}
+
+// ---- refusals ----
+
+/// The newest change `fits` accepts, taken out of the list.
+priv fn App.take_change(mut app: App, what: str, chat: obt_model.ChatRef) -> Option<Change> {
+    let i = app.menu.changes.len()
+    while i > 0 {
+        i -= 1
+        let fits = match app.menu.changes[i] {
+            .Place { chat: c, .. } => what == "place" && c == chat,
+            .Pins { .. } => what == "pins",
+            .Rename { .. } => what == "rename-folder",
+            .Create { .. } => what == "create-folder",
+            .Read { chat: c, .. } => what == "mark-read" && (chat.owner_id.is_empty() || c == chat),
+        }
+        if fits { return app.pull_change(i) }
+    }
+    .None
+}
+
+priv fn same_chats(a: Vec<obt_model.ChatRef>, b: Vec<obt_model.ChatRef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
 }
 
 /// The host turned a change down; `what` is the word of `Event.Refused`.
 pub fn App.change_refused(mut app: App, chat: obt_model.ChatRef, what: str, reason: str) {
-    app.notice = clean_line(reason)
+    let failed = ""
+    let change = app.take_change(what, chat)
+    if what == "place" {
+        if change is .Some(.Place { chat: c, from, to, .. }) {
+            // A newer state of the host is left alone.
+            if app.folder_of(c.owner_id) == to { app.set_folder(c.owner_id, from) }
+            if app.undo_word() == "Moved" { app.menu.undo = .None }
+        }
+        failed = "${app.chat_label(chat)} was not moved"
+    } else if what == "pins" {
+        failed = "The pin was not changed"
+        if change is .Some(.Pins { from, to }) {
+            let added = to.len() > from.len()
+            let other = if added { to } else { from }
+            let base = if added { from } else { to }
+            for p in other {
+                if !base.contains(p) { failed = "${app.chat_label(p)} was not ${if added { "pinned" } else { "unpinned" }}" }
+            }
+            if same_chats(app.pins.top, to) { app.pins.top = from.clone() }
+        }
+    } else if what == "rename-folder" {
+        failed = "The folder was not renamed"
+        if change is .Some(.Rename { id, from, to }) {
+            for i in 0..app.folders.folders.len() {
+                if app.folders.folders[i].id == id && app.folders.folders[i].name == to { app.folders.folders[i].name = from.clone() }
+            }
+            failed = "Folder $from was not renamed"
+        }
+    } else if what == "create-folder" {
+        failed = "The folder was not created"
+        if change is .Some(.Create { name, .. }) { failed = "Folder $name was not created" }
+    } else if what == "delete-folder" {
+        failed = "The folder was not deleted"
+    } else if what == "move-folder" {
+        failed = "The folder was not moved"
+    } else if what == "mark-read" {
+        failed = if chat.owner_id.is_empty() { "Not everything was marked as read" } else { "${app.chat_label(chat)} was not marked as read" }
+        while change is .Some(.Read { chat: c, unread }) {
+            app.set_unread(c, unread)
+            if !chat.owner_id.is_empty() { break }
+            change = app.take_change(what, chat)
+        }
+    } else {
+        failed = "The change was not made"
+    }
+    let why = clean_line(reason).trim().clone()
+    app.notice = if why.is_empty() {
+        "$failed. The server refused."
+    } else if why.ends_with(".") {
+        "$failed: $why"
+    } else {
+        "$failed: $why."
+    }
+}
+
+// ---- running a row ----
+
+/// Whether the row does the same when it is asked for without the menu, so a click may carry it.
+priv fn App.clickable(app: App, act: Act) -> bool {
+    let .Some(.Chat(chat)) = app.menu.target else { return !(act == Act.MarkAllRead) }
+    match act {
+        .NewThread => app.current.same_owner(chat),
+        .RenameThread => app.current == chat,
+        .ArchiveThread => false,
+        .Stop => app.current == chat,
+        .StopAll => app.current.same_owner(chat),
+        .Members => app.current.same_owner(chat),
+        _ => true,
+    }
+}
+
+priv fn App.run_row(mut app: App, move act: Act) -> tui.Action {
+    let .Some(target) = app.menu.target.clone() else { return .Redraw }
+    app.panel = app.menu.back
+    let chat = match target {
+        .Chat(c) => c.clone(),
+        .Folder(id) => {
+            if act == Act.MarkAllRead {
+                app.mark_chats_read(app.folder_unread(id))
+                return .Redraw
+            }
+            return app.perform(move act)
+        },
+    }
+    match act {
+        .OpenChat(to) => app.switch_to(if to.is_unknown() { to.root() } else { to.clone() }),
+        .NewThread => {
+            app.switch_to(chat.root())
+            return app.new_thread()
+        },
+        .RenameThread => return app.open_rename(chat),
+        .ArchiveThread => app.archive_thread(chat),
+        .Stop => app.emit(.Interrupt(chat.clone())),
+        .StopAll => app.emit(.Interrupt(chat.root())),
+        .Members => {
+            app.switch_to(chat.root())
+            return app.perform(.Members)
+        },
+        _ => return app.perform(move act),
+    }
+    .Redraw
+}
+
+/// Actions that come from a key, a click or the palette.
+pub fn App.menu_act(mut app: App, act: Act) -> tui.Action {
+    if act == Act.Undo {
+        app.undo_last()
+        return .Redraw
+    }
+    if !app.permitted(act) { return .Redraw }
+    // A click on a row of the menu closes it, as Enter does.
+    if app.panel == .Menu && app.menu.view == .Actions { app.panel = app.menu.back }
+    match act {
+        .MarkRead(chat) => app.mark_chat_read(chat),
+        .MarkAllRead => app.mark_chats_read(app.unread_mains()),
+        .Pin(chat) => app.set_pinned(chat, true),
+        .Unpin(chat) => app.set_pinned(chat, false),
+        .MoveToFolder(chat) => app.open_move(chat),
+        .NewFolder(parent) => app.open_name(parent, false),
+        .RenameFolder(id) => app.open_name(id, true),
+        _ => {},
+    }
+    .Redraw
+}
+
+priv fn App.choose_folder(mut app: App) {
+    let rows = app.move_rows()
+    if app.menu.pick >= rows.len() { return }
+    let .Some(.Chat(chat)) = app.menu.target.clone() else { return }
+    app.panel = app.menu.back
+    if !app.permitted(.MoveToFolder(chat.clone())) { return }
+    if app.link != .Online {
+        app.notice = "Offline. Nothing was moved."
+        return
+    }
+    let name = rows[app.menu.pick].create.clone()
+    if name.is_empty() {
+        app.move_chat(chat, rows[app.menu.pick].folder.clone())
+    } else if char_count(name) <= NAME_CHARS {
+        app.create_folder(name, "", .Some(chat.clone()))
+    } else {
+        app.notice = "A folder name has at most $NAME_CHARS characters."
+    }
+}
+
+priv fn App.save_name(mut app: App) {
+    let name = app.menu.field.text().trim().clone()
+    // An empty or too long name stays in the box.
+    if name.is_empty() || char_count(name) > NAME_CHARS { return }
+    app.panel = app.menu.back
+    if !app.permitted(.NewFolder("")) { return }
+    if app.link != .Online {
+        app.notice = "Offline. The folder was not changed."
+        return
+    }
+    if app.menu.renaming {
+        app.rename_folder(app.menu.folder.clone(), name)
+    } else {
+        app.create_folder(name, app.menu.folder.clone(), .None)
+    }
+}
+
+// ---- input ----
+
+priv fn App.row_count(app: App) -> u64 {
+    match app.menu.view {
+        .Actions => app.menu_rows().len(),
+        .Move => app.move_rows().len(),
+        .Name => 0,
+    }
+}
+
+priv fn App.step_row(mut app: App, dy: i64) -> tui.Action {
+    let n = app.row_count()
+    if n == 0 { return .None }
+    let to = std.num.clamp<i64>(app.menu.pick.to_i64() + dy, 0, n.to_i64() - 1).to_u64()
+    if to == app.menu.pick { return .None }
+    app.menu.pick = to
+    .Redraw
+}
+
+pub fn App.menu_input(mut app: App, input: Input) -> tui.Action {
+    match input {
+        .Key(k) => {
+            if k.code == terminal.KEY_ESCAPE {
+                app.panel = app.menu.back
+                return .Redraw
+            }
+            if app.key_act(k) is .Some(act) && act is .Palette(scope) { return app.open_palette(scope) }
+            if k.code == terminal.KEY_UP { return app.step_row(-1) }
+            if k.code == terminal.KEY_DOWN { return app.step_row(1) }
+            if k.plain(terminal.KEY_ENTER) {
+                match app.menu.view {
+                    .Actions => {
+                        let rows = app.menu_rows()
+                        if app.menu.pick >= rows.len() { return .Redraw }
+                        let act = rows[app.menu.pick].act.clone()
+                        if app.link != .Online && needs_host(act) { return .Redraw }
+                        return app.run_row(move act)
+                    },
+                    .Move => app.choose_folder(),
+                    .Name => app.save_name(),
+                }
+                return .Redraw
+            }
+            if app.menu.view != .Actions && app.menu.field.handle_key(k.event()) == .Changed { app.menu.pick = 0 }
+            .Redraw
+        },
+        .Paste(text) => {
+            if app.menu.view == .Actions { return .None }
+            let _ = app.menu.field.paste(text.trim())
+            app.menu.pick = 0
+            .Redraw
+        },
+        .Wheel(dy) => app.step_row(if dy < 0 { -1 } else { 1 }),
+    }
+}
+
+// ---- drawing ----
+
+priv fn App.menu_title(app: App) -> str {
+    if app.menu.view == .Name {
+        if app.menu.renaming { return "Rename folder" }
+        return if app.menu.folder.is_empty() { "New folder" } else { "New folder in ${app.folder_name(app.menu.folder)}" }
+    }
+    let .Some(target) = app.menu.target else { return "" }
+    let name = match target {
+        .Chat(chat) => app.chat_label(chat),
+        .Folder(id) => app.folder_name(id),
+    }
+    if app.menu.view == .Move { "Move $name to" } else { name }
+}
+
+pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
+    let cols = app.layout.cols
+    let title = app.menu_title()
+    let actions = if app.menu.view == .Actions { app.menu_rows() } else { Vec.new() }
+    let labels: Vec<str> = []
+    let notes: Vec<str> = []
+    // Rows that cannot run are grey.
+    let off: Vec<bool> = []
+    match app.menu.view {
+        .Actions => {
+            for row in actions {
+                let dead = app.link != .Online && needs_host(row.act)
+                labels.push(row.label.clone())
+                notes.push(if dead { "offline" } else { "" })
+                off.push(dead)
+            }
+        },
+        .Move => {
+            let at = if app.menu.target is .Some(.Chat(chat)) { app.folder_of(chat.owner_id) } else { "" }
+            for row in app.move_rows() {
+                labels.push(row.label.clone())
+                notes.push(if row.create.is_empty() && row.folder == at { "current" } else { "" })
+                off.push(false)
+            }
+        },
+        .Name => {},
+    }
+    let widest = ui.tokens.str_width_with(title, app.wm) + 4
+    for i in 0..labels.len() {
+        let note = if notes[i].is_empty() { 0 } else { notes[i].len() + 2 }
+        widest = std.num.max<u64>(widest, ui.tokens.str_width_with(labels[i], app.wm) + 4 + note)
+    }
+    let width = std.num.min<u64>(std.num.clamp<u64>(widest + 2, MENU_MIN, MENU_MAX), cols)
+    let inner = if width > 2 { width - 2 } else { 1 }
+
+    let body: Vec<Line> = []
+    let typing_rows: u64 = 0
+    if app.menu.view != .Actions {
+        body.push(field_line(app, app.menu.field.text(), app.menu.field.caret(), false, true, inner, " › "))
+        typing_rows = 1
+    }
+    // Borders, the rule and the line of keys around the rows.
+    let around = typing_rows + 4
+    let room = if screen.len() > around { screen.len() - around } else { 1 }
+    let from = window_start(labels.len(), room, app.menu.pick)
+    let marked: u64 = std.u64.MAX
+    for i in from..labels.len() {
+        if i >= from + room { break }
+        let on = i == app.menu.pick
+        if on { marked = body.len() }
+        let note_cols = if notes[i].is_empty() { 0 } else { notes[i].len() + 2 }
+        let text_room = if inner > note_cols + 2 { inner - note_cols - 2 } else { 1 }
+        let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
+        l.add(app.cut(labels[i], text_room), if off[i] { dim() } else { St {} })
+        if !notes[i].is_empty() {
+            let used = l.cols(app.wm)
+            if inner > used + note_cols { l.add(spaces(inner - used - note_cols + 1), St {}) }
+            l.add(notes[i], dim())
+        }
+        if app.menu.view == .Actions && !off[i] {
+            let act = actions[i].act.clone()
+            if app.clickable(act) {
+                for s in 0..l.spans.len() { l.spans[s].hit = .Some(act.clone()) }
+            }
+        }
+        body.push(move l)
+    }
+    if app.menu.view == .Move && app.folders.folders.len() == 0 && app.menu.field.is_empty() {
+        body.push(app.one("  Type a name to make a folder.", dim(), inner))
+    }
+    let foot = match app.menu.view {
+        .Actions => " Enter run · Esc close",
+        .Move => " Shared with everyone here · Esc",
+        .Name => " Shared with everyone here · Esc",
+    }
+    let rows = app.window(title, [body, [app.one(foot, dim(), inner)]], width, 0, marked)
+    let left = app.layout.body_x
+    let space = app.layout.body_w
+    if width > space {
+        app.place_window(mut screen, move rows, 0, cols, width)
+    } else {
+        app.place_window(mut screen, move rows, left, space, width)
+    }
 }
