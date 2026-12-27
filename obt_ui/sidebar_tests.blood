@@ -1,5 +1,34 @@
 namespace obt_ui
 
+/// The rows of the list as text, without trailing spaces.
+priv fn list_text(mut app: App, width: u64, height: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in app.sidebar_rows(width, height) {
+        let text = l.plain()
+        let n = text.len()
+        while n > 0 && text.byte(n - 1) == ' ' { n -= 1 }
+        out.push(text[0..n].clone())
+    }
+    out
+}
+
+/// The text of the selected row; "" when none is on screen.
+priv fn list_marked(mut app: App, width: u64, height: u64) -> str {
+    for l in app.sidebar_rows(width, height) {
+        if l.spans.len() > 0 && l.spans[0].st.ground == .Select { return l.plain() }
+    }
+    ""
+}
+
+priv fn list_down_to(mut app: App, name: str) {
+    press(mut app, terminal.KEY_HOME)
+    for _ in 0..80 {
+        if list_marked(mut app, 32, 28).contains(name) { return }
+        press(mut app, terminal.KEY_DOWN)
+    }
+    assert false
+}
+
 test "main view: agent list beside or behind a key, status at the bottom" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
@@ -12,33 +41,441 @@ test "main view: agent list beside or behind a key, status at the bottom" {
         assert screen.contains("home") && screen.contains("F1 help")
         assert screen.contains("Message Tester")
         if s.cols >= 90 {
-            assert screen.contains("Agents")
-            assert screen.contains("Release Bot")
-            assert screen.contains("● 3")
+            assert screen.contains("Filter…")
+            assert screen.contains("⠹ Release Bot")
             assert screen.contains("model-x")
         } else {
             assert !screen.contains("Release Bot")
             let _ = ctrl(mut app, 'l')
             let list = draw(mut t, mut app)
-            assert list.contains("Release Bot") && list.contains("● 3")
+            assert list.contains("⠹ Release Bot") && list.contains("3")
             press(mut app, terminal.KEY_DOWN)
             press(mut app, terminal.KEY_ENTER)
-            assert app.current == on("a2")
+            assert app.current == on("a2") && app.panel == .None
             assert has(sent_commands(mut app), "open a2")
         }
     }
 }
 
-test "the list can be hidden and resized" {
+test "the list takes its width from the window, can be resized and hidden" {
     let t = tui.TestApp.new<u8>(100, 30)
     let app = online()
+    assert app.sidebar_width(160) == 40 && app.sidebar_width(130) == 40 && app.sidebar_width(129) == 32
+    // The conversation keeps 60 columns.
+    assert app.sidebar_width(92) == 32 && app.sidebar_width(90) == 30 && app.sidebar_width(89) == 0
     assert draw(mut t, mut app).contains("Release Bot")
     let _ = app.perform(.WiderSidebar)
-    assert app.sidebar_width(100) == 28 && app.sidebar_width(80) == 0
+    assert app.sidebar_width(100) == 34 && app.sidebar_width(80) == 0
+    for _ in 0..20 { let _ = app.perform(.WiderSidebar) }
+    assert app.sidebar_width(160) == 48 && app.sidebar_width(100) == 40
+    for _ in 0..20 { let _ = app.perform(.NarrowerSidebar) }
+    assert app.sidebar_width(160) == 24
+    // A width from a drag is held within the same limits.
+    app.side.width = 90
+    assert app.sidebar_width(160) == 48
+    // On the list Shift+Left and Shift+Right do the same.
+    app.side.width = 30
+    let _ = app.focus_list()
+    let _ = key(mut app, terminal.KEY_RIGHT, terminal.MOD_SHIFT)
+    assert app.sidebar_width(160) == 32
+    let _ = key(mut app, terminal.KEY_LEFT, terminal.MOD_SHIFT)
+    assert app.sidebar_width(160) == 30
+    press(mut app, terminal.KEY_ESCAPE)
     let _ = app.perform(.ToggleSidebar)
-    assert app.sidebar_width(100) == 0
+    assert app.sidebar_width(160) == 0
     assert !draw(mut t, mut app).contains("Release Bot")
     // Hidden, it opens over the conversation like on a narrow screen.
     let _ = ctrl(mut app, 'l')
     assert draw(mut t, mut app).contains("Release Bot")
+}
+
+test "the list of the 100x30 mock-up" {
+    let app = tree_demo()
+    app.layout = Layout { cols: 100, rows: 30, body_x: 34, body_w: 65, body_h: 29 }
+    assert list_text(mut app, 32, 28) == [
+        " › Filter…               Ctrl+L",
+        " WAITING FOR YOU         Ctrl+O",
+        "  ? Invoice Checker Flash  9m",
+        "  ! Release Helper Sonnet  2m",
+        " ▾ Pinned",
+        "  ⠹ # Launch room           3 ▸",
+        "    Daily Planner Sonnet",
+        " ▾ Product                  2",
+        "    # Pricing page          ·",
+        "    Spec Writer Sonnet      4",
+        "    Spec Writer Flash       ·",
+        "    Spec Reviewer Sonnet   9+",
+        "    Interview Notes Flash   ·",
+        " ▾ Operations               !",
+        "  ! Release Helper Sonnet     ▾",
+        "▌   ! Fix flaky deploy     2m",
+        "    ⠹ Changelog 0.4",
+        "      Rollback plan         3",
+        "    … 4 more threads",
+        "  ? Invoice Checker Flash",
+        "    Log Watcher Flash       ·",
+        " ▸ Operations / Backups     1",
+        " ▸ Research               ⠹ 3",
+        " ▾ No folder",
+        "    Translator Polish Sonnet",
+        "    Translator Germ… Sonnet ·",
+        "    Meeting Notes Flash     1",
+        "   ↓ 2 more",
+    ]
+}
+
+test "the wide list of the 80x24 mock-up shows the last message or step" {
+    let app = tree_demo()
+    app.layout = Layout { cols: 80, rows: 24, body_x: 1, body_w: 78, body_h: 23 }
+    let _ = app.focus_list()
+    assert list_text(mut app, 80, 22) == [
+        " › Filter…                                                               Ctrl+L",
+        " WAITING FOR YOU                                                         Ctrl+O",
+        "  ? Invoice Checker Flash         Main                                     9m",
+        "  ! Release Helper Sonnet         Fix flaky deploy                         2m",
+        " ▾ Pinned",
+        "  ⠹ # Launch room                 3 working · Copy Helper Sonnet: Reading…  3 ▸",
+        "    Daily Planner Sonnet          Your plan for Monday is ready.",
+        " ▾ Product                                                                  2",
+        "    # Pricing page                Market Scout Flash: Both start at 12 EUR… ·",
+        "    Spec Writer Sonnet            Draft is ready. Two open questions.       4",
+        "    Spec Writer Flash             Done.                                     ·",
+        "    Spec Reviewer Sonnet          I found 6 gaps in section 3.             9+",
+        "    Interview Notes Flash         Notes from 4 calls are in the file.       ·",
+        " ▾ Operations                                                               !",
+        "  ! Release Helper Sonnet         The release is ready to go.                 ▾",
+        "▌   ! Fix flaky deploy            needs your approval                      2m",
+        "    ⠹ Changelog 0.4               git log",
+        "      Rollback plan               Three steps, none needs downtime.         3",
+        "    … 4 more threads",
+        "  ? Invoice Checker Flash         Which month do you mean?",
+        "    Log Watcher Flash             No new errors.                            ·",
+        "   ↓ 8 more · 1 new",
+    ]
+}
+
+test "the list of the 60x15 mock-up" {
+    let app = tree_demo()
+    app.layout = Layout { cols: 60, rows: 15, body_x: 1, body_w: 58, body_h: 14 }
+    app.side.collapsed = ["product", "backups", "research"]
+    let _ = app.focus_list()
+    assert list_text(mut app, 60, 13) == [
+        " › Filter…                                           Ctrl+L",
+        " WAITING FOR YOU                                     Ctrl+O",
+        "  ? Invoice Checker Flash                              9m",
+        "  ! Release Helper Sonnet                              2m",
+        " ▾ Pinned",
+        "  ⠹ # Launch room                                       3 ▸",
+        "    Daily Planner Sonnet",
+        " ▸ Product                                              2",
+        " ▾ Operations                                           !",
+        "  ! Release Helper Sonnet                                 ▾",
+        "▌   ! Fix flaky deploy                                 2m",
+        "    ⠹ Changelog 0.4",
+        "   ↓ 12 more · 2 new",
+    ]
+}
+
+test "a tall window also lists the servers" {
+    let app = tree_demo()
+    app.apply(.Servers([
+        obt_model.Server { id: "s0", name: "home", state: .Online, unread: 2, waiting: [], seen_ms: 0 },
+        server("s1", "vps-frankfurt", .Online),
+        server("s2", "office", .Offline),
+    ]))
+    app.layout = Layout { cols: 160, rows: 50, body_x: 42, body_w: 117, body_h: 49 }
+    let rows = list_text(mut app, 40, 49)
+    assert rows[0] == " SERVERS                         Ctrl+G"
+    assert rows[1] == "   ● home                             2"
+    assert rows[2] == "▌  ● vps-frankfurt                   !2"
+    assert rows[3] == "   ○ office                     offline"
+    assert rows[5] == " › Filter…                       Ctrl+L"
+    assert rows.contains("    Translator German Sonnet        ·") && rows.contains("    Bookkeeper Sonnet               ·")
+    assert app.sidebar_rows(40, 49)[1].spans[0].hit is .Some(act) && act == Act.SelectServer("s0")
+}
+
+test "every row fits its width, whatever the size" {
+    for width in [24u64, 30, 32, 40, 48, 58, 80, 110] {
+        for height in [3u64, 9, 13, 29] {
+            let app = tree_demo()
+            let _ = app.focus_list()
+            let rows = app.sidebar_rows(width, height)
+            assert rows.len() <= height
+            for l in rows { assert l.cols(app.wm) <= width }
+        }
+    }
+}
+
+test "what can be clicked carries its action, the thread mark its own" {
+    let app = tree_demo()
+    let launch = obt_model.ChatRef.channel("c-launch")
+    let seen = false
+    for l in app.sidebar_rows(32, 28) {
+        if !l.plain().contains("Launch room") { continue }
+        seen = true
+        for s in l.spans {
+            let want: Act = if s.text == "▸" { .ToggleThreads(launch.clone()) } else { .OpenChat(launch.clone()) }
+            assert s.hit.is_some()
+            if s.hit is .Some(act) { assert act == want }
+        }
+    }
+    assert seen
+}
+
+test "the selection stays on its row when the list changes around it" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    assert list_marked(mut app, 32, 28).contains("Fix flaky deploy")
+    list_down_to(mut app, "Meeting Notes")
+    app.apply(request("daily", "\"x1\"", "ls"))
+    app.apply(.Threads(on("release"), []))
+    assert list_marked(mut app, 32, 28).contains("Meeting Notes")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.current == on("meet") && app.panel == .None
+}
+
+test "the group of what waits keeps its height while the user moves in the list" {
+    let app = tree_demo()
+    app.set_now(10_000)
+    app.layout = Layout { cols: 100, rows: 30, body_x: 34, body_w: 65, body_h: 29 }
+    let _ = list_text(mut app, 32, 28)
+    let _ = app.focus_list()
+    let before = list_text(mut app, 32, 28)
+
+    app.set_now(10_500)
+    press(mut app, terminal.KEY_UP)
+    app.apply(request("daily", "\"x1\"", "ls"))
+    let held = list_text(mut app, 32, 28)
+    assert row_at(held, "▾ Pinned") == row_at(before, "▾ Pinned")
+    assert row_at(held, "Changelog") == row_at(before, "Changelog")
+    assert app.wake_ms() == 12_500
+
+    app.set_now(12_500)
+    let after = list_text(mut app, 32, 28)
+    assert row_at(after, "▾ Pinned") == row_at(before, "▾ Pinned") + 1
+
+    // A group that empties leaves its rows blank for the same time.
+    app.apply(.InputResolved(on("daily"), "\"x1\""))
+    press(mut app, terminal.KEY_UP)
+    let gone = list_text(mut app, 32, 28)
+    assert row_at(gone, "▾ Pinned") == row_at(after, "▾ Pinned")
+}
+
+priv fn row_at(rows: Vec<str>, needle: str) -> u64 {
+    for i in 0..rows.len() {
+        if rows[i].contains(needle) { return i }
+    }
+    std.u64.MAX
+}
+
+test "the age of what waits changes by itself" {
+    let app = tree_demo()
+    app.set_now(5_000)
+    let _ = list_text(mut app, 32, 28)
+    // Both ages turn over in a minute.
+    assert app.wake_ms() == 65_000
+    app.set_wall(tree_wall() + 60_000)
+    assert list_text(mut app, 32, 28).contains("  ! Release Helper Sonnet  3m")
+}
+
+test "typing narrows the list without accents, Enter opens and Esc steps back" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = tree_demo()
+    let _ = ctrl(mut app, 'l')
+    type_text(mut app, "transl germ")
+    let screen = draw(mut t, mut app)
+    assert screen.contains("› transl germ") && screen.contains("Translator German Sonnet") && !screen.contains("Translator Polish")
+    assert screen.contains("▾ No folder")
+    // A folder header counts only what the filter left in it.
+    app.side.filter.set_text("interview")
+    assert list_text(mut app, 58, 20).contains(" ▾ Product")
+    app.side.filter.set_text("transl germ")
+    assert list_marked(mut app, 58, 20).contains("Translator German")
+
+    // The first Esc clears the filter, the second leaves the list.
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .Agents && app.side.filter.is_empty()
+    assert list_marked(mut app, 58, 20).contains("Fix flaky deploy")
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.panel == .None
+
+    let _ = ctrl(mut app, 'l')
+    type_text(mut app, "certif")
+    assert list_marked(mut app, 58, 20).contains("Certificate renewal")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.current == tree_side("release", "old4") && app.panel == .None && app.side.filter.is_empty()
+}
+
+test "a filter that finds nothing offers to search everywhere" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = tree_demo()
+    let _ = ctrl(mut app, 'l')
+    type_text(mut app, "xyz")
+    let screen = draw(mut t, mut app)
+    assert screen.contains("Nothing matches “xyz”.") && screen.contains("Enter searches everywhere.")
+    press(mut app, terminal.KEY_ENTER)
+    assert app.panel == .Palette && app.palette.finder.text() == "xyz" && app.side.filter.is_empty()
+}
+
+test "other keys keep their meaning in the list" {
+    let app = tree_demo()
+    let _ = ctrl(mut app, 'l')
+    press(mut app, terminal.KEY_F1)
+    assert app.panel == .Help
+    press(mut app, terminal.KEY_ESCAPE)
+    let _ = ctrl(mut app, 'l')
+    let _ = ctrl(mut app, 'k')
+    assert app.panel == .Palette
+    press(mut app, terminal.KEY_ESCAPE)
+
+    // Alt+Enter opens the menu of the selected row, not of the open conversation.
+    let _ = ctrl(mut app, 'l')
+    list_down_to(mut app, "Spec Writer Sonnet")
+    let _ = key(mut app, terminal.KEY_ENTER, terminal.MOD_ALT)
+    assert app.panel == .Menu && app.menu.target is .Some(target) && target == MenuTarget.Chat(on("specws"))
+}
+
+test "a short window scrolls the list and says what is above and below" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    let _ = list_text(mut app, 32, 14)
+    press(mut app, terminal.KEY_END)
+    let end = list_text(mut app, 32, 14)
+    assert end[end.len() - 1] == "    Bookkeeper Sonnet       ·" && end[4].starts_with("   ↑ ")
+    // What waits does not scroll away.
+    assert end[1] == " WAITING FOR YOU         Ctrl+O" && end.len() == 14
+    press(mut app, terminal.KEY_HOME)
+    let start = list_text(mut app, 32, 14)
+    assert start[4] == " ▾ Pinned" && start[13].starts_with("   ↓ ")
+    press(mut app, terminal.KEY_PAGE_DOWN)
+    assert !list_marked(mut app, 32, 14).is_empty()
+}
+
+test "the wheel scrolls a long list and leaves the selection" {
+    let t = tui.TestApp.new<u8>(100, 16)
+    let app = tree_demo()
+    let before = draw(mut t, mut app)
+    let over = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 3, row: 8, mods: 0 }, b"")
+    assert over == .Redraw
+    let after = draw(mut t, mut app)
+    assert after != before && after.contains("↑ ")
+    // The same frame again: nothing creeps back to the current row.
+    assert draw(mut t, mut app) == after
+}
+
+test "rows that appear above do not move a scrolled list" {
+    let app = tree_demo()
+    let _ = list_text(mut app, 32, 14)
+    let _ = app.sidebar_input(.Wheel(9))
+    let before = list_text(mut app, 32, 14)
+    app.apply(.Threads(on("daily"), [tree_thread_of("plan", "Week plan", .Idle, 0)]))
+    let _ = app.perform(.ToggleThreads(on("daily")))
+    let after = list_text(mut app, 32, 14)
+    assert after[5] == before[5] && after[6] == before[6]
+}
+
+test "Right and Left open and close folders and threads" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    list_down_to(mut app, "Research")
+    press(mut app, terminal.KEY_RIGHT)
+    assert !app.side.collapsed.contains("research") && list_text(mut app, 32, 40).contains("    Market Scout Sonnet")
+    press(mut app, terminal.KEY_LEFT)
+    assert app.side.collapsed.contains("research")
+
+    // From a thread, Left closes the threads of its chat; the current one stays visible.
+    list_down_to(mut app, "Rollback plan")
+    press(mut app, terminal.KEY_LEFT)
+    assert list_marked(mut app, 32, 40).contains("Release Helper Sonnet")
+    let closed = list_text(mut app, 32, 40)
+    assert closed.contains("▌   ! Fix flaky deploy     2m") && !closed.contains("      Rollback plan         3")
+    press(mut app, terminal.KEY_RIGHT)
+    assert list_text(mut app, 32, 40).contains("      Rollback plan         3")
+    assert has(sent_commands(mut app), "threads release")
+
+    // With nothing left to close, Left goes up to the folder.
+    press(mut app, terminal.KEY_LEFT)
+    press(mut app, terminal.KEY_LEFT)
+    assert list_marked(mut app, 32, 40).contains("▾ Operations")
+}
+
+test "Delete archives the selected thread, not one that works" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    list_down_to(mut app, "Changelog")
+    press(mut app, terminal.KEY_DELETE)
+    assert app.notice == "Stop the thread first." && sent_commands(mut app).len() == 0
+    list_down_to(mut app, "Rollback plan")
+    press(mut app, terminal.KEY_DELETE)
+    assert app.notice.is_empty()
+    let sent = sent_commands(mut app)
+    assert sent.len() == 1 && sent[0] == "archive release/rollback"
+}
+
+test "threads of the current chat are asked for once" {
+    let app = tree_demo()
+    app.switch_to(on("specws"))
+    let _ = app.take_commands()
+    let _ = list_text(mut app, 32, 28)
+    let _ = list_text(mut app, 32, 28)
+    let asked = sent_commands(mut app)
+    assert asked.len() == 1 && asked[0] == "threads specws"
+}
+
+test "the archive of the current chat opens, restores and closes" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    // Opened by being current there is no archive row, opened by hand there is.
+    assert !list_text(mut app, 32, 40).contains("      Archived…")
+    // Right on a thread of the chat opens it by hand.
+    list_down_to(mut app, "Changelog")
+    press(mut app, terminal.KEY_RIGHT)
+    assert list_text(mut app, 32, 40).contains("      Archived…")
+    let _ = app.take_commands()
+
+    list_down_to(mut app, "Archived…")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "archived release")
+    app.apply(.ArchivedThreads(obt_model.ArchivePage { owner: on("release"), threads: [tree_thread_of("done", "Old release", .Archived, 0)], has_more: false, older: false }))
+    let open = list_text(mut app, 32, 40)
+    assert open.contains("      Old release") && open.contains("      Hide archived")
+    list_down_to(mut app, "Old release")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "restore release/done")
+
+    let _ = app.perform(.ShowArchived)
+    assert !list_text(mut app, 32, 40).contains("      Old release")
+}
+
+test "a name cut in the selected row is offered whole for the status row" {
+    let app = tree_demo()
+    let _ = app.focus_list()
+    list_down_to(mut app, "Germ")
+    assert app.list_full_name() == "Translator German Sonnet"
+    press(mut app, terminal.KEY_UP)
+    let _ = list_text(mut app, 32, 28)
+    assert app.list_full_name() == ""
+}
+
+test "the first visit of a server closes the folders that do not fit" {
+    let app = tree_demo()
+    app.side.collapsed = []
+    let rows = list_text(mut app, 32, 22)
+    assert app.side.collapsed.contains("research") && !app.side.collapsed.contains("ops")
+    assert rows.contains("▌   ! Fix flaky deploy     2m") && !rows[rows.len() - 1].starts_with("   ↓")
+    // Only once: what the user opens later stays open.
+    let _ = app.perform(.ToggleFolder("research"))
+    let _ = list_text(mut app, 32, 22)
+    assert !app.side.collapsed.contains("research")
+}
+
+test "connecting, offline and empty are three different lists" {
+    let app = App.new("test")
+    app.apply(.Servers([server("s1", "home", .Online)]))
+    assert list_text(mut app, 32, 20).contains(" Connecting…")
+    app.apply(.Offline("no network", 5))
+    assert list_text(mut app, 32, 20).contains(" Offline. The list appears when")
+    app.apply(.Online("home"))
+    let empty = list_text(mut app, 32, 20)
+    assert empty.contains(" No agents on this server yet.")
 }

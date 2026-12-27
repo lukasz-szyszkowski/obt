@@ -1,13 +1,31 @@
 namespace obt_ui
 
-// The list at the left edge, or over the conversation on a narrow screen.
+// The list at the left edge, or over the conversation on a narrow screen: drawing and keys. The
+// rows come from tree.blood.
 
-const LIST_COLS: u64 = 26
-const MIN_COLS: u64 = 20
-const MAX_COLS: u64 = 60
+// The widths a dragged or stepped list stays within, and the ones it takes by itself.
+const LIST_MIN: u64 = 24
+const LIST_MAX: u64 = 48
+const LIST_COLS: u64 = 32
+const LIST_COLS_LARGE: u64 = 40
+const LIST_LARGE_FROM: u64 = 130
+const LIST_CHAT_MIN: u64 = 60
+/// From this width a row also shows the last message or step.
+const LIST_DETAIL_FROM: u64 = 70
+/// Servers are part of the list only in a window at least this tall.
+const LIST_SERVERS_ROWS: u64 = 40
+const LIST_SERVERS_MAX: u64 = 8
+/// The group of what waits changes its height only after this long without a move in the list.
+const LIST_HOLD_MS: u64 = 2000
+
+/// What tells a row apart from the others, so that the selection stays on it when rows move.
+priv struct ListKey {
+    priv kind: RowKind
+    priv act: Act
+}
 
 pub struct Sidebar {
-    // Columns it takes on a wide screen.
+    // Columns it takes on a wide screen; 0 follows the width of the window.
     pub width: u64
     pub hidden: bool
     // `ChatRef.owner_key` of those whose threads are shown, and of those showing all of them.
@@ -19,109 +37,724 @@ pub struct Sidebar {
     pub filter: tui.TextInputState
     // Selected row while the list has the focus.
     pub pick: u64
+    // Servers whose folders were closed to fit on the first visit.
+    pub folded: Vec<str>
+    // What follows is kept only while the program runs.
+    priv server_id: str
+    priv picked: Option<ListKey>
+    // The first row under the fixed ones, and the number of rows shown there.
+    priv top: Option<ListKey>
+    priv from: u64
+    priv page: u64
+    priv overflows: bool
+    // The wheel moves the list away from the selection; a key or another chat brings it back.
+    priv follow: bool
+    priv current: str
+    // Height of the group of what waits, and the last move in the list.
+    priv waiting: Option<u64>
+    priv moved_ms: u64
+    // Threads of the conversation on screen that the user closed.
+    priv shut: Vec<str>
+    priv archive_open: Vec<str>
+    // Owners whose threads were asked for.
+    priv asked: Vec<str>
+    // The full name of the selected row when the list had to cut it.
+    priv cut: str
 }
 
 pub fn Sidebar.new() -> Sidebar {
-    Sidebar { width: LIST_COLS, hidden: false, expanded: [], all_threads: [], collapsed: [], filter: tui.TextInputState.single_line(), pick: 0 }
+    Sidebar {
+        width: 0, hidden: false, expanded: [], all_threads: [], collapsed: [], filter: tui.TextInputState.single_line(), pick: 0, folded: [],
+        server_id: "", picked: .None, top: .None, from: 0, page: 0, overflows: false, follow: true, current: "", waiting: .None, moved_ms: 0,
+        shut: [], archive_open: [], asked: [], cut: "",
+    }
 }
+
+fn Sidebar.is_shut(s: Sidebar, key: str) -> bool { s.shut.contains(key) }
+
+fn Sidebar.is_archive_open(s: Sidebar, key: str) -> bool { s.archive_open.contains(key) }
 
 /// Columns of the list next to the conversation; 0 when it is not there.
 pub fn App.sidebar_width(app: App, cols: u64) -> u64 {
-    if app.side.hidden || cols < NARROW { 0 } else { app.side.width }
+    if app.side.hidden || cols < NARROW { return 0 }
+    let wanted = if app.side.width == 0 {
+        if cols >= LIST_LARGE_FROM { LIST_COLS_LARGE } else { LIST_COLS }
+    } else {
+        std.num.clamp<u64>(app.side.width, LIST_MIN, LIST_MAX)
+    }
+    // The conversation keeps its room.
+    std.num.min<u64>(wanted, cols - LIST_CHAT_MIN)
 }
 
-/// Draws the rows `tree_rows` gives.
+/// The full name of the selected row when it does not fit, for the status row; "" otherwise.
+pub fn App.list_full_name(app: App) -> str {
+    if app.panel == .Agents { app.side.cut.clone() } else { "" }
+}
+
+// ---- drawing ----
+
 pub fn App.sidebar_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
-    let selecting = app.panel == .Agents
-    let out: Vec<Line> = [app.one(" Agents", dim(), width)]
-    let room = if height > 1 { height - 1 } else { 0 }
+    app.list_follow_server()
+    if app.panel == .None && !app.side.filter.is_empty() { app.side.filter.clear() }
+    app.list_first_visit(height)
     let rows = app.tree_rows()
-    let pick = if selecting { app.side.pick } else { current_row(rows) }
-    let from = window_start(rows.len(), room, pick)
-    for i in from..rows.len() {
-        if i >= from + room { break }
-        let current = rows[i].current
-        let marks = rows[i].marks
-        let flags: Vec<Span> = []
-        if marks.permit { flags.push(span(" !", St { ink: .Warn, bold: true })) }
-        if marks.question { flags.push(span(" ?", St { ink: .Accent, bold: true })) }
-        if marks.working { flags.push(span(" ●", St { ink: .Warn })) }
-        if marks.unread > 0 { flags.push(span(" ${marks.unread}", St { ink: .Accent, bold: true })) }
-        let flag_cols = Line { spans: flags.clone() }.cols(app.wm)
-        let room_name = if width > flag_cols + 3 { width - flag_cols - 3 } else { 1 }
-        let marked = selecting && i == app.side.pick
-        let l = line(if marked { "❯ " } else if current { "› " } else { "  " }, St { ink: .Accent, bold: true })
-        l.add(app.cut(rows[i].label, room_name), St { bold: current || marks.unread > 0, reverse: marked })
-        let used = l.cols(app.wm) + flag_cols
-        if width > used + 1 { l.add(spaces(width - used - 1), St {}) }
-        for f in flags { l.spans.push(f.clone()) }
-        out.push(move l)
+    app.list_ask_threads(rows)
+
+    let focused = app.panel == .Agents
+    let current = "${app.current.owner_key()}/${app.current.thread_id}"
+    if current != app.side.current {
+        app.side.current = move current
+        app.side.follow = true
     }
+    let pick = if focused { app.list_resolve(rows) } else { rows.len() }
+    app.side.cut = ""
+    app.side.overflows = false
+
+    let out: Vec<Line> = []
+    let tall = app.layout.rows >= LIST_SERVERS_ROWS
+    if tall && app.side.filter.is_empty() && app.servers.len() > 0 { app.list_servers(mut out, width) }
+    out.push(app.list_filter(width))
+
+    let waiting: u64 = 0
+    while waiting < rows.len() && rows[waiting].kind == .Waiting { waiting += 1 }
+    let held = app.list_hold(waiting)
+    if held > 0 {
+        out.push(app.list_split(line(" WAITING FOR YOU", dim()), line("Ctrl+O ", dim()), width))
+        for i in 0..held {
+            if i < waiting {
+                out.push(app.list_line(rows[i], width, i == pick))
+            } else {
+                out.push(blank())
+            }
+        }
+        if tall { out.push(blank()) }
+    }
+
+    if rows.len() == 0 {
+        app.list_empty(mut out, width)
+    } else {
+        let room = if height > out.len() { height - out.len() } else { 0 }
+        app.list_scrolled(mut out, rows, waiting, pick, width, room)
+    }
+    out.truncate(height)
     out
 }
 
-/// The row of the conversation on screen, or the first one.
-priv fn current_row(rows: Vec<ListRow>) -> u64 {
+/// A new server starts with its own selection and scroll position.
+priv fn App.list_follow_server(mut app: App) {
+    if app.link != .Online { app.side.asked.clear() }
+    if app.side.server_id == app.server_id { return }
+    app.side.server_id = app.server_id.clone()
+    app.side.filter.clear()
+    app.side.picked = .None
+    app.side.top = .None
+    app.side.from = 0
+    app.side.follow = true
+    app.side.waiting = .None
+    app.side.shut.clear()
+    app.side.archive_open.clear()
+    app.side.asked.clear()
+}
+
+/// The first time a server's folders are seen, closes those that do not fit.
+priv fn App.list_first_visit(mut app: App, height: u64) {
+    if app.folders.folders.len() == 0 || app.agents.len() == 0 || app.current.owner_id.is_empty() { return }
+    if app.side.folded.contains(app.server_id) { return }
+    app.side.folded.push(app.server_id.clone())
+    // Folders closed in an earlier run are the user's choice.
+    for f in app.folders.folders {
+        if app.side.collapsed.contains(f.id) { return }
+    }
+    // The filter row and the header of the waiting group take two rows.
+    let taken: u64 = if app.waiting().len() > 0 { 2 } else { 1 }
+    let close = app.folders_to_close(if height > taken { height - taken } else { 0 })
+    for id in close { app.side.collapsed.push(id.clone()) }
+}
+
+priv fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
+    if !app.features.threads || app.link != .Online { return }
+    for r in rows {
+        if r.kind != .Chat || !r.open { continue }
+        if r.act is .OpenChat(chat) {
+            if !chat.is_agent() && !app.features.channel_threads { continue }
+            let key = chat.owner_key()
+            if app.threads.contains(key) || app.side.asked.contains(key) { continue }
+            app.side.asked.push(move key)
+            app.emit(.LoadThreads(chat.root()))
+        }
+    }
+}
+
+/// How many rows the group of what waits takes. While the user moves in the list it keeps its
+/// height, so that the row under the selection stays where it is.
+priv fn App.list_hold(mut app: App, waiting: u64) -> u64 {
+    let shown = waiting
+    if app.side.waiting is .Some(before) && before != waiting && app.panel == .Agents && app.side.filter.is_empty()
+        && app.now_ms < app.side.moved_ms + LIST_HOLD_MS {
+        shown = before
+        app.redraw_at(app.side.moved_ms + LIST_HOLD_MS)
+    }
+    app.side.waiting = .Some(shown)
+    shown
+}
+
+/// `right` at the right edge after `left`, which is cut when both do not fit.
+priv fn App.list_split(app: App, move left: Line, move right: Line, width: u64) -> Line {
+    let used = left.cols(app.wm)
+    let need = right.cols(app.wm)
+    if width < used + need { return app.one(left.plain(), dim(), width) }
+    left.add(spaces(width - used - need), St {})
+    for s in right.spans { left.spans.push(s.clone()) }
+    left
+}
+
+priv fn App.list_servers(mut app: App, mut out: Vec<Line>, width: u64) {
+    out.push(app.list_split(line(" SERVERS", dim()), line("Ctrl+G ", dim()), width))
+    for i in 0..app.servers.len() {
+        if i >= LIST_SERVERS_MAX { break }
+        let current = app.servers[i].id == app.server_id
+        let asks = if current { app.waiting().len() } else { app.servers[i].waiting.len() }
+        let (sign, ink) = match app.servers[i].state {
+            .Online => ("●", Ink.Ok),
+            .Connecting => ("◌", Ink.Accent),
+            .Offline => ("○", Ink.Dim),
+            .Unknown => ("·", Ink.Dim),
+        }
+        let l = line(if current { "▌" } else { " " }, St { ink: .Accent, bold: true })
+        l.add("  ", St {})
+        l.add(sign, St { ink })
+        let right = if asks > 0 {
+            line("!$asks", St { ink: .Warn, bold: true })
+        } else if app.servers[i].unread > 0 {
+            line("${app.servers[i].unread}", St {})
+        } else if app.servers[i].state == .Offline {
+            line("offline", dim())
+        } else {
+            blank()
+        }
+        right.add(" ", St {})
+        let room = if width > right.cols(app.wm) + 6 { width - right.cols(app.wm) - 6 } else { 1 }
+        l.add(" ${app.cut(app.servers[i].name, room)}", St { bold: current })
+        let row = app.list_split(move l, move right, width)
+        for s in mut row.spans { s.hit = .Some(Act.SelectServer(app.servers[i].id.clone())) }
+        out.push(move row)
+    }
+    out.push(blank())
+}
+
+/// The field the list is narrowed with.
+priv fn App.list_filter(app: App, width: u64) -> Line {
+    let focused = app.panel == .Agents
+    let l = line(" › ", St { ink: if focused { .Accent } else { .Dim }, bold: true })
+    let right = line("Ctrl+L ", dim())
+    let room = if width > 12 { width - 12 } else { 1 }
+    let text = app.side.filter.text()
+    if text.is_empty() {
+        if focused {
+            l.add("F", St { ink: .Dim, reverse: true })
+            l.add(app.cut("ilter…", room), dim())
+        } else {
+            l.add("Filter…", dim())
+        }
+    } else {
+        let caret = if focused { app.side.filter.caret() } else { text.len() }
+        // A long filter scrolls so that the caret stays visible.
+        let from: u64 = 0
+        while from < caret && ui.tokens.str_width_range_with(text, from, caret, app.wm, 0) >= room {
+            from = std.text.next_grapheme(text, from)
+        }
+        l.add(text[from..caret].clone(), St {})
+        if focused {
+            let next = if caret < text.len() { std.text.next_grapheme(text, caret) } else { caret }
+            l.add(if caret < text.len() { text[caret..next].clone() } else { " " }, St { reverse: true })
+            if next < text.len() {
+                let used = ui.tokens.str_width_range_with(text, from, next, app.wm, 0)
+                l.add(app.cut(text[next..].clone(), if room > used { room - used } else { 0 }), St {})
+            }
+        }
+    }
+    let out = app.list_split(move l, move right, width)
+    for s in mut out.spans { s.hit = .Some(Act.List) }
+    out
+}
+
+priv fn App.list_empty(app: App, mut out: Vec<Line>, width: u64) {
+    let needle = app.side.filter.text().trim().clone()
+    if !needle.is_empty() {
+        app.wrapped(mut out, "Nothing matches “$needle”.", St {}, width, " ")
+        app.wrapped(mut out, "Enter searches everywhere.", dim(), width, " ")
+    } else if app.link == .Connecting {
+        app.wrapped(mut out, "Connecting…", dim(), width, " ")
+    } else if app.link == .Offline {
+        app.wrapped(mut out, "Offline. The list appears when the server is back.", dim(), width, " ")
+    } else {
+        app.wrapped(mut out, "No agents on this server yet. Create one in the OpenBot app.", dim(), width, " ")
+    }
+}
+
+/// The rows below what waits: as many as fit, with a note about what is above and below.
+priv fn App.list_scrolled(mut app: App, mut out: Vec<Line>, rows: Vec<ListRow>, first: u64, pick: u64, width: u64, room: u64) {
+    let n = rows.len() - first
+    let from: u64 = 0
+    if n > room && room > 0 {
+        app.side.overflows = true
+        from = app.side.from
+        // The view holds on to its first row when rows appear above it.
+        if app.side.top is .Some(key) {
+            for i in first..rows.len() {
+                if rows[i].kind == key.kind && rows[i].act == key.act { from = i - first }
+            }
+        }
+        // With the note above, the last page starts here.
+        let last = if room >= 3 { n - (room - 1) } else { n - room }
+        if from > last { from = last }
+        if app.side.follow {
+            let target = if app.panel == .Agents { pick } else { list_current(rows) }
+            // A selected row of the waiting group belongs to the top of the list.
+            if target < first {
+                from = 0
+            } else if target < rows.len() {
+                let at = target - first
+                if at < from { from = at }
+                while from < last && at >= from + list_fit(n, room, from) { from += 1 }
+            }
+        }
+    }
+    app.side.from = from
+    app.side.top = if from < n && from > 0 { .Some(ListKey { kind: rows[first + from].kind, act: rows[first + from].act.clone() }) } else { .None }
+    let fit = list_fit(n, room, from)
+    app.side.page = fit
+    let notes = room >= 3
+    if from > 0 && notes { out.push(app.one("   ↑ $from more", dim(), width)) }
+    for i in from..n {
+        if i >= from + fit { break }
+        out.push(app.list_line(rows[first + i], width, first + i == pick))
+    }
+    let end = from + fit
+    if end < n && notes {
+        let fresh: u64 = 0
+        for i in first + end..rows.len() {
+            if rows[i].kind != .Folder && rows[i].marks.unread > 0 && rows[i].marks.fresh { fresh += 1 }
+        }
+        let note = "   ↓ ${n - end} more"
+        if fresh > 0 { note.push(" · $fresh new") }
+        out.push(app.one(note, dim(), width))
+    }
+}
+
+/// Rows of the list that fit from row `from` of `n` in `room` lines, leaving room for the notes.
+priv fn list_fit(n: u64, room: u64, from: u64) -> u64 {
+    if room < 3 { return room }
+    let above: u64 = if from > 0 { 1 } else { 0 }
+    let fit = room - above
+    if from + fit < n { fit - 1 } else { fit }
+}
+
+/// The row of the conversation on screen outside the waiting group; past the end when none is.
+priv fn list_current(rows: Vec<ListRow>) -> u64 {
     for i in 0..rows.len() {
         if rows[i].current { return i }
     }
-    0
+    rows.len()
+}
+
+/// The sign of the most important state of a row.
+priv fn list_sign(m: Marks) -> (str, St) {
+    if m.permit { return ("!", St { ink: .Warn, bold: true }) }
+    if m.question { return ("?", St { ink: .Warn, bold: true }) }
+    if m.working { return ("⠹", St { ink: .Accent }) }
+    if m.failed { return ("✗", St { ink: .Danger }) }
+    if m.queued { return ("⋮", dim()) }
+    if m.stopped { return ("■", dim()) }
+    (" ", St {})
+}
+
+/// How long something has waited, and when the text changes next, both in milliseconds.
+priv fn list_age(ms: u64) -> (str, u64) {
+    let s = ms / 1000
+    if s < 60 { return ("now", 60_000 - ms) }
+    if s < 3600 { return ("${s / 60}m", (s / 60 + 1) * 60_000 - ms) }
+    if s < 86_400 { return ("${s / 3600}h", (s / 3600 + 1) * 3_600_000 - ms) }
+    ("${s / 86_400}d", (s / 86_400 + 1) * 86_400_000 - ms)
+}
+
+/// One row, `width` columns wide: sign and name on the left, detail on a wide list, then age or
+/// unread and the mark of the threads at the right edge.
+priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool) -> Line {
+    let wide = width >= LIST_DETAIL_FROM
+    let l = line(if r.current { "▌" } else { " " }, St { ink: .Accent, bold: true })
+    let (sign, sign_st) = list_sign(r.marks)
+    let strong = r.current || (r.marks.unread > 0 && r.marks.fresh)
+    let name_st = St { bold: strong }
+    if r.kind == .Folder {
+        l.add(if r.open { "▾ " } else { "▸ " }, dim())
+    } else {
+        l.add(if r.depth > 0 { "   " } else { " " }, St {})
+        if r.kind == .More && sign == " " {
+            name_st = dim()
+        } else {
+            l.add(sign, sign_st)
+            l.add(" ", St {})
+        }
+        if r.kind == .Archived { name_st = dim() }
+    }
+
+    // At the right edge: a value and, three columns from it, the mark of the threads.
+    let value = blank()
+    let count = r.marks.unread
+    if r.kind == .Folder {
+        if sign != " " {
+            value.add(sign, sign_st)
+            if count > 0 { value.add(" ", St {}) }
+        }
+        if count > 0 { value.add("$count", St {}) }
+    } else if r.since_ms > 0 {
+        let (age, next) = list_age(if app.wall_ms > r.since_ms { app.wall_ms - r.since_ms } else { 0 })
+        value.add(age, dim())
+        if app.wall_ms > 0 { app.redraw_at(app.now_ms + next) }
+    } else if count > 0 && r.marks.fresh {
+        value.add(if count > 9 { "9+" } else { "$count" }, St {})
+    } else if count > 0 {
+        value.add("·", dim())
+    }
+
+    let used = l.cols(app.wm)
+    let value_cols = value.cols(app.wm)
+    let tail = value_cols + 3
+    let gap: u64 = if value_cols > 0 { 1 } else { 0 }
+    let room = if width > used + tail + gap { width - used - tail - gap } else { 1 }
+    // Names of a wide list share one column, so that details start below each other.
+    let column = if wide { std.num.clamp<u64>(width * 9 / 25, 24, 36) } else { 0 }
+    let detail_at = 4 + column + 2
+    let detail = wide && !r.detail.is_empty() && width > detail_at + tail + gap + 8
+    if detail { room = std.num.min<u64>(room, 4 + column - used) }
+    let name = match r.kind {
+        .Chat | .Waiting | .Folder => app.name_fit(r.label, room),
+        _ => app.cut(r.label, room),
+    }
+    if selected && name != r.label { app.side.cut = r.label.clone() }
+    l.add(name, name_st)
+    if detail {
+        let at = l.cols(app.wm)
+        if detail_at > at { l.add(spaces(detail_at - at), St {}) }
+        l.add(app.cut(r.detail, width - detail_at - tail - gap), dim())
+    }
+
+    let filled = l.cols(app.wm)
+    if width > filled + tail { l.add(spaces(width - filled - tail), St {}) }
+    for s in value.spans { l.spans.push(s.clone()) }
+    l.add(" ", St {})
+    let arrow = l.spans.len()
+    l.add(if r.expandable { if r.open { "▾" } else { "▸" } } else { " " }, dim())
+    l.add(" ", St {})
+
+    for s in mut l.spans {
+        s.hit = .Some(r.act.clone())
+        if selected { s.st.ground = .Select }
+    }
+    // The mark of the threads is its own thing to click.
+    if r.expandable {
+        if r.act is .OpenChat(chat) { l.spans[arrow].hit = .Some(Act.ToggleThreads(chat.root())) }
+    }
+    l
+}
+
+// ---- keys and actions ----
+
+/// The index of the selected row: the row that was selected, wherever it moved.
+priv fn App.list_resolve(mut app: App, rows: Vec<ListRow>) -> u64 {
+    if rows.len() == 0 { return 0 }
+    if app.side.picked is .Some(key) {
+        for i in 0..rows.len() {
+            if rows[i].kind == key.kind && rows[i].act == key.act {
+                app.side.pick = i
+                return i
+            }
+        }
+    }
+    // The row is gone: the one that took its place is selected.
+    app.list_select(rows, app.side.pick)
+    app.side.pick
+}
+
+priv fn App.list_select(mut app: App, rows: Vec<ListRow>, at: u64) {
+    if rows.len() == 0 {
+        app.side.pick = 0
+        app.side.picked = .None
+        return
+    }
+    let i = std.num.min<u64>(at, rows.len() - 1)
+    app.side.pick = i
+    app.side.picked = .Some(ListKey { kind: rows[i].kind, act: rows[i].act.clone() })
 }
 
 /// Gives the list the focus, on the current conversation.
 pub fn App.focus_list(mut app: App) -> tui.Action {
+    app.list_follow_server()
     app.panel = .Agents
-    app.side.pick = current_row(app.tree_rows())
+    app.side.follow = true
+    app.side.waiting = .None
+    app.side.moved_ms = app.now_ms
+    let rows = app.tree_rows()
+    let at = list_current(rows)
+    app.list_select(rows, if at < rows.len() { at } else { 0 })
     .Redraw
+}
+
+priv fn App.list_leave(mut app: App) {
+    app.side.filter.clear()
+    app.side.follow = true
+    app.panel = .None
+}
+
+/// Moves the selection by `by` rows, past the rows of the waiting group that are not drawn yet.
+priv fn App.list_step(mut app: App, rows: Vec<ListRow>, by: i64) {
+    let held = app.side.waiting ?? std.u64.MAX
+    let i = app.side.pick.to_i64() + by
+    let n = rows.len().to_i64()
+    if i >= n { i = n - 1 }
+    if i < 0 { i = 0 }
+    let at = i.to_u64()
+    while at < rows.len() && rows[at].kind == .Waiting && at >= held {
+        if by < 0 && at > 0 { at -= 1 } else { at += 1 }
+    }
+    app.list_select(rows, at)
+}
+
+/// The first row that is a chat or a thread, not a header.
+priv fn App.list_select_match(mut app: App) {
+    let rows = app.tree_rows()
+    let at: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].kind == .Chat || rows[i].kind == .Thread {
+            at = i
+            // A thread found under its chat is the better match.
+            if rows[i].kind == .Chat && i + 1 < rows.len() && rows[i + 1].kind == .Thread
+                && !list_match(rows[i].label, list_fold(app.side.filter.text())) {
+                at = i + 1
+            }
+            break
+        }
+    }
+    app.list_select(rows, at)
 }
 
 /// Keys while the list has the focus, and the wheel over it.
 pub fn App.sidebar_input(mut app: App, input: Input) -> tui.Action {
+    app.list_follow_server()
     match input {
-        .Key(k) => {
-            let rows = app.tree_rows()
-            if k.code == terminal.KEY_ESCAPE || k.ctrl('l') { app.panel = .None }
-            if k.code == terminal.KEY_UP && app.side.pick > 0 { app.side.pick -= 1 }
-            if k.code == terminal.KEY_DOWN && app.side.pick + 1 < rows.len() { app.side.pick += 1 }
-            if k.plain(terminal.KEY_ENTER) && app.side.pick < rows.len() { return app.perform(rows[app.side.pick].act.clone()) }
+        .Key(k) => app.list_key(k),
+        .Paste(text) => {
+            let _ = app.side.filter.paste(text.trim())
+            app.side.follow = true
+            app.list_select_match()
             .Redraw
         },
-        .Paste(_) => .None,
-        // The list does not scroll on its own yet: the wheel moves the conversation.
         .Wheel(dy) => {
-            if app.panel != .None { return .None }
-            app.scroll(dy)
+            // With nothing to scroll in a list that does not have the keys, the conversation moves.
+            if app.panel == .None && !app.side.overflows {
+                app.scroll(dy)
+                return .Redraw
+            }
+            let from = app.side.from.to_i64() + dy
+            app.side.from = if from < 0 { 0 } else { from.to_u64() }
+            app.side.top = .None
+            app.side.follow = false
+            app.side.moved_ms = app.now_ms
             .Redraw
         },
     }
 }
 
+priv fn App.list_key(mut app: App, k: Key) -> tui.Action {
+    let rows = app.tree_rows()
+    let _ = app.list_resolve(rows)
+    app.side.moved_ms = app.now_ms
+    app.side.follow = true
+    let empty = app.side.filter.is_empty()
+    let page = std.num.max<u64>(app.side.page, 2).to_i64() - 1
+
+    if k.code == terminal.KEY_ESCAPE {
+        if empty {
+            app.list_leave()
+        } else {
+            app.side.filter.clear()
+            let all = app.tree_rows()
+            let at = list_current(all)
+            app.list_select(all, if at < all.len() { at } else { 0 })
+        }
+    } else if k.ctrl('l') {
+        app.list_leave()
+    } else if k.code == terminal.KEY_UP && !k.alt(terminal.KEY_UP) {
+        app.list_step(rows, -1)
+    } else if k.code == terminal.KEY_DOWN && !k.alt(terminal.KEY_DOWN) {
+        app.list_step(rows, 1)
+    } else if k.code == terminal.KEY_PAGE_UP {
+        app.list_step(rows, 0 - page)
+    } else if k.code == terminal.KEY_PAGE_DOWN {
+        app.list_step(rows, page)
+    } else if k.plain(terminal.KEY_HOME) && empty {
+        app.list_select(rows, 0)
+    } else if k.plain(terminal.KEY_END) && empty {
+        app.list_select(rows, rows.len())
+    } else if k.code == terminal.KEY_ENTER {
+        return app.list_enter(rows, k)
+    } else if (k.plain(terminal.KEY_LEFT) || k.plain(terminal.KEY_RIGHT)) && empty {
+        return app.list_fold_row(rows, k.code == terminal.KEY_RIGHT)
+    } else if k.shifted(terminal.KEY_LEFT) {
+        app.list_resize(-2)
+    } else if k.shifted(terminal.KEY_RIGHT) {
+        app.list_resize(2)
+    } else if k.plain(terminal.KEY_DELETE) && empty {
+        app.list_archive_row(rows)
+    } else if app.key_act(k) is .Some(act) {
+        app.list_leave()
+        return app.perform(act)
+    } else if app.side.filter.handle_key(k.event()) == .Changed {
+        app.list_select_match()
+    }
+    .Redraw
+}
+
+priv fn App.list_enter(mut app: App, rows: Vec<ListRow>, k: Key) -> tui.Action {
+    if rows.len() == 0 {
+        let needle = app.side.filter.text().trim().clone()
+        if needle.is_empty() { return .Redraw }
+        app.list_leave()
+        let action = app.open_palette(.All)
+        app.palette.finder.set_text(move needle)
+        return action
+    }
+    let at = app.side.pick
+    if k.alt(terminal.KEY_ENTER) {
+        if rows[at].target is .Some(target) { return app.perform(.Menu(target.clone())) }
+        return .Redraw
+    }
+    if !k.plain(terminal.KEY_ENTER) { return .Redraw }
+    let act = rows[at].act.clone()
+    if act is .OpenChat(_) || act is .RestoreThread(_) || act is .NextWaiting { app.list_leave() }
+    app.perform(move act)
+}
+
+/// Archives the selected thread. It can be restored, so nothing is asked.
+priv fn App.list_archive_row(mut app: App, rows: Vec<ListRow>) {
+    if rows.len() == 0 || !app.features.threads { return }
+    let at = app.side.pick
+    if rows[at].kind != .Thread { return }
+    if rows[at].act is .OpenChat(chat) {
+        if chat.is_draft() { return }
+        if rows[at].marks.working || rows[at].marks.permit || rows[at].marks.question {
+            app.notice = "Stop the thread first."
+        } else {
+            app.emit(.ArchiveThread(chat.clone()))
+        }
+    }
+}
+
+/// Right opens a folder or the threads of a chat, Left closes them; Left on a closed chat goes
+/// to its folder.
+priv fn App.list_fold_row(mut app: App, rows: Vec<ListRow>, open: bool) -> tui.Action {
+    if rows.len() == 0 { return .Redraw }
+    let at = app.side.pick
+    if rows[at].kind == .Folder {
+        if rows[at].open != open { return app.perform(rows[at].act.clone()) }
+        return .Redraw
+    }
+    // From a thread, Left goes to the chat above it.
+    while at > 0 && rows[at].depth > 0 { at -= 1 }
+    if rows[at].kind != .Chat { return .Redraw }
+    app.list_select(rows, at)
+    if rows[at].act is .OpenChat(chat) {
+        if rows[at].open != open { return app.perform(.ToggleThreads(chat.root())) }
+        if !open {
+            let i = at
+            while i > 0 {
+                i -= 1
+                if rows[i].kind == .Folder {
+                    app.list_select(rows, i)
+                    break
+                }
+            }
+        }
+        // Opened by being current: opened by hand it also offers the archive.
+        if open && !app.side.expanded.contains(chat.owner_key()) { app.side.expanded.push(chat.owner_key()) }
+    }
+    .Redraw
+}
+
 pub fn App.sidebar_act(mut app: App, act: Act) -> tui.Action {
     match act {
-        .ToggleThreads(owner) => {
-            if flip(mut app.side.expanded, owner.owner_key()) { app.emit(.LoadThreads(owner.root())) }
-        },
-        .MoreThreads(owner) => { let _ = flip(mut app.side.all_threads, owner.owner_key()) },
-        .ToggleFolder(id) => { let _ = flip(mut app.side.collapsed, id) },
+        .ToggleThreads(owner) => app.list_toggle_threads(owner),
+        .MoreThreads(owner) => { let _ = list_flip(mut app.side.all_threads, owner.owner_key()) },
+        .ToggleFolder(id) => { let _ = list_flip(mut app.side.collapsed, id) },
         .ToggleSidebar => { app.side.hidden = !app.side.hidden },
-        .WiderSidebar => { app.side.width = std.num.min<u64>(app.side.width + 2, MAX_COLS) },
-        .NarrowerSidebar => { app.side.width = std.num.max<u64>(app.side.width - 2, MIN_COLS) },
-        .ShowArchived => {
-            if app.features.archived && !app.current.owner_id.is_empty() { app.emit(.LoadArchived(app.current.root(), "", "")) }
-        },
+        .WiderSidebar => app.list_resize(2),
+        .NarrowerSidebar => app.list_resize(-2),
+        .ShowArchived => app.list_archive(),
         _ => {},
     }
     .Redraw
 }
 
-/// Adds `value` to the set or takes it out; true when it was added.
-priv fn flip(mut set: Vec<str>, value: str) -> bool {
-    let kept: Vec<str> = []
-    let had = false
-    for x in set {
-        if x == value { had = true } else { kept.push(x.clone()) }
+priv fn App.list_toggle_threads(mut app: App, owner: obt_model.ChatRef) {
+    let key = owner.owner_key()
+    let was_open = app.threads_open(owner)
+    list_drop(mut app.side.expanded, key)
+    list_drop(mut app.side.shut, key)
+    if was_open {
+        list_drop(mut app.side.archive_open, key)
+        if app.current.same_owner(owner) { app.side.shut.push(move key) }
+    } else {
+        app.side.expanded.push(key.clone())
+        if !app.side.asked.contains(key) { app.side.asked.push(move key) }
+        app.emit(.LoadThreads(owner.root()))
     }
-    if !had { kept.push(value.clone()) }
+}
+
+priv fn App.list_resize(mut app: App, by: i64) {
+    let from = if app.side.width == 0 { LIST_COLS } else { app.side.width }
+    let to = from.to_i64() + by
+    app.side.width = std.num.clamp<u64>(if to < 0 { 0 } else { to.to_u64() }, LIST_MIN, LIST_MAX)
+}
+
+/// Opens the archive of the chat on screen, then loads its older part, then closes it.
+priv fn App.list_archive(mut app: App) {
+    if !app.features.archived || app.current.owner_id.is_empty() { return }
+    let owner = app.current.root()
+    let key = owner.owner_key()
+    if !app.side.archive_open.contains(key) {
+        app.side.archive_open.push(key.clone())
+        if !app.threads_open(owner) { app.list_toggle_threads(owner) }
+        if !app.side.expanded.contains(key) { app.side.expanded.push(move key) }
+        app.emit(.LoadArchived(move owner, "", ""))
+        // The palette asks for it with the list out of sight.
+        if app.panel != .Agents { let _ = app.focus_list() }
+        return
+    }
+    if app.archived.get_view(key) is .Some(page) && page.has_more && page.threads.len() > 0 {
+        let last = page.threads.len() - 1
+        let updated = page.threads[last].updated_at.clone()
+        let thread = page.threads[last].host_thread_id.clone()
+        app.emit(.LoadArchived(move owner, move updated, move thread))
+        return
+    }
+    list_drop(mut app.side.archive_open, key)
+}
+
+priv fn list_drop(mut set: Vec<str>, value: str) {
+    let kept: Vec<str> = []
+    for x in set {
+        if x != value { kept.push(x.clone()) }
+    }
     set = move kept
-    !had
+}
+
+/// Adds `value` to the set or takes it out; true when it was added.
+priv fn list_flip(mut set: Vec<str>, value: str) -> bool {
+    if set.contains(value) {
+        list_drop(mut set, value)
+        return false
+    }
+    set.push(value.clone())
+    true
 }

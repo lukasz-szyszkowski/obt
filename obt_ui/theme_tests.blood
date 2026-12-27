@@ -1,5 +1,123 @@
 namespace obt_ui
 
+/// The terminal's own 16 colours as xterm sets them, then the cube and the greys.
+priv fn theme_rgb(index: u8) -> (u64, u64, u64) {
+    let base: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5,
+        0x7f7f7f, 0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ]
+    let i = index.to_u64()
+    if i < 16 {
+        let c = base[i].to_u64()
+        return (c / 65536, (c / 256) % 256, c % 256)
+    }
+    if i >= 232 {
+        let g = 8 + 10 * (i - 232)
+        return (g, g, g)
+    }
+    let steps: [u64; 6] = [0, 95, 135, 175, 215, 255]
+    let n = i - 16
+    (steps[n / 36], steps[(n / 6) % 6], steps[n % 6])
+}
+
+priv fn theme_linear(byte: u64) -> f64 {
+    let c = byte.to_f64() / 255.0
+    if c <= 0.03928 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn theme_luminance(index: u8) -> f64 {
+    let (r, g, b) = theme_rgb(index)
+    0.2126 * theme_linear(r) + 0.7152 * theme_linear(g) + 0.0722 * theme_linear(b)
+}
+
+/// WCAG contrast of two palette colours.
+priv fn theme_contrast(a: u8, b: u8) -> f64 {
+    let x = theme_luminance(a) + 0.05
+    let y = theme_luminance(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+priv fn theme_index(c: tui.Color) -> u8 {
+    (c.raw() & 255).to_u8()
+}
+
+priv fn theme_text_inks() -> Vec<Ink> {
+    [.Plain, .Dim, .Title, .Accent, .Link, .Code, .Ok, .Warn, .Danger, .Author(0), .Author(1), .Author(2), .Author(3), .Author(4), .Author(5)]
+}
+
+test "256 colours: every text colour has a contrast of 4.5 on the ground, a card and the selection" {
+    for light in [false, true] {
+        for ink in theme_text_inks() {
+            for ground in [Ground.Base, Ground.Card, Ground.Select] {
+                let style = theme_style(St { ink, ground }, light, .C256)
+                assert !style.foreground.is_default() && !style.background.is_default()
+                assert theme_contrast(theme_index(style.foreground), theme_index(style.background)) >= 4.5
+            }
+        }
+    }
+}
+
+test "16 colours: the ground is the terminal's and each colour used can be read on black or white" {
+    for light in [false, true] {
+        for ink in theme_text_inks() {
+            let style = theme_style(St { ink }, light, .C16)
+            assert style.background.is_default() && !style.dim
+            if !style.foreground.is_default() {
+                assert theme_contrast(theme_index(style.foreground), if light { 15 } else { 0 }) >= 4.5
+            }
+        }
+        let chosen = theme_style(St { ink: .Warn, ground: .Select }, light, .C16)
+        assert chosen.reverse && chosen.foreground.is_default()
+        let writer = theme_style(St { ink: .Author(2) }, light, .C16)
+        assert writer.bold && writer.foreground.is_default()
+    }
+}
+
+test "without colour there are bold and reverse left" {
+    for ink in theme_text_inks() {
+        let style = theme_style(St { ink, bold: true, ground: .Select }, false, .Mono)
+        assert style.foreground.is_default() && style.background.is_default()
+        assert style.bold && style.reverse && !style.dim
+    }
+}
+
+/// A frame as the terminal loop draws it, on a terminal described by its environment.
+priv fn theme_frame(term_name: str, no_color: bool, mode: ThemeMode, reply: str) -> str {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let caps = terminal.caps_for_env(term_name, "", .None, .None, no_color)
+    t.rt = tui.Runtime.new<u8>(80, 24, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let app = online()
+    app.theme.mode = mode
+    app.theme.setup(mut t.rt)
+    if !reply.is_empty() {
+        for ev in t.feed_bytes(std.bytes.of_str(reply).view_of()) { let _ = t.rt.route_event(ev) }
+        app.theme.setup(mut t.rt)
+    }
+    let _ = draw(mut t, mut app)
+    t.ansi_str()
+}
+
+const THEME_WHITE_TERMINAL: str = "\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\"
+
+test "auto follows the ground the terminal reports and takes dark without an answer" {
+    let dark = theme_frame("xterm-256color", false, .Auto, "")
+    assert dark.contains("48;5;234") && !dark.contains("48;5;255")
+    let light = theme_frame("xterm-256color", false, .Auto, THEME_WHITE_TERMINAL)
+    assert light.contains("48;5;255") && light.contains("38;5;235") && !light.contains("48;5;234")
+    // A choice of the user wins over the terminal.
+    let forced = theme_frame("xterm-256color", false, .Dark, THEME_WHITE_TERMINAL)
+    assert forced.contains("48;5;234") && !forced.contains("48;5;255")
+    let chosen = theme_frame("xterm-256color", false, .Light, "")
+    assert chosen.contains("48;5;255") && !chosen.contains("48;5;234")
+}
+
+test "16 colours and NO_COLOR send no palette colour" {
+    let ansi = theme_frame("xterm", false, .Auto, "")
+    assert !ansi.contains("38;5;") && !ansi.contains("48;5;")
+    let mono = theme_frame("xterm-256color", true, .Auto, "")
+    assert !mono.contains("38;5;") && !mono.contains("48;5;") && !mono.contains("38;2;")
+}
+
 test "works with tmux-256color and screen-256color capabilities" {
     for term_name in ["tmux-256color", "screen-256color"] {
         let t = tui.TestApp.new<u8>(80, 24)

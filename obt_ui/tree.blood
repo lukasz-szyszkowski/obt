@@ -1,6 +1,16 @@
 namespace obt_ui
 
-// What the list holds, in order. No drawing: sidebar.blood does that. So far it lists the agents.
+// What the list holds, in order. No drawing: sidebar.blood does that. The order is the host's and
+// never follows the time of the last message, so a chat stays where it was.
+
+// Closed pseudo-folders are remembered by these ids, with the server's id behind them.
+const TREE_PINNED: str = "~pinned:"
+const TREE_UNFILED: str = "~unfiled:"
+const TREE_THREADS: u64 = 3
+const TREE_WAITING: u64 = 4
+const TREE_FRESH_MS: u64 = 86_400_000
+// Longest last word that survives the shortening of a name.
+const TREE_LAST_WORD: u64 = 10
 
 /// What waits or happens in a row.
 @derive(Copy, Eq)
@@ -8,6 +18,12 @@ pub struct Marks {
     pub permit: bool = false
     pub question: bool = false
     pub working: bool = false
+    // The last turn did not succeed.
+    pub failed: bool = false
+    pub queued: bool = false
+    // Work of a channel was stopped.
+    pub stopped: bool = false
+    // Messages of a chat or thread; on a folder, the chats with news.
     pub unread: u64 = 0
     // The unread messages are recent; old ones are shown quietly.
     pub fresh: bool = false
@@ -23,45 +39,677 @@ pub struct ListRow {
     // What Enter and a click do.
     pub act: Act
     // What Alt+Enter and the right button open the menu of.
-    pub target: Option<MenuTarget>
+    pub target: Option<MenuTarget> = .None
     // 1 for what is under a chat.
-    pub depth: u64
+    pub depth: u64 = 0
     // The conversation on screen.
-    pub current: bool
-    pub open: bool
-    pub marks: Marks
+    pub current: bool = false
+    // Its folder or threads are shown.
+    pub open: bool = false
+    // A chat that has threads to show.
+    pub expandable: bool = false
+    pub marks: Marks = Marks {}
+    // Wall clock of the oldest request waiting here; 0 when there is none.
+    pub since_ms: u64 = 0
     // Last message or step, for a wide list.
-    pub detail: str
+    pub detail: str = ""
 }
 
-pub fn App.tree_rows(app: App) -> Vec<ListRow> {
-    let out: Vec<ListRow> = []
-    for i in 0..app.agents.len() {
-        let chat = obt_model.ChatRef.main(app.agents[i].id)
-        let (permit, question) = app.asking(chat)
-        let unread = app.agents[i].unread
-        out.push(ListRow {
-            kind: .Chat,
-            label: app.agents[i].name.clone(),
-            act: .OpenChat(chat.clone()),
-            target: .Some(MenuTarget.Chat(chat.clone())),
-            depth: 0,
-            current: app.current.of_agent(app.agents[i].id),
-            open: false,
-            marks: Marks { permit, question, working: app.working(chat), unread, fresh: unread > 0 },
-            detail: app.agents[i].preview.clone(),
-        })
+/// An agent or a channel as the list shows it.
+priv struct TreeChat {
+    priv chat: obt_model.ChatRef
+    // With "# " in front for a channel.
+    priv label: str
+    priv name: str
+    // "" outside every folder.
+    priv folder: str
+}
+
+priv struct TreeFolder {
+    priv id: str
+    // Path of names, as the header shows it.
+    priv label: str
+    // Ids from the top down, itself last.
+    priv chain: Vec<str>
+    // Names along that path, folded for the filter.
+    priv names: str
+}
+
+/// Lower case without accents, so that "zrodla" finds "Źródła".
+pub fn list_fold(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        // A letter and its accent may arrive as two characters.
+        if c >= 0x300 && c <= 0x36F { continue }
+        let plain: u32 = match c {
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0x104 | 0x105 => 'a',
+            0xC7 | 0xE7 | 0x106 | 0x107 | 0x10C | 0x10D => 'c',
+            0x10E | 0x10F => 'd',
+            0xC8 | 0xC9 | 0xCA | 0xCB | 0xE8 | 0xE9 | 0xEA | 0xEB | 0x118 | 0x119 | 0x11A | 0x11B => 'e',
+            0xCC | 0xCD | 0xCE | 0xCF | 0xEC | 0xED | 0xEE | 0xEF => 'i',
+            0x141 | 0x142 => 'l',
+            0xD1 | 0xF1 | 0x143 | 0x144 | 0x147 | 0x148 => 'n',
+            0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xD8 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF8 => 'o',
+            0x158 | 0x159 => 'r',
+            0x15A | 0x15B | 0x160 | 0x161 => 's',
+            0x164 | 0x165 => 't',
+            0xD9 | 0xDA | 0xDB | 0xDC | 0xF9 | 0xFA | 0xFB | 0xFC | 0x16E | 0x16F => 'u',
+            0xDD | 0xFD | 0xFF => 'y',
+            0x179 | 0x17A | 0x17B | 0x17C | 0x17D | 0x17E => 'z',
+            _ => if c >= 'A' && c <= 'Z' { c + 32 } else { c },
+        }
+        out.push(std.text.from_scalar(plain))
     }
     out
 }
 
-/// Folders to close on the first visit of a server, so that the current conversation stays in
-/// sight in `height` rows. No folders are listed yet.
-pub fn App.folders_to_close(app: App, height: u64) -> Vec<str> {
-    []
+/// Whether every word of `needle` is somewhere in `text`. `needle` is already folded.
+priv fn list_match(text: str, needle: str) -> bool {
+    let folded = list_fold(text)
+    for word in needle.split(" ") {
+        if !word.is_empty() && !folded.contains(word) { return false }
+    }
+    true
 }
 
-/// A name in `width` columns.
-pub fn App.name_fit(app: App, name: str, width: u64) -> str {
+pub fn App.tree_rows(app: App) -> Vec<ListRow> {
+    let needle = list_fold(app.side.filter.text().trim())
+    app.tree_build(app.side.collapsed, needle)
+}
+
+/// Folders to close on the first visit of a server, so that the current conversation stays in
+/// sight in `height` rows: its folders and then the following ones stay open while they fit.
+pub fn App.folders_to_close(app: App, height: u64) -> Vec<str> {
+    if app.tree_build([], "").len() <= height { return [] }
+    let folders = app.tree_folders()
+    let kept: Vec<str> = []
+    for c in app.tree_chats() {
+        if !c.chat.same_owner(app.current) { continue }
+        for f in folders {
+            if f.id == c.folder { kept = f.chain.clone() }
+        }
+    }
+    let closed: Vec<str> = []
+    for f in folders {
+        if !kept.contains(f.id) { closed.push(f.id.clone()) }
+    }
+    for f in folders {
+        if kept.contains(f.id) { continue }
+        let fewer: Vec<str> = []
+        for id in closed {
+            if id != f.id { fewer.push(id.clone()) }
+        }
+        if app.tree_build(fewer, "").len() > height { break }
+        closed = move fewer
+    }
+    closed
+}
+
+priv fn App.tree_build(app: App, collapsed: Vec<str>, needle: str) -> Vec<ListRow> {
+    let out = app.tree_waiting(needle)
+    let chats = app.tree_chats()
+    let folders = app.tree_folders()
+
+    let pinned: Vec<ListRow> = []
+    let pinned_ids: Vec<str> = []
+    let pinned_id = "$TREE_PINNED${app.server_id}"
+    let pinned_open = !needle.is_empty() || !collapsed.contains(pinned_id)
+    for p in app.pins.top {
+        for c in chats {
+            if !(c.chat == p) { continue }
+            pinned_ids.push(c.chat.owner_key())
+            if pinned_open || c.chat.same_owner(app.current) { pinned.append_move(app.tree_chat(c, needle, false, pinned_open)) }
+        }
+    }
+    if pinned_ids.len() > 0 && (needle.is_empty() || pinned.len() > 0) {
+        let under: Vec<obt_model.ChatRef> = []
+        for p in app.pins.top { under.push(p.clone()) }
+        out.push(app.tree_header("Pinned", pinned_id, .None, pinned_open, under))
+        out.append_move(move pinned)
+    }
+
+    // Without folders there is one list; a header parts it from the pinned chats.
+    let flat = app.folders.folders.len() == 0
+    let shut: Vec<str> = []
+    for f in folders {
+        let under_shut = false
+        for id in f.chain {
+            if shut.contains(id) { under_shut = true }
+        }
+        if under_shut { continue }
+        let unfiled = f.id.starts_with(TREE_UNFILED)
+        // A list without a header cannot be closed.
+        let open = !needle.is_empty() || !collapsed.contains(f.id) || (flat && pinned_ids.len() == 0)
+        let by_name = !needle.is_empty() && !unfiled && list_match(f.names, needle)
+
+        // A closed folder also stands for what is in the folders inside it.
+        let inside: Vec<str> = [f.id.clone()]
+        if !open {
+            shut.push(f.id.clone())
+            for other in folders {
+                if other.chain.contains(f.id) { inside.push(other.id.clone()) }
+            }
+        }
+        let rows: Vec<ListRow> = []
+        let under: Vec<obt_model.ChatRef> = []
+        for placed_first in [true, false] {
+            for c in chats {
+                if !inside.contains(c.folder) || pinned_ids.contains(c.chat.owner_key()) { continue }
+                if app.tree_pinned_in_folder(c.chat) != placed_first { continue }
+                let before = rows.len()
+                if open || c.chat.same_owner(app.current) { rows.append_move(app.tree_chat(c, needle, by_name, open)) }
+                // A filtered list counts only what it shows.
+                if needle.is_empty() || rows.len() > before { under.push(c.chat.clone()) }
+            }
+        }
+
+        let header = if flat { !unfiled || pinned_ids.len() > 0 } else { !unfiled || under.len() > 0 }
+        if !needle.is_empty() && rows.len() == 0 && !by_name { header = false }
+        if header {
+            let label = if unfiled && flat { "Chats" } else { f.label.clone() }
+            let target: Option<MenuTarget> = if unfiled { .None } else { .Some(MenuTarget.Folder(f.id.clone())) }
+            out.push(app.tree_header(label, f.id, move target, open, under))
+        }
+        out.append_move(move rows)
+    }
+    out
+}
+
+/// What waits for the user: a row for each conversation, the oldest first.
+priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
+    let out: Vec<ListRow> = []
+    for w in app.waiting() {
+        // A request of an unlisted thread is answered with the main conversation of its owner.
+        let chat = if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
+        let act = Act.OpenChat(chat.clone())
+        let permit = w.kind == .Approval
+        let known = false
+        for r in mut out {
+            if r.act == act {
+                if permit { r.marks.permit = true } else { r.marks.question = true }
+                known = true
+            }
+        }
+        if known { continue }
+        let label = if !chat.is_agent() {
+            "# ${w.channel_name}"
+        } else if w.agent_name.is_empty() {
+            "Unknown agent"
+        } else {
+            w.agent_name.clone()
+        }
+        let detail = if w.chat.is_main() {
+            "Main"
+        } else if w.thread_title.is_empty() {
+            "Thread"
+        } else {
+            w.thread_title.clone()
+        }
+        if !needle.is_empty() && !list_match(label, needle) && !list_match(w.thread_title, needle) { continue }
+        out.push(ListRow { kind: .Waiting, label, act, marks: Marks { permit, question: !permit }, since_ms: w.since_ms, detail })
+    }
+    if out.len() > TREE_WAITING {
+        let more = out.len() - (TREE_WAITING - 1)
+        out.truncate(TREE_WAITING - 1)
+        out.push(ListRow { kind: .Waiting, label: "… $more more waiting", act: .NextWaiting })
+    }
+    out
+}
+
+/// Agents and channels in the order of the host; ones it does not order come last as listed.
+priv fn App.tree_chats(app: App) -> Vec<TreeChat> {
+    let listed: Vec<TreeChat> = []
+    for a in app.agents {
+        listed.push(TreeChat { chat: obt_model.ChatRef.main(a.id), label: a.name.clone(), name: a.name.clone(), folder: "" })
+    }
+    for c in app.channels {
+        // A channel thread is shown under its channel.
+        if c.archived || !c.parent_id.is_empty() { continue }
+        listed.push(TreeChat { chat: obt_model.ChatRef.channel(c.id), label: "# ${c.name}", name: c.name.clone(), folder: "" })
+    }
+
+    let place: Map<str, u64> = Map.new()
+    for i in 0..app.folders.order.len() { place.insert(app.folders.order[i].clone(), i) }
+    let folder_of: Map<str, str> = Map.new()
+    for p in app.folders.placed {
+        for f in app.folders.folders {
+            if f.id == p.folder_id { folder_of.insert(p.chat_id.clone(), p.folder_id.clone()) }
+        }
+    }
+    let unfiled = "$TREE_UNFILED${app.server_id}"
+
+    let out: Vec<TreeChat> = []
+    let places: Vec<u64> = []
+    let n: u64 = 0
+    for c in move listed {
+        c.folder = folder_of.lookup(c.chat.owner_id) ?? unfiled.clone()
+        let at = place.lookup(c.chat.owner_id) ?? app.folders.order.len() + n
+        n += 1
+        let i = places.len()
+        while i > 0 && places[i - 1] > at { i -= 1 }
+        places.insert(i, at) catch { std.NotFound { .. } => assert false }
+        out.insert(i, move c) catch { std.NotFound { .. } => assert false }
+    }
+    out
+}
+
+/// The folders from the top down, each followed by the ones inside it. The chats outside folders
+/// have their place among the top ones.
+priv fn App.tree_folders(app: App) -> Vec<TreeFolder> {
+    let all = app.folders.folders.len()
+    let index: Map<str, u64> = Map.new()
+    for i in 0..all { index.insert(app.folders.folders[i].id.clone(), i) }
+
+    // A parent that is unknown, or a chain that returns to the folder, puts it at the top.
+    let parents: Vec<str> = []
+    for i in 0..all {
+        let id = app.folders.folders[i].id.clone()
+        let parent = app.folders.folders[i].parent_id.clone()
+        let at = parent.clone()
+        let loops = false
+        for _ in 0..all {
+            if at == id {
+                loops = true
+                break
+            }
+            if index.lookup(at) is .Some(p) { at = app.folders.folders[p].parent_id.clone() } else { break }
+        }
+        parents.push(if loops || !index.contains(parent) { "" } else { parent })
+    }
+
+    let unfiled = TreeFolder { id: "$TREE_UNFILED${app.server_id}", label: "No folder", chain: ["$TREE_UNFILED${app.server_id}"], names: "" }
+    let out: Vec<TreeFolder> = []
+    let top: u64 = 0
+    let placed = false
+    for i in 0..all {
+        if !parents[i].is_empty() { continue }
+        if !placed && top == app.folders.unfiled_at {
+            out.push(TreeFolder { id: unfiled.id.clone(), label: unfiled.label.clone(), chain: unfiled.chain.clone(), names: "" })
+            placed = true
+        }
+        app.tree_folder(i, parents, [], "", "", mut out)
+        top += 1
+    }
+    if !placed { out.push(move unfiled) }
+    out
+}
+
+priv fn App.tree_folder(app: App, i: u64, parents: Vec<str>, above: Vec<str>, path: str, names: str, mut out: Vec<TreeFolder>) {
+    let id = app.folders.folders[i].id.clone()
+    let name = app.folders.folders[i].name.clone()
+    let label = if path.is_empty() { name.clone() } else { "$path / $name" }
+    let folded = "$names ${list_fold(name)}"
+    let chain = above.clone()
+    chain.push(id.clone())
+    out.push(TreeFolder { id: id.clone(), label: label.clone(), chain: chain.clone(), names: folded.clone() })
+    for j in 0..parents.len() {
+        if parents[j] == id { app.tree_folder(j, parents, chain, label, folded, mut out) }
+    }
+}
+
+priv fn App.tree_pinned_in_folder(app: App, chat: obt_model.ChatRef) -> bool {
+    for p in app.pins.in_folder {
+        if p == chat { return true }
+    }
+    false
+}
+
+/// A folder header with the state of the chats `under` it.
+priv fn App.tree_header(app: App, label: str, id: str, move target: Option<MenuTarget>, open: bool, under: Vec<obt_model.ChatRef>) -> ListRow {
+    let marks = Marks {}
+    // "Pinned" and "No folder" say nothing while their chats are on screen.
+    if !open || target.is_some() {
+        for chat in under {
+            let (permit, question) = app.asking(chat)
+            if permit { marks.permit = true }
+            if question { marks.question = true }
+            let main = app.tree_main(chat)
+            let threads = app.tree_threads(chat)
+            let all = app.tree_with_threads(chat, main, threads)
+            if all.working { marks.working = true }
+            if all.failed { marks.failed = true }
+            // With its threads on screen a chat answers only for its main conversation.
+            let news = if open && app.threads_open(chat) { main } else { all }
+            if news.unread > 0 && news.fresh { marks.unread += 1 }
+        }
+        marks.fresh = marks.unread > 0
+    }
+    ListRow { kind: .Folder, label: label.clone(), act: .ToggleFolder(id.clone()), target, open, marks }
+}
+
+/// Whether the threads of an agent or channel are shown: opened by the user, or those of the
+/// conversation on screen unless the user closed them.
+pub fn App.threads_open(app: App, chat: obt_model.ChatRef) -> bool {
+    let key = chat.owner_key()
+    app.side.expanded.contains(key) || (app.current.same_owner(chat) && !app.side.is_shut(key))
+}
+
+/// Whether `stamp`, an RFC 3339 time, is from the last day. An unknown time counts as recent.
+priv fn App.tree_fresh(app: App, stamp: str) -> bool {
+    if app.wall_ms == 0 || stamp.is_empty() { return true }
+    let at = std.time.parse_rfc3339(stamp) catch { std.Malformed { .. } => return true }
+    let ms = at.ns / 1_000_000
+    ms > 0 && (ms.to_u64() >= app.wall_ms || app.wall_ms - ms.to_u64() < TREE_FRESH_MS)
+}
+
+/// The state of the main conversation of an agent or channel, without what waits.
+priv fn App.tree_main(app: App, chat: obt_model.ChatRef) -> Marks {
+    let m = Marks {}
+    if chat.is_agent() {
+        if app.agent_index(chat.owner_id) is .Some(a) {
+            m.unread = app.agents[a].unread
+            m.fresh = m.unread > 0 && app.tree_fresh(app.agents[a].updated_at)
+        }
+        m.working = app.working(chat)
+    } else {
+        for c in app.channels {
+            if c.id != chat.owner_id { continue }
+            m.unread = c.unread
+            m.fresh = m.unread > 0 && app.tree_fresh(c.updated_at)
+            m.working = c.active_tasks > 0 || app.working(chat)
+            m.stopped = !m.working && c.stopped_agent_ids.len() > 0
+            m.queued = !m.working && !m.stopped && c.open_tasks > 0
+        }
+    }
+    if app.chat_index(chat) is .Some(i) {
+        let n = app.chats[i].entries.len()
+        m.failed = !m.working && n > 0 && app.chats[i].entries[n - 1].msg.status == .Failed
+    }
+    m
+}
+
+priv fn App.tree_threads(app: App, chat: obt_model.ChatRef) -> Vec<obt_model.Thread> {
+    let out: Vec<obt_model.Thread> = []
+    let listed = try { app.threads.get(chat.owner_key())? } catch { std.NotFound { .. } => return out }
+    for t in listed {
+        if t.state != .Archived { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The state of a chat that stands for its threads too.
+priv fn App.tree_with_threads(app: App, chat: obt_model.ChatRef, main: Marks, threads: Vec<obt_model.Thread>) -> Marks {
+    let m = main
+    let unread: u64 = 0
+    let fresh = false
+    for t in threads {
+        if t.state == .Running { m.working = true }
+        if t.outcome == .Failed && t.state != .Running { m.failed = true }
+        unread += t.unread
+        if t.unread > 0 && app.tree_fresh(t.updated_at) { fresh = true }
+    }
+    // The host also counts threads that are not listed yet.
+    if app.agent_index(chat.owner_id) is .Some(a) && chat.is_agent() && app.agents[a].thread_unread > unread {
+        unread = app.agents[a].thread_unread
+        fresh = true
+    }
+    m.unread += unread
+    if fresh { m.fresh = true }
+    m
+}
+
+/// What waits in one thread, and since when.
+priv fn App.tree_asks(app: App, chat: obt_model.ChatRef, host_thread_id: str) -> (Marks, u64) {
+    let m = Marks {}
+    let since: u64 = 0
+    let unlisted = obt_model.ChatRef.unknown(chat, host_thread_id)
+    for c in app.chats {
+        if !(c.chat == chat) && !(c.chat == unlisted) { continue }
+        for a in c.cards.asks {
+            if a.is_permit { m.permit = true } else { m.question = true }
+            if since == 0 || a.since_ms < since { since = a.since_ms }
+        }
+    }
+    (m, since)
+}
+
+/// What a conversation that is loaded is busy with.
+priv fn App.tree_step(app: App, chat: obt_model.ChatRef) -> str {
+    let i = app.chat_index(chat) ?? return ""
+    if !app.chats[i].progress.is_empty() { return app.chats[i].progress.clone() }
+    let n = app.chats[i].steps.len()
+    if n > 0 { return app.chats[i].steps[n - 1].detail.clone() }
+    ""
+}
+
+/// The row of an agent or channel and what is shown under it. Nothing when the filter leaves it
+/// out. `whole`: its folder matched the filter. `in_open`: its folder is open.
+priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: bool) -> Vec<ListRow> {
+    let chat = c.chat.clone()
+    let filtering = !needle.is_empty()
+    let threads = app.tree_threads(chat)
+    let found: Vec<bool> = []
+    let any_found = false
+    for t in threads {
+        let hit = filtering && list_match(t.title, needle)
+        found.push(hit)
+        if hit { any_found = true }
+    }
+    if filtering && !whole && !any_found && !list_match(c.name, needle) { return [] }
+
+    let open = !filtering && in_open && app.threads_open(chat)
+    let main = app.tree_main(chat)
+    let all = app.tree_with_threads(chat, main, threads)
+    let marks = if open { main } else { all }
+    let (permit, question) = app.asking(chat)
+    marks.permit = permit
+    marks.question = question
+
+    let detail = ""
+    if chat.is_agent() {
+        if app.agent_index(chat.owner_id) is .Some(a) {
+            detail = app.agents[a].preview.clone()
+            if main.working {
+                let step = app.tree_step(chat)
+                if !step.is_empty() { detail = step }
+            }
+        }
+    } else {
+        for ch in app.channels {
+            if ch.id != chat.owner_id { continue }
+            detail = if ch.preview_author.is_empty() { ch.preview.clone() } else { "${ch.preview_author}: ${ch.preview}" }
+            let at_work = std.num.max<u64>(ch.active_tasks, app.active_tasks(chat).len())
+            if at_work > 0 {
+                let rest = move detail
+                detail = if rest.is_empty() { "$at_work working" } else { "$at_work working · $rest" }
+            }
+        }
+    }
+
+    // Which threads are shown, and which of them.
+    let draft = app.current.same_owner(chat) && app.current.is_draft()
+    let picked: Vec<u64> = []
+    let hidden: Vec<u64> = []
+    let order = app.tree_thread_order(chat, threads)
+    for i in order {
+        let is_current = app.current.same_owner(chat) && app.current.thread_id == threads[i].id
+        let show = if filtering {
+            found[i]
+        } else if !open {
+            is_current
+        } else {
+            is_current || picked.len() < TREE_THREADS || app.side.all_threads.contains(chat.owner_key())
+        }
+        if show { picked.push(i) } else { hidden.push(i) }
+    }
+    // The current thread does not add a fourth row: it takes the place of the last one.
+    if open && !app.side.all_threads.contains(chat.owner_key()) && picked.len() > TREE_THREADS {
+        let out_at = picked.len() - 2
+        let dropped = picked[out_at]
+        let fewer: Vec<u64> = []
+        for i in 0..picked.len() {
+            if i != out_at { fewer.push(picked[i]) }
+        }
+        picked = move fewer
+        hidden.insert(0, dropped) catch { std.NotFound { .. } => assert false }
+    }
+
+    let current_shown = draft
+    for i in picked {
+        if app.current.same_owner(chat) && app.current.thread_id == threads[i].id { current_shown = true }
+    }
+    let expandable = threads.len() > 0 || draft || (app.agent_index(chat.owner_id) is .Some(a) && chat.is_agent() && app.agents[a].thread_unread > 0)
+    let out: Vec<ListRow> = [ListRow {
+        kind: .Chat,
+        label: c.label.clone(),
+        act: .OpenChat(chat.clone()),
+        target: .Some(MenuTarget.Chat(chat.clone())),
+        current: app.current.same_owner(chat) && !current_shown,
+        open,
+        expandable,
+        marks,
+        detail,
+    }]
+
+    if draft && !filtering {
+        out.push(ListRow { kind: .Thread, label: "New thread", act: .OpenChat(app.current.clone()), depth: 1, current: true })
+    }
+    for i in picked { out.push(app.tree_thread(chat, threads[i])) }
+    if !open { return out }
+
+    if hidden.len() > 0 {
+        let rest = Marks {}
+        for i in hidden {
+            let (asks, _) = app.tree_asks(obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: threads[i].id.clone() }, threads[i].host_thread_id)
+            if asks.permit { rest.permit = true }
+            if asks.question { rest.question = true }
+            if threads[i].state == .Running { rest.working = true }
+            rest.unread += threads[i].unread
+            if threads[i].unread > 0 && app.tree_fresh(threads[i].updated_at) { rest.fresh = true }
+        }
+        let noun = if hidden.len() == 1 { "thread" } else { "threads" }
+        out.push(ListRow { kind: .More, label: "… ${hidden.len()} more $noun", act: .MoreThreads(chat.clone()), depth: 1, marks: rest })
+    } else if app.side.all_threads.contains(chat.owner_key()) && threads.len() > TREE_THREADS {
+        out.push(ListRow { kind: .More, label: "… show fewer", act: .MoreThreads(chat.clone()), depth: 1 })
+    }
+    app.tree_archived(chat, mut out)
+    out
+}
+
+/// Threads that wait, then working ones, then unread ones; within each the host's order, which
+/// has the lately changed first.
+priv fn App.tree_thread_order(app: App, chat: obt_model.ChatRef, threads: Vec<obt_model.Thread>) -> Vec<u64> {
+    let ranks: Vec<u64> = []
+    for t in threads {
+        let ref = obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: t.id.clone() }
+        let (asks, _) = app.tree_asks(ref, t.host_thread_id)
+        ranks.push(if asks.permit || asks.question { 0 } else if t.state == .Running { 1 } else if t.unread > 0 { 2 } else { 3 })
+    }
+    let out: Vec<u64> = []
+    for rank in 0..4 {
+        for i in 0..ranks.len() {
+            if ranks[i] == rank { out.push(i) }
+        }
+    }
+    out
+}
+
+priv fn App.tree_thread(app: App, chat: obt_model.ChatRef, t: obt_model.Thread) -> ListRow {
+    let ref = obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: t.id.clone() }
+    let (marks, since_ms) = app.tree_asks(ref, t.host_thread_id)
+    marks.working = t.state == .Running
+    marks.queued = t.state == .Queued
+    marks.failed = t.outcome == .Failed && t.state != .Running
+    marks.unread = t.unread
+    marks.fresh = t.unread > 0 && app.tree_fresh(t.updated_at)
+    let detail = ""
+    if marks.permit {
+        detail = "needs your approval"
+    } else if marks.question {
+        detail = "needs your answer"
+    } else if marks.working {
+        detail = app.tree_step(ref)
+    } else if app.chat_index(ref) is .Some(i) && app.chats[i].entries.len() > 0 {
+        let lines = app.chats[i].entries[app.chats[i].entries.len() - 1].msg.text.trim().split("\n")
+        detail = clean_line(lines[0])
+    }
+    ListRow {
+        kind: .Thread,
+        label: if t.title.is_empty() { "Untitled thread" } else { t.title.clone() },
+        act: .OpenChat(ref.clone()),
+        target: .Some(MenuTarget.Chat(ref.clone())),
+        depth: 1,
+        current: app.current == ref,
+        marks,
+        since_ms,
+        detail,
+    }
+}
+
+/// The archive of the chat on screen: the row that opens it, or what is in it.
+priv fn App.tree_archived(app: App, chat: obt_model.ChatRef, mut out: Vec<ListRow>) {
+    // `ShowArchived` acts on the conversation on screen, so only its owner has these rows.
+    if !app.features.archived || !app.current.same_owner(chat) { return }
+    let key = chat.owner_key()
+    if !app.side.is_archive_open(key) {
+        if app.side.expanded.contains(key) { out.push(ListRow { kind: .Archived, label: "Archived…", act: .ShowArchived, depth: 1 }) }
+        return
+    }
+    let more = false
+    if app.archived.get_view(key) is .Some(page) {
+        more = page.has_more
+        for t in page.threads {
+            let ref = obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: t.id.clone() }
+            let label = if t.title.is_empty() { "Untitled thread" } else { t.title.clone() }
+            out.push(ListRow { kind: .Archived, label, act: .RestoreThread(ref), depth: 1, detail: "Enter restores" })
+        }
+    }
+    out.push(ListRow { kind: .Archived, label: if more { "… older archived" } else { "Hide archived" }, act: .ShowArchived, depth: 1 })
+}
+
+priv fn App.tree_cols(app: App, text: str) -> u64 {
+    ui.tokens.str_width_with(text, app.wm)
+}
+
+/// The start of `text` that fits in `width` columns, without an ellipsis or trailing spaces.
+priv fn App.tree_head(app: App, text: str, width: u64) -> str {
+    let pos: u64 = 0
+    let cols: u64 = 0
+    while pos < text.len() {
+        let next = std.text.next_grapheme(text, pos)
+        let w = ui.tokens.cluster_width_with(text, pos, next, app.wm)
+        if cols + w > width { break }
+        cols += w
+        pos = next
+    }
+    text[0..pos].trim().clone()
+}
+
+/// Cut in the middle, keeping a short last word: names alike often differ only there.
+priv fn App.tree_keep_last(app: App, name: str, width: u64) -> str {
+    let words = name.split(" ")
+    if words.len() > 1 {
+        let last = words[words.len() - 1].clone()
+        let tail = app.tree_cols(last)
+        if tail > 0 && tail <= TREE_LAST_WORD && width >= tail + 5 {
+            return "${app.tree_head(name, width - tail - 2)}… $last"
+        }
+    }
     app.cut(name, width)
+}
+
+/// A name in `width` columns that can still be told from the other names of the list.
+pub fn App.name_fit(app: App, name: str, width: u64) -> str {
+    if app.tree_cols(name) <= width { return name.clone() }
+    let short = app.tree_keep_last(name, width)
+    // The first byte where it differs from a name that is shortened the same way.
+    let differs = name.len()
+    for c in app.tree_chats() {
+        if c.label == name || app.tree_cols(c.label) <= width || app.tree_keep_last(c.label, width) != short { continue }
+        let i: u64 = 0
+        while i < name.len() && i < c.label.len() && name.byte(i) == c.label.byte(i) { i += 1 }
+        if i < differs { differs = i }
+    }
+    if differs == name.len() { return short }
+
+    // Show the name from the word in which they differ.
+    let start: u64 = 0
+    for i in 0..differs {
+        if name.byte(i) == ' ' { start = i + 1 }
+    }
+    if start == 0 { return short }
+    let tail = name[start..].clone()
+    let cols = app.tree_cols(tail)
+    if cols + 5 <= width { return "${app.tree_head(name, width - cols - 2)}… $tail" }
+    "…${app.tree_keep_last(tail, if width > 1 { width - 1 } else { 0 })}"
 }

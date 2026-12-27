@@ -1,11 +1,421 @@
 namespace obt_ui
 
+// The server of the mock-ups in DESIGN.md: 22 agents with long names alike, 4 channels, folders
+// on two levels, pins, threads, a permit and a question that wait. All names are made up.
+
+const TREE_NOW: str = "2026-12-27T14:30:00Z"
+const TREE_RECENT: str = "2026-12-27T13:00:00Z"
+const TREE_OLD: str = "2026-12-20T09:00:00Z"
+
+priv fn tree_wall() -> u64 {
+    let at = std.time.parse_rfc3339(TREE_NOW) catch { std.Malformed { .. } => assert false }
+    (at.ns / 1_000_000).to_u64()
+}
+
+priv fn tree_agent(id: str, name: str, unread: u64, stamp: str, preview: str) -> obt_model.Agent {
+    obt_model.Agent { id: id.clone(), name: name.clone(), title: "", model: "model-x", preview: preview.clone(), updated_at: stamp.clone(), busy: false, unread, thread_unread: 0 }
+}
+
+priv fn tree_channel(id: str, name: str) -> obt_model.Channel {
+    obt_model.Channel {
+        id: id.clone(), parent_id: "", name: name.clone(), title: "", lead_agent_id: "", member_ids: [], archived: false,
+        unread: 0, active_tasks: 0, open_tasks: 0, preview_author: "", preview: "", updated_at: "", stopped_agent_ids: [],
+    }
+}
+
+priv fn tree_thread_of(id: str, title: str, state: obt_model.ThreadState, unread: u64) -> obt_model.Thread {
+    obt_model.Thread { id: id.clone(), host_thread_id: "h-$id", title: title.clone(), state, outcome: .None, hold: "", turn_id: "", updated_at: TREE_RECENT, unread }
+}
+
+priv fn tree_side(agent_id: str, thread_id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: agent_id.clone(), thread_id: thread_id.clone() }
+}
+
+priv fn tree_folder_of(id: str, name: str, parent: str) -> obt_model.Folder {
+    obt_model.Folder { id: id.clone(), name: name.clone(), parent_id: parent.clone() }
+}
+
+priv fn tree_put(chat_id: str, folder_id: str) -> obt_model.Placement {
+    obt_model.Placement { chat_id: chat_id.clone(), folder_id: folder_id.clone() }
+}
+
+priv fn tree_features() -> obt_model.Features {
+    obt_model.Features { threads: true, rename: true, archived: true, thread_reads: true, older_pages: true, channels: true, folders: true, pins: true, edit_folders: true, channel_threads: true }
+}
+
+/// The agents in the order the host lists them, with the folder each is in; "" for none.
+priv fn tree_people() -> Vec<(obt_model.Agent, str)> {
+    [
+        (tree_agent("daily", "Daily Planner Sonnet", 0, TREE_RECENT, "Your plan for Monday is ready."), ""),
+        (tree_agent("specws", "Spec Writer Sonnet", 4, TREE_RECENT, "Draft is ready. Two open questions."), "product"),
+        (tree_agent("specwf", "Spec Writer Flash", 2, TREE_OLD, "Done."), "product"),
+        (tree_agent("specr", "Spec Reviewer Sonnet", 12, TREE_RECENT, "I found 6 gaps in section 3."), "product"),
+        (tree_agent("notes", "Interview Notes Flash", 1, TREE_OLD, "Notes from 4 calls are in the file."), "product"),
+        (tree_agent("release", "Release Helper Sonnet", 0, TREE_RECENT, "The release is ready to go."), "ops"),
+        (tree_agent("invoice", "Invoice Checker Flash", 0, TREE_RECENT, "Which month do you mean?"), "ops"),
+        (tree_agent("logs", "Log Watcher Flash", 7, TREE_OLD, "No new errors."), "ops"),
+        (tree_agent("bcs", "Backup Checker Sonnet", 2, TREE_RECENT, ""), "backups"),
+        (tree_agent("bcf", "Backup Checker Flash", 0, TREE_RECENT, ""), "backups"),
+        (tree_agent("drill", "Restore Drill Sonnet", 0, TREE_RECENT, ""), "backups"),
+        (tree_agent("scoutf", "Market Scout Flash", 1, TREE_RECENT, ""), "research"),
+        (tree_agent("scouts", "Market Scout Sonnet", 0, TREE_RECENT, ""), "research"),
+        (tree_agent("copys", "Copy Helper Sonnet", 1, TREE_RECENT, ""), "research"),
+        (tree_agent("copyf", "Copy Helper Flash", 0, TREE_RECENT, ""), "research"),
+        (tree_agent("banner", "Banner Maker Sonnet", 1, TREE_RECENT, ""), "research"),
+        (tree_agent("source", "Source Reader Sonnet", 0, TREE_RECENT, ""), "research"),
+        (tree_agent("trpl", "Translator Polish Sonnet", 0, TREE_RECENT, ""), ""),
+        (tree_agent("trde", "Translator German Sonnet", 3, TREE_OLD, ""), ""),
+        (tree_agent("meet", "Meeting Notes Flash", 1, TREE_RECENT, ""), ""),
+        (tree_agent("travel", "Travel Planner Flash", 0, TREE_RECENT, ""), ""),
+        (tree_agent("books", "Bookkeeper Sonnet", 5, TREE_OLD, ""), ""),
+    ]
+}
+
+priv fn tree_layout() -> obt_model.FolderLayout {
+    let placed: Vec<obt_model.Placement> = [tree_put("c-pricing", "product"), tree_put("c-nightly", "backups"), tree_put("c-ideas", "research")]
+    let order: Vec<str> = ["c-launch", "c-pricing"]
+    for p in tree_people() {
+        let (agent, folder) = p
+        if !folder.is_empty() { placed.push(tree_put(agent.id, folder)) }
+        order.push(agent.id.clone())
+    }
+    obt_model.FolderLayout {
+        folders: [
+            tree_folder_of("product", "Product", ""),
+            tree_folder_of("ops", "Operations", ""),
+            tree_folder_of("backups", "Backups", "ops"),
+            tree_folder_of("research", "Research", ""),
+        ],
+        unfiled_at: 3,
+        placed,
+        order,
+    }
+}
+
+/// The server of the mock-ups, on the thread "Fix flaky deploy".
+priv fn tree_demo() -> App {
+    let app = App.new("test")
+    app.set_wall(tree_wall())
+    app.apply(.Servers([server("s1", "vps-frankfurt", .Online)]))
+    app.apply(.Online("vps-frankfurt"))
+    app.apply(.Supports(tree_features()))
+    let agents: Vec<obt_model.Agent> = []
+    for p in tree_people() {
+        let (agent, _) = p
+        agents.push(agent.clone())
+    }
+    app.apply(.Agents(agents))
+
+    let launch = tree_channel("c-launch", "Launch room")
+    launch.unread = 3
+    launch.active_tasks = 3
+    launch.preview_author = "Copy Helper Sonnet"
+    launch.preview = "Reading the old page"
+    launch.updated_at = TREE_RECENT
+    let pricing = tree_channel("c-pricing", "Pricing page")
+    pricing.unread = 1
+    pricing.preview_author = "Market Scout Flash"
+    pricing.preview = "Both start at 12 EUR. One hides the yearly price."
+    pricing.updated_at = TREE_OLD
+    app.apply(.Channels([launch, pricing, tree_channel("c-nightly", "Nightly copies"), tree_channel("c-ideas", "Ideas")]))
+
+    app.apply(.Folders(tree_layout()))
+    app.apply(.Pins(obt_model.PinSet { top: [obt_model.ChatRef.channel("c-launch"), on("daily")], in_folder: [] }))
+    app.apply(.Threads(obt_model.ChatRef.channel("c-launch"), [tree_thread_of("banner-sizes", "Banner sizes", .Idle, 0)]))
+    app.apply(.Threads(on("release"), [
+        tree_thread_of("changelog", "Changelog 0.4", .Running, 0),
+        tree_thread_of("flaky", "Fix flaky deploy", .Running, 0),
+        tree_thread_of("rollback", "Rollback plan", .Idle, 3),
+        tree_thread_of("old1", "Rotate the keys", .Idle, 0),
+        tree_thread_of("old2", "Disk space", .Idle, 0),
+        tree_thread_of("old3", "Slow queries", .Idle, 0),
+        tree_thread_of("old4", "Certificate renewal", .Idle, 0),
+    ]))
+    app.apply(.TurnSteps(tree_side("release", "changelog"), [obt_model.Step { call_id: "1", detail: "git log", error: "" }]))
+    app.apply(.PageLoaded(obt_model.Page {
+        chat: tree_side("release", "rollback"), active_turn_id: "", revision: 1,
+        messages: [msg("m1", .Assistant, "Three steps, none needs downtime.")], older_cursor: "", older: false, turn_age_ms: 0,
+    }))
+    app.apply(.TurnStarted(on("scoutf"), "t9"))
+
+    app.set_wall(tree_wall() - 540_000)
+    app.apply(asked("invoice", [question("q1", "Which month?", false, false, [choice("May", "")])]))
+    app.set_wall(tree_wall() - 120_000)
+    app.apply(request_in(tree_side("release", "flaky"), "\"r7\"", "make release"))
+    app.set_wall(tree_wall())
+    app.switch_to(tree_side("release", "flaky"))
+    // Closed by hand, so nothing is folded on the first visit.
+    app.side.collapsed = ["backups", "research"]
+    let _ = app.take_commands()
+    app
+}
+
+/// "label" for each row, "> " before the rows under a chat.
+priv fn tree_labels(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.tree_rows() {
+        out.push(if r.depth > 0 { "> ${r.label}" } else { r.label.clone() })
+    }
+    out
+}
+
+priv fn tree_find(app: App, label: str) -> u64 {
+    let rows = app.tree_rows()
+    for i in 0..rows.len() {
+        if rows[i].label == label && rows[i].kind != .Waiting { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn tree_filter(mut app: App, text: str) -> Vec<str> {
+    app.side.filter.set_text(text.clone())
+    tree_labels(app)
+}
+
 test "a row of the list carries the chat it opens, its menu and what waits in it" {
     let app = online()
     app.apply(request("a2", "9", "echo"))
     let rows = app.tree_rows()
-    assert rows.len() == 3 && rows[0].current && !rows[1].current
-    assert rows[1].act == Act.OpenChat(on("a2")) && rows[1].marks.permit && !rows[1].marks.question
-    assert rows[1].target is .Some(target) && target == MenuTarget.Chat(on("a2"))
+    // What waits comes first and stays in its place below too.
+    assert rows.len() == 4 && rows[0].kind == .Waiting && rows[0].label == "Release Bot" && rows[0].detail == "Main"
+    assert rows[0].act == Act.OpenChat(on("a2")) && rows[0].marks.permit && rows[0].target.is_none()
+    assert rows[1].current && !rows[2].current
+    assert rows[2].act == Act.OpenChat(on("a2")) && rows[2].marks.permit && !rows[2].marks.question
+    assert rows[2].target is .Some(target) && target == MenuTarget.Chat(on("a2"))
     assert app.folders_to_close(10).len() == 0
+}
+
+test "the order is waiting, pinned, then folders as the host has them" {
+    let app = tree_demo()
+    assert app.agents.len() == 22 && app.channels.len() == 4
+    assert tree_labels(app) == [
+        "Invoice Checker Flash", "Release Helper Sonnet",
+        "Pinned", "# Launch room", "Daily Planner Sonnet",
+        "Product", "# Pricing page", "Spec Writer Sonnet", "Spec Writer Flash", "Spec Reviewer Sonnet", "Interview Notes Flash",
+        "Operations", "Release Helper Sonnet", "> Fix flaky deploy", "> Changelog 0.4", "> Rollback plan", "> … 4 more threads",
+        "Invoice Checker Flash", "Log Watcher Flash",
+        "Operations / Backups", "Research",
+        "No folder", "Translator Polish Sonnet", "Translator German Sonnet", "Meeting Notes Flash", "Travel Planner Flash", "Bookkeeper Sonnet",
+    ]
+}
+
+test "newer messages move nothing" {
+    let app = tree_demo()
+    let before = tree_labels(app)
+    let agents: Vec<obt_model.Agent> = []
+    for p in tree_people() {
+        let (agent, _) = p
+        let a = agent.clone()
+        a.updated_at = if a.id == "books" { "2026-12-27T14:29:59Z" } else { TREE_OLD }
+        a.unread += 1
+        agents.push(move a)
+    }
+    app.apply(.Agents(agents))
+    assert tree_labels(app) == before
+}
+
+test "rows carry the state of what is in them, and only recent news count" {
+    let app = tree_demo()
+    let rows = app.tree_rows()
+    let release = rows[tree_find(app, "Release Helper Sonnet")]
+    assert release.marks.permit && release.open && release.expandable && !release.current
+    let flaky = rows[tree_find(app, "Fix flaky deploy")]
+    assert flaky.current && flaky.marks.permit && flaky.since_ms == tree_wall() - 120_000 && flaky.depth == 1
+    let launch = rows[tree_find(app, "# Launch room")]
+    assert launch.marks.working && launch.marks.unread == 3 && launch.marks.fresh && launch.expandable && !launch.open
+    assert launch.detail == "3 working · Copy Helper Sonnet: Reading the old page"
+    let old = rows[tree_find(app, "Spec Writer Flash")]
+    assert old.marks.unread == 2 && !old.marks.fresh
+
+    // Open folders count the chats with news among the rows shown, closed ones everything inside.
+    let product = rows[tree_find(app, "Product")]
+    assert product.marks.unread == 2 && !product.marks.permit
+    let ops = rows[tree_find(app, "Operations")]
+    assert ops.marks.permit && ops.marks.question && ops.marks.unread == 0
+    assert rows[tree_find(app, "Operations / Backups")].marks.unread == 1
+    let research = rows[tree_find(app, "Research")]
+    assert research.marks.working && research.marks.unread == 3 && !research.open
+    // "Pinned" and "No folder" say nothing while their chats are on screen.
+    assert rows[tree_find(app, "Pinned")].marks == Marks {} && rows[tree_find(app, "No folder")].marks == Marks {}
+}
+
+test "a closed folder keeps the current conversation and hides the folders inside it" {
+    let app = tree_demo()
+    app.side.collapsed = ["ops"]
+    let labels = tree_labels(app)
+    let at = tree_find(app, "Operations")
+    assert labels[at + 1] == "Release Helper Sonnet" && labels[at + 2] == "> Fix flaky deploy" && labels[at + 3] == "Research"
+    assert !labels.contains("Operations / Backups") && !labels.contains("Log Watcher Flash")
+    let ops = app.tree_rows()[at]
+    // Everything inside counts: the unread thread and the news in the folder below.
+    assert !ops.open && ops.marks.permit && ops.marks.unread == 2
+}
+
+test "a chat shows three threads: waiting, working and unread first" {
+    let app = tree_demo()
+    app.apply(.Threads(on("release"), [
+        tree_thread_of("a", "Idle one", .Idle, 0),
+        tree_thread_of("b", "Unread one", .Idle, 1),
+        tree_thread_of("c", "Working one", .Running, 0),
+        tree_thread_of("flaky", "Fix flaky deploy", .Idle, 0),
+        tree_thread_of("d", "Idle two", .Idle, 0),
+        tree_thread_of("gone", "Archived one", .Archived, 4),
+    ]))
+    let at = tree_find(app, "Release Helper Sonnet")
+    let labels = tree_labels(app)
+    assert labels[at + 1] == "> Fix flaky deploy" && labels[at + 2] == "> Working one" && labels[at + 3] == "> Unread one"
+    assert labels[at + 4] == "> … 2 more threads" && !labels.contains("> Archived one")
+
+    // The current thread is always among the three.
+    app.switch_to(tree_side("release", "d"))
+    let with_current = tree_labels(app)
+    assert with_current[at + 1] == "> Fix flaky deploy" && with_current[at + 2] == "> Working one" && with_current[at + 3] == "> Idle two"
+
+    let _ = app.perform(.MoreThreads(on("release")))
+    let all = tree_labels(app)
+    assert all[at + 6] == "> … show fewer" && all.contains("> Idle one")
+}
+
+test "nine or more unread, unknown folder, a loop of parents and three levels" {
+    let app = online()
+    app.apply(.Agents([agent("a1", "One"), agent("a2", "Two"), agent("a3", "Three"), agent("a4", "Four")]))
+    app.apply(.Folders(obt_model.FolderLayout {
+        folders: [
+            tree_folder_of("x", "Loop A", "y"),
+            tree_folder_of("y", "Loop B", "x"),
+            tree_folder_of("p", "Top", ""),
+            tree_folder_of("q", "Middle", "p"),
+            tree_folder_of("r", "Bottom", "q"),
+            tree_folder_of("o", "Orphan", "nowhere"),
+        ],
+        unfiled_at: 0,
+        placed: [tree_put("a1", "r"), tree_put("a2", "x"), tree_put("a3", "missing"), tree_put("a4", "o")],
+        order: ["a4", "a3"],
+    }))
+    assert tree_labels(app) == [
+        "No folder", "Three", "Loop A", "Two", "Loop B", "Top", "Top / Middle", "Top / Middle / Bottom", "One", "Orphan", "Four",
+    ]
+}
+
+test "pins in a folder come first in it and pinned chats leave their folder" {
+    let app = tree_demo()
+    app.apply(.Pins(obt_model.PinSet { top: [on("specr")], in_folder: [on("notes")] }))
+    let labels = tree_labels(app)
+    let pinned = tree_find(app, "Pinned")
+    assert labels[pinned + 1] == "Spec Reviewer Sonnet" && labels[pinned + 2] == "Product"
+    assert labels[pinned + 3] == "Interview Notes Flash" && labels[pinned + 4] == "# Pricing page"
+}
+
+test "a host without folders gives one list" {
+    let app = online()
+    assert tree_labels(app) == ["Tester", "Release Bot", "Chronicler"]
+    app.apply(.Pins(obt_model.PinSet { top: [on("a3")], in_folder: [] }))
+    assert tree_labels(app) == ["Pinned", "Chronicler", "Chats", "Tester", "Release Bot"]
+}
+
+test "the filter needs no accents, looks into closed folders and keeps their headers" {
+    let app = online()
+    app.apply(.Agents([agent("a1", "Źródła Marketing Flash"), agent("a2", "Łącznik Sonnet"), agent("a3", "Zrzuty Gęśle Flash")]))
+    app.apply(.Folders(obt_model.FolderLayout {
+        folders: [tree_folder_of("f", "Księgowość", ""), tree_folder_of("g", "Inne", "")],
+        unfiled_at: 2,
+        placed: [tree_put("a2", "f")],
+        order: [],
+    }))
+    app.side.collapsed = ["f"]
+    assert tree_filter(mut app, "zrodla") == ["No folder", "Źródła Marketing Flash"]
+    assert tree_filter(mut app, "laczn") == ["Księgowość", "Łącznik Sonnet"]
+    // A folder name shows all of its content.
+    assert tree_filter(mut app, "ksiegow") == ["Księgowość", "Łącznik Sonnet"]
+    assert tree_filter(mut app, "GESLE flash") == ["No folder", "Zrzuty Gęśle Flash"]
+    assert tree_filter(mut app, "nothing like it") == []
+    // A letter typed with its accent apart.
+    assert list_fold("Zro\u{301}dła") == "zrodla"
+
+    let demo = tree_demo()
+    assert tree_filter(mut demo, "rollback") == ["Operations", "Release Helper Sonnet", "> Rollback plan"]
+    assert tree_filter(mut demo, "certif") == ["Operations", "Release Helper Sonnet", "> Certificate renewal"]
+    assert tree_filter(mut demo, "scout fl") == ["Research", "Market Scout Flash"]
+    assert tree_filter(mut demo, "backups") == ["Operations / Backups", "Backup Checker Sonnet", "Backup Checker Flash", "Restore Drill Sonnet", "# Nightly copies"]
+    assert tree_filter(mut demo, "launch") == ["Pinned", "# Launch room"]
+}
+
+test "the first visit closes what does not fit and keeps the current folder open" {
+    let app = tree_demo()
+    app.side.collapsed = []
+    let all = app.tree_rows().len()
+    assert app.folders_to_close(all).len() == 0
+
+    app.side.collapsed = app.folders_to_close(22)
+    assert app.tree_rows().len() <= 22
+    assert !app.side.collapsed.contains("ops") && app.side.collapsed.contains("research")
+    assert !app.side.collapsed.contains("product")
+
+    // Too small even for that: only the current folder and the pins stay open.
+    app.side.collapsed = []
+    let few = app.folders_to_close(5)
+    assert few.contains("product") && few.contains("research") && !few.contains("ops")
+}
+
+test "long names alike can still be told apart" {
+    let app = online()
+    let names: Vec<str> = [
+        "Translator German Sonnet", "Translator Greek Sonnet", "Translator Georgian Sonnet",
+        "Customer Support Agent Poland Sonnet", "Customer Support Agent Portugal Sonnet",
+        "Customer Support Agent Poland Flash", "Release Helper Sonnet", "Release Helper Flash",
+    ]
+    let agents: Vec<obt_model.Agent> = []
+    for i in 0..names.len() { agents.push(agent("a$i", names[i])) }
+    app.apply(.Agents(agents))
+    for width in [18u64, 20, 23, 26, 30] {
+        let seen: Vec<str> = []
+        for n in names {
+            let short = app.name_fit(n, width)
+            assert ui.tokens.str_width_with(short, app.wm) <= width
+            assert !seen.contains(short)
+            seen.push(move short)
+        }
+    }
+    assert app.name_fit("Translator German Sonnet", 30) == "Translator German Sonnet"
+    assert app.name_fit("Release Helper Sonnet", 18) == "Release He… Sonnet"
+    assert app.name_fit("Translator German Sonnet", 20) == "Trans… German Sonnet"
+
+    let demo = tree_demo()
+    let shown: Vec<str> = []
+    for a in demo.agents {
+        let short = demo.name_fit(a.name, 20)
+        assert !shown.contains(short)
+        shown.push(move short)
+    }
+}
+
+test "more than four requests are three and a count" {
+    let app = tree_demo()
+    for i in 0..4 {
+        let id = ["daily", "specws", "specwf", "logs"][i]
+        app.apply(request(id, "\"x$i\"", "ls"))
+    }
+    let waiting: Vec<str> = []
+    for r in app.tree_rows() {
+        if r.kind == .Waiting { waiting.push(r.label.clone()) }
+    }
+    assert waiting.len() == 4 && waiting[3] == "… 3 more waiting"
+}
+
+test "a draft thread and a channel request have their rows" {
+    let app = tree_demo()
+    app.switch_to(on("daily"))
+    let _ = app.perform(.NewThread)
+    let at = tree_find(app, "Daily Planner Sonnet")
+    let rows = app.tree_rows()
+    assert rows[at + 1].label == "New thread" && rows[at + 1].current && !rows[at].current
+
+    let launch = obt_model.ChatRef.channel("c-launch")
+    app.apply(.ApprovalAsked(obt_model.Approval { request_id: "\"r8\"", chat: launch.clone(), agent_id: "copys", kind: "command", command: "ls", cwd: "", reason: "", detail: "" }))
+    let waiting = app.tree_rows()
+    let found = false
+    for r in waiting {
+        if r.kind == .Waiting && r.label == "# Launch room" { found = r.marks.permit }
+    }
+    assert found && waiting[tree_find(app, "# Launch room")].marks.permit
 }

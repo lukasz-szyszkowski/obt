@@ -16,43 +16,107 @@ pub fn Theme.new() -> Theme {
 
 /// Prepares the terminal runtime; called before every frame.
 pub fn Theme.setup<Msg>(t: Theme, mut rt: tui.Runtime<Msg>) {
-    // Every mode is the dark theme so far, whatever the terminal says about its background.
-    rt.set_ground_follow(false)
+    // Following the terminal's ground is how the runtime learns whether it is dark or light; the
+    // screen is painted with our own colours either way, so that their contrast is known.
+    rt.set_ground_follow(t.mode == .Auto)
 }
 
-priv fn style_of(st: St, th: tui.Theme) -> tui.Style {
-    let color: tui.Color = match st.ink {
-        .Plain => tui.Color {},
-        .Dim => th.quiet.foreground,
-        .Title => th.title.foreground,
-        .Accent => th.accent.foreground,
-        .Link => th.link.foreground,
-        .Code => th.ok.foreground,
-        .Ok => th.ok.foreground,
-        .Warn => th.warn.foreground,
-        .Danger => th.danger.foreground,
-        .Rule => th.quiet.foreground,
-        // Writers share the accent until the palette of six is in.
-        .Author(_) => th.accent.foreground,
+// Numbers of the 256-colour palette. Each text colour keeps a WCAG contrast of 4.5 on the
+// ground and on a card.
+@derive(Copy)
+priv struct ThemeColors {
+    priv base: u8
+    priv card: u8
+    priv select: u8
+    priv text: u8
+    priv quiet: u8
+    priv accent: u8
+    priv ok: u8
+    priv warn: u8
+    priv danger: u8
+    priv code: u8
+    priv rule: u8
+    // The six writers of a channel.
+    priv authors: [u8; 6]
+}
+
+const THEME_DARK: ThemeColors = ThemeColors {
+    base: 234, card: 236, select: 238, text: 254, quiet: 248, accent: 117, ok: 114, warn: 221, danger: 210, code: 180, rule: 243,
+    authors: [150, 183, 116, 216, 147, 218],
+}
+
+const THEME_LIGHT: ThemeColors = ThemeColors {
+    base: 255, card: 254, select: 252, text: 235, quiet: 241, accent: 25, ok: 22, warn: 94, danger: 124, code: 90, rule: 246,
+    authors: [58, 54, 23, 22, 60, 125],
+}
+
+priv fn theme_ink(c: ThemeColors, ink: Ink) -> u8 {
+    match ink {
+        .Plain => c.text,
+        .Title => c.text,
+        .Dim => c.quiet,
+        .Accent => c.accent,
+        .Link => c.accent,
+        .Code => c.code,
+        .Ok => c.ok,
+        .Warn => c.warn,
+        .Danger => c.danger,
+        .Rule => c.rule,
+        .Author(n) => c.authors[(n % 6).to_u64()],
     }
-    tui.Style {
-        foreground: color,
-        bold: st.bold,
-        dim: st.ink == .Dim || st.ink == .Rule,
-        italic: st.italic,
-        underline: st.underline,
-        strike: st.strike,
-        reverse: st.reverse || st.ground == .Select,
+}
+
+priv fn theme_ground(c: ThemeColors, ground: Ground) -> u8 {
+    match ground {
+        .Base => c.base,
+        .Card => c.card,
+        .Select => c.select,
     }
+}
+
+/// With 16 colours the terminal's own ground stays, so only the ANSI colours that can be read on
+/// a black or a white one are used; the rest is the terminal's text colour.
+priv fn theme_ansi(ink: Ink, light: bool) -> Option<u8> {
+    match ink {
+        .Accent | .Link => .Some(if light { 4 } else { 6 }),
+        .Code => if light { .None } else { .Some(13) },
+        .Ok => if light { .None } else { .Some(2) },
+        .Warn => .Some(if light { 5 } else { 3 }),
+        .Danger => .Some(if light { 1 } else { 9 }),
+        .Rule => .Some(8),
+        .Plain | .Title | .Dim | .Author(_) => .None,
+    }
+}
+
+priv fn theme_style(st: St, light: bool, depth: terminal.ColorDepth) -> tui.Style {
+    let selected = st.ground == .Select
+    let out = tui.Style { bold: st.bold, italic: st.italic, underline: st.underline, strike: st.strike, reverse: st.reverse }
+    match depth {
+        .Truecolor | .C256 => {
+            let c = if light { THEME_LIGHT } else { THEME_DARK }
+            // A secondary colour on the selection would be too faint.
+            out.foreground = tui.Color.palette(if selected { c.text } else { theme_ink(c, st.ink) })
+            out.background = tui.Color.palette(theme_ground(c, st.ground))
+        },
+        .C16 | .Mono => {
+            if depth == .C16 && !selected && theme_ansi(st.ink, light) is .Some(n) { out.foreground = tui.Color.ansi(n) }
+            // Writers are told apart by name alone here.
+            if st.ink is .Author(_) { out.bold = true }
+            if selected { out.reverse = true }
+        },
+    }
+    out
 }
 
 /// Puts the lines on the screen, one row each.
 pub fn Theme.paint<Msg>(t: Theme, mut v: tui.View<Msg>, lines: Vec<Line>) {
     let th = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+    let light = t.mode == .Light || (t.mode == .Auto && th.mode is ui.tokens.Theme.Light)
+    let ground = theme_style(St {}, light, th.depth)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: ground.background }) { mut v =>
         for l in lines {
-            v.rich(tui.TextOptions { width: .Fill, height: tui.Sizing.fixed(1) }) { mut v =>
-                for s in l.spans { v.span(s.text, style_of(s.st, th)) }
+            v.rich(tui.TextOptions { width: .Fill, height: tui.Sizing.fixed(1), foreground: ground.foreground, background: ground.background }) { mut v =>
+                for s in l.spans { v.span(s.text, theme_style(s.st, light, th.depth)) }
             }
         }
     }
