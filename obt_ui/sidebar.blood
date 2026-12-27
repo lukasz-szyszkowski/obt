@@ -737,7 +737,7 @@ priv fn App.list_toggle_threads(mut app: App, owner: obt_model.ChatRef) {
 
 priv fn App.list_resize(mut app: App, by: i64) {
     let shown = app.sidebar_width(app.layout.cols)
-    let from = if shown == 0 { LIST_COLS } else { shown }
+    let from = if app.side.width > 0 { app.side.width } else if shown > 0 { shown } else { LIST_COLS }
     let to = from.to_i64() + by
     app.side.width = std.num.clamp<u64>(if to < 0 { 0 } else { to.to_u64() }, LIST_MIN, LIST_MAX)
 }

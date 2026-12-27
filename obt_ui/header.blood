@@ -54,7 +54,7 @@ priv fn App.header_parts(app: App, p: Path, narrow: bool, permit: bool) -> (Line
     let left = blank()
     left.add(" ", St {})
     if narrow {
-        left.spans.push(step("☰", St { ink: .Accent, bold: true }, .List))
+        left.spans.push(step("≡", St { ink: .Accent, bold: true }, .List))
         left.add(" ", St {})
     }
     let deepest: u64 = if !p.thread.is_empty() { 2 } else if !p.owner.is_empty() { 1 } else { 0 }

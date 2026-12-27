@@ -86,9 +86,17 @@ test "each kind of row has its own actions, never an approval" {
 
     // A row that waits for the user offers only to open it.
     let _ = app.focus_list()
-    app.side.pick = 1
     let rows = app.tree_rows()
-    assert rows[1].kind == .Chat && app.open_menu(.Chat(on("a2"))) == .Redraw
+    assert rows[0].kind == .Waiting
+    app.side.pick = 0
+    let _ = app.open_menu(.Chat(on("a2")))
+    assert menu_labels(app) == "Open"
+    // The same agent in its folder has the rest.
+    let _ = app.focus_list()
+    for i in 0..rows.len() {
+        if rows[i].kind == .Chat && rows[i].target is .Some(.Chat(c)) && c == on("a2") { app.side.pick = i }
+    }
+    let _ = app.open_menu(.Chat(on("a2")))
     assert menu_labels(app).contains("Pin")
 }
 
@@ -214,7 +222,7 @@ test "a folder inside another one is made from its menu" {
         menu_pick(mut app, "New folder inside…")
         assert draw(mut t, mut app).contains("New folder in Operations")
         press(mut app, terminal.KEY_ENTER)
-        assert app.panel == .Menu && app.take_commands().len() == 0
+        assert app.panel == .Menu && !has(sent_commands(mut app), "new folder")
         type_text(mut app, "Logs")
         press(mut app, terminal.KEY_ENTER)
         assert app.panel == .None && has(sent_commands(mut app), "new folder Logs in [f2]")

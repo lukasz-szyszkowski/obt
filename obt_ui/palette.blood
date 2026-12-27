@@ -295,14 +295,15 @@ priv fn App.action_items(app: App, mut out: Vec<PaletteItem>) {
     }
 }
 
-/// Everything that can be found, in the order that breaks ties.
-priv fn App.all_items(app: App, servers_window: bool) -> Vec<PaletteItem> {
+/// Everything that can be found in `scope`, in the order that breaks ties.
+priv fn App.all_items(app: App, scope: Scope, servers_window: bool) -> Vec<PaletteItem> {
     let out: Vec<PaletteItem> = []
-    app.chat_items(mut out)
-    app.server_items(servers_window, mut out)
-    app.thread_items(mut out)
-    app.folder_items(mut out)
-    app.action_items(mut out)
+    let all = scope == .All
+    if all || scope == .Agents || scope == .Channels { app.chat_items(mut out) }
+    if all || scope == .Servers { app.server_items(servers_window, mut out) }
+    if all || scope == .Threads { app.thread_items(mut out) }
+    if all { app.folder_items(mut out) }
+    if all || scope == .Actions { app.action_items(mut out) }
     out
 }
 
@@ -386,7 +387,7 @@ priv fn App.recent_at(app: App, key: str) -> Option<u64> {
 priv fn App.home_items(app: App) -> Vec<PaletteItem> {
     let out: Vec<PaletteItem> = []
     app.waiting_items(mut out)
-    let all = app.all_items(false)
+    let all = app.all_items(.All, false)
     let here = recent_key(app.current)
     let server = ":${app.server_id}"
     let shown: u64 = 0
@@ -428,18 +429,21 @@ fn App.matches(app: App) -> Vec<PaletteItem> {
     let window = app.palette.scope == .Servers
     if needle.is_empty() && scope == .All { return app.home_items() }
     let out: Vec<PaletteItem> = []
-    let all = app.all_items(window)
+    let all = app.all_items(scope, window)
     if needle.is_empty() {
         // One kind: the recent choices first, the rest as the host orders them.
+        let chosen: Vec<str> = []
         if scope != .Servers {
             for key in app.palette.recent {
                 for x in all {
-                    if x.kind == scope && x.key == key { out.push(x.clone()) }
+                    if x.kind != scope || x.key != key { continue }
+                    chosen.push(key.clone())
+                    out.push(x.clone())
                 }
             }
         }
         for x in all {
-            if x.kind == scope && !has_key(out, x.key) { out.push(x.clone()) }
+            if x.kind == scope && !chosen.contains(x.key) { out.push(x.clone()) }
         }
         return out
     }

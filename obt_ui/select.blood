@@ -277,6 +277,16 @@ priv fn flush_cells(mut out: Vec<str>, mut cells: Vec<str>) {
     cells.truncate(0)
 }
 
+/// Whether nothing on a line was written by anyone. An empty line is, also inside a quote.
+priv fn only_deco(l: Line) -> bool {
+    for s in l.spans {
+        if !s.deco { return false }
+    }
+    let text = l.plain()
+    let shown = text.trim()
+    !shown.is_empty() && shown != "│"
+}
+
 /// The selected text as its author wrote it: no frames, markers, indents or breaks added here.
 priv fn App.selected_text(mut app: App) -> str {
     let .Some(range) = app.select_range() else { return "" }
@@ -290,6 +300,8 @@ priv fn App.selected_text(mut app: App) -> str {
         for k in 0..app.chats[c].entries[e].lines.len() {
             let .Some(span_of) = columns_in(range, e, k) else { continue }
             let (from, to) = span_of
+            // Authors, dates and buttons stand on lines of their own.
+            if only_deco(app.chats[c].entries[e].lines[k]) { continue }
             if open && !app.chats[c].entries[e].lines[k].joined { flush_cells(mut out, mut cells) }
             open = true
             let col: u64 = 0

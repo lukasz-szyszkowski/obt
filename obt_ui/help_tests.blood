@@ -52,7 +52,7 @@ test "help scrolls only as far as it has lines" {
     let _ = draw(mut t, mut app)
     assert app.help_input(.Wheel(-3)) == .None
     assert app.help_input(.Wheel(3)) == .Redraw && app.help.from == 3
-    for _ in 0..40u64 { press(mut app, terminal.KEY_DOWN) }
+    for _ in 0..100u64 { press(mut app, terminal.KEY_DOWN) }
     let last = app.help.from
     assert app.help_input(.Wheel(3)) == .None && app.help.from == last
     assert draw(mut t, mut app).contains("Shift+drag")

@@ -168,7 +168,7 @@ test "a file that was just read is not written again" {
     connected(mut app, "office")
     let back = restarted(written_at_quit(mut app))
     back.flush_state(false)
-    assert back.screen == .Servers && back.state_wake_ms() == 0
+    assert back.screen == .Chats && back.state_wake_ms() == 0
     assert state_writes(mut back).len() == 0
 }
 

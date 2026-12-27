@@ -168,7 +168,7 @@ fn Demo.run_command(mut d: Demo, chat: obt_model.ChatRef, text: str) {
         d.plan_at(300, "", "", .Emit(.Servers([])))
         d.plan_at(8000, "", "", .Emit(.Servers(d.servers())))
     } else if command == "/expire" {
-        d.plan_at(600, "", "", .Emit(.LoggedOut))
+        d.plan_at(600, "", "", .Emit(.SessionExpired))
     } else if command == "/fatal" {
         d.plan_at(600, "", "", .Emit(.Fatal("A newer version of obt is required. Please update it.")))
     } else {

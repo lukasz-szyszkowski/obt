@@ -528,6 +528,7 @@ fn App.archive_thread(mut app: App, chat: obt_model.ChatRef) {
         return
     }
     let thread = chat.clone()
+    app.notice = ""
     app.emit(.ArchiveThread(thread.clone()))
     let left = app.current == thread
     // Nothing can be written to an archived thread.

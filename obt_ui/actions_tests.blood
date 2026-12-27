@@ -66,8 +66,9 @@ test "the listed keys are distinct and the global ones resolve to their actions"
         seen.push(spec.keys.clone())
     }
     assert app.key_act(Key { code: terminal.KEY_F1, mods: 0 }) is .Some(a) && a == .Help
-    assert app.key_act(Key { code: 'k', mods: terminal.MOD_CTRL }) is .Some(b) && b == .Palette(.Agents)
-    assert app.key_act(Key { code: 'o', mods: terminal.MOD_CTRL }) is .Some(o) && o == .Queue
+    // Ctrl+K edits the line.
+    assert app.key_act(Key { code: 'k', mods: terminal.MOD_CTRL }).is_none()
+    assert app.key_act(Key { code: 'o', mods: terminal.MOD_CTRL }) is .Some(o) && o == .NextWaiting
     assert app.key_act(Key { code: 'p', mods: terminal.MOD_CTRL }) is .Some(p) && p == .Palette(.All)
     assert app.key_act(Key { code: 'p', mods: terminal.MOD_SUPER }) is .Some(s) && s == .Palette(.All)
     assert app.key_act(Key { code: 'g', mods: terminal.MOD_CTRL }) is .Some(g) && g == .Palette(.Servers)
@@ -92,7 +93,11 @@ test "keys as a terminal sends them reach their actions" {
     wire(mut t, mut app, mut lf, "\u{10}")
     wire(mut t, mut app, mut lf, "\u{7}")
     assert app.panel == .Palette && app.palette.scope == .Servers
+    // From one window to the other, then closed by its own key.
     wire(mut t, mut app, mut lf, "\u{10}")
+    assert app.panel == .Palette && app.palette.scope == .All
+    wire(mut t, mut app, mut lf, "\u{10}")
+    assert app.panel == .None
     wire(mut t, mut app, mut lf, "\u{14}")
     assert app.current.is_draft()
     // Alt+Enter in the message box is still a new line.

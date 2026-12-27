@@ -105,21 +105,21 @@ test "a scrolled channel stands still while every refresh changes what is below"
         for _ in 0..3u64 { press(mut app, terminal.KEY_PAGE_UP) }
         let before = draw(mut t, mut app)
         assert before.contains("scrolled up")
-        let top = before.lines()[0].clone()
-        let second = before.lines()[1].clone()
+        let top = before.lines()[1].clone()
+        let second = before.lines()[2].clone()
         for step in 1..8u64 {
             // The answer at the end grows and new messages arrive.
             app.apply(crew_page(1 + step, talk(40 + step, 39, step * 3)))
             let after = draw(mut t, mut app)
-            assert after.lines()[0] == top && after.lines()[1] == second
+            assert after.lines()[1] == top && after.lines()[2] == second
             assert after.contains("New messages")
         }
         // Who works comes and goes: the bar changes height, the top stays.
         app.apply(crew_running(["copy", "scout", "banner"]))
-        assert draw(mut t, mut app).lines()[0] == top
+        assert draw(mut t, mut app).lines()[1] == top
         app.apply(crew_tasks([]))
         app.set_now(10_000)
-        assert draw(mut t, mut app).lines()[0] == top
+        assert draw(mut t, mut app).lines()[1] == top
         press(mut app, terminal.KEY_END)
         assert draw(mut t, mut app).contains("line number 46")
     }
@@ -140,7 +140,7 @@ test "a view held on a message that folds into updates stays on the content afte
     let row = app.chats[c].find("u1") ?? 0
     app.chats[c].list.scroll_to(app.chats[c].list.top(row), app.view_h.to_i64())
     let before = draw(mut t, mut app)
-    assert before.lines()[0].contains("Banner Maker Sonnet") && before.lines()[1].contains("▸ 1 update")
+    assert before.lines()[1].contains("Banner Maker Sonnet") && before.lines()[2].contains("▸ 1 update")
     let at = row_of(before, "after 0")
 
     let second = talk(30, 0, 0)
@@ -193,14 +193,14 @@ test "closing and opening steps does not move the view, at the end or scrolled u
             assert open.contains("▾ 3 steps") && open.contains("✓ read health.sh") && open.contains("make test: boom") && open.contains("git diff")
             if scrolled {
                 // It fits below the row, so nothing moved.
-                assert row_of(open, "▾ 3 steps") == row_of(before, "▸ 3 steps") && open.lines()[0] == before.lines()[0]
+                assert row_of(open, "▾ 3 steps") == row_of(before, "▸ 3 steps") && open.lines()[1] == before.lines()[1]
             } else {
                 assert !open.contains("scrolled up")
             }
 
             let _ = app.perform(.Expand("steps:t9"))
             let closed = draw(mut t, mut app)
-            assert row_of(closed, "▸ 3 steps") == row_of(open, "▾ 3 steps") && closed.lines()[0] == open.lines()[0]
+            assert row_of(closed, "▸ 3 steps") == row_of(open, "▾ 3 steps") && closed.lines()[1] == open.lines()[1]
             let _ = draw(mut t, mut app)
             assert t.ansi_len() == 0
         }
@@ -221,11 +221,11 @@ test "closing at the end leaves room that new messages fill without moving the v
     press(mut app, terminal.KEY_END)
     let open = draw(mut t, mut app)
     assert open.contains("▾ 6 updates") && open.contains("update number 5")
-    let top = open.lines()[0].clone()
+    let top = open.lines()[1].clone()
     let head = row_of(open, "6 updates")
     let _ = app.perform(.Expand("updates:banner/job"))
     let closed = draw(mut t, mut app)
-    assert closed.lines()[0] == top && row_of(closed, "▸ 6 updates") == head
+    assert closed.lines()[1] == top && row_of(closed, "▸ 6 updates") == head
     assert !closed.contains("scrolled up")
 
     let more = talk(30, 0, 0)
@@ -235,7 +235,7 @@ test "closing at the end leaves room that new messages fill without moving the v
     more.push(crew_said("y", 41, "", "thank you"))
     app.apply(crew_page(2, move more))
     let filled = draw(mut t, mut app)
-    assert filled.contains("thank you") && filled.lines()[0] == top
+    assert filled.contains("thank you") && filled.lines()[1] == top
 }
 
 test "older messages arrive above without moving the view, date row and all" {
@@ -248,12 +248,12 @@ test "older messages arrive above without moving the view, date row and all" {
     let _ = draw(mut t, mut app)
     press(mut app, terminal.KEY_HOME)
     let top = draw(mut t, mut app)
-    assert top.lines()[0].contains("Yesterday") && top.lines()[2].contains("You · 10:00")
+    assert top.lines()[1].contains("Yesterday") && top.lines()[3].contains("You · 10:00")
     let older: Vec<obt_model.Message> = numbered(60, 100)
     for i in 0..older.len() { older[i].created_at = "2026-12-26T09:00:00Z" }
     app.apply(page("a1", move older, "", true))
     let after = draw(mut t, mut app)
-    assert after.lines()[2] == top.lines()[2] && after.lines()[3] == top.lines()[3]
+    assert after.lines()[3] == top.lines()[3] && after.lines()[4] == top.lines()[4]
 }
 
 test "every message names its author and time, days are separated, the coordinator is one line" {

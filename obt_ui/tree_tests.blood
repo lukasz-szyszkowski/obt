@@ -178,7 +178,7 @@ test "a row of the list carries the chat it opens, its menu and what waits in it
     let rows = app.tree_rows()
     // What waits comes first and stays in its place below too.
     assert rows.len() == 4 && rows[0].kind == .Waiting && rows[0].label == "Release Bot" && rows[0].detail == "Main"
-    assert rows[0].act == Act.OpenChat(on("a2")) && rows[0].marks.permit && rows[0].target.is_none()
+    assert rows[0].act == Act.OpenChat(on("a2")) && rows[0].marks.permit && rows[0].target is .Some(waits) && waits == MenuTarget.Chat(on("a2"))
     assert rows[1].current && !rows[2].current
     assert rows[2].act == Act.OpenChat(on("a2")) && rows[2].marks.permit && !rows[2].marks.question
     assert rows[2].target is .Some(target) && target == MenuTarget.Chat(on("a2"))

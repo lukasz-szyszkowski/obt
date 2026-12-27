@@ -246,7 +246,8 @@ priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
             w.thread_title.clone()
         }
         if !needle.is_empty() && !list_match(label, needle) && !list_match(w.thread_title, needle) { continue }
-        out.push(ListRow { kind: .Waiting, label, act, marks: Marks { permit, question: !permit }, since_ms: w.since_ms, detail })
+        let target: Option<MenuTarget> = if act is .OpenChat(chat) { .Some(.Chat(chat.clone())) } else { .None }
+        out.push(ListRow { kind: .Waiting, label, act, target, marks: Marks { permit, question: !permit }, since_ms: w.since_ms, detail })
     }
     if out.len() > TREE_WAITING {
         let more = out.len() - (TREE_WAITING - 1)

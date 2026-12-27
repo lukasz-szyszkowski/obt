@@ -3,7 +3,7 @@ namespace obt_ui
 test "markdown: headings, lists, code, table, link and bold" {
     let text = "# Report\n\nA paragraph with **bold**, `code` and [a label](https://example.com/x).\n\n- first\n- second\n  1. nested\n\n> quote\n\n```\nfn main() {\n    return\n}\n```\n\n| Name | Count |\n|---|--:|\n| apples | 3 |\n| pears | 12 |\n"
     let out: Vec<Line> = []
-    markdown(mut out, text, 80, .Unicode)
+    markdown(mut out, text, 80, 110, .Unicode)
     let plain = ""
     for l in out {
         plain.push(l.plain())
@@ -31,7 +31,7 @@ test "markdown: a wide table fits the window and turns into pairs when very narr
     let text = "| First column | Second column with a long description | Third |\n|---|---|---|\n| a very long value that goes on and on | ą ę ć 漢字 🎉 | x |\n"
     for width in [20u64, 40u64, 58u64, 10u64] {
         let out: Vec<Line> = []
-        markdown(mut out, text, width, .Unicode)
+        markdown(mut out, text, width, 110, .Unicode)
         assert out.len() > 0
         for l in out { assert l.cols(.Unicode) <= width }
     }
@@ -39,7 +39,7 @@ test "markdown: a wide table fits the window and turns into pairs when very narr
 
 test "markdown: single line breaks stay, also in lists and quotes" {
     let out: Vec<Line> = []
-    markdown(mut out, "one\ntwo\nthree\n\n- item\n  more\n\n> said\n> again", 40, .Unicode)
+    markdown(mut out, "one\ntwo\nthree\n\n- item\n  more\n\n> said\n> again", 40, 110, .Unicode)
     let plain = ""
     for l in out {
         plain.push(l.plain())
@@ -59,7 +59,7 @@ test "Polish letters, emoji and wide characters wrap inside every size" {
         let screen = draw(mut t, mut app)
         assert screen.contains("koniec.")
         let out: Vec<Line> = []
-        markdown(mut out, words, app.view_w - 2, app.wm)
+        markdown(mut out, words, app.view_w - 2, 110, app.wm)
         for l in out { assert l.cols(app.wm) <= app.view_w - 2 }
     }
 }

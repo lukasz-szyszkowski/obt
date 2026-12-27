@@ -12,15 +12,20 @@ priv struct Md {
     priv out: Vec<Line>
     priv frames: Vec<Frame>
     priv loose: Vec<bool>
+    // Code and tables may take `width`, running text only `prose`.
     priv width: u64
+    priv prose: u64
+    // Code blocks so far, as `code_blocks` numbers them.
+    priv blocks: u64
     priv wm: ui.tokens.WidthMethod
     priv gap_due: bool
 }
 
-/// Appends the formatted `text` to `out`. Control characters in `text` are removed.
-pub fn markdown(mut out: Vec<Line>, text: str, width: u64, wm: ui.tokens.WidthMethod) {
+/// Appends the formatted `text` to `out`. Control characters in `text` are removed. The button
+/// under a code block carries no message id: the caller fills it in.
+pub fn markdown(mut out: Vec<Line>, text: str, width: u64, prose: u64, wm: ui.tokens.WidthMethod) {
     let safe = clean(text)
-    let m = Md { out: [], frames: [], loose: [], width, wm, gap_due: false }
+    let m = Md { out: [], frames: [], loose: [], width, prose: std.num.min<u64>(width, prose), blocks: 0, wm, gap_due: false }
     md.parse_events(safe, md.Flavor.Gfm) { batch, inlines =>
         for i in 0..batch.events.len() {
             match batch.events[i] {
@@ -207,7 +212,7 @@ priv fn md_flow(mut m: Md, f: Flow) {
     let first: Vec<Span> = []
     let rest: Vec<Span> = []
     md_prefix(mut m, mut first, mut rest)
-    wrap(mut m.out, f, m.width, m.wm, first, rest)
+    wrap(mut m.out, f, m.prose, m.wm, first, rest)
 }
 
 priv fn md_code(mut m: Md, code: str) {
@@ -220,6 +225,12 @@ priv fn md_code(mut m: Md, code: str) {
     while end > 0 && body.byte(end - 1) == '\n' { end -= 1 }
     let trimmed = body[0..end]
     hard_wrap(mut m.out, trimmed, St { ink: .Code }, m.width, m.wm, rest)
+    let button = "[ Copy code ]"
+    let cols = ui.tokens.str_width_with(button, m.wm)
+    if m.width > cols + 4 && !trimmed.trim().is_empty() {
+        m.out.push(Line { spans: [deco_span(spaces(m.width - cols), St {}), Span { text: button, st: St { ink: .Dim }, hit: .Some(.CopyBlock("", m.blocks)), deco: true }] })
+    }
+    m.blocks += 1
 }
 
 priv struct Inl {

@@ -382,7 +382,7 @@ priv fn App.composer_rows(mut app: App, c: u64, width: u64, limit: u64, focused:
 /// room.
 priv fn App.addressed(app: App, mut composer: Vec<Line>, width: u64) {
     let to = app.mention_to(app.current)
-    if to.is_empty() && width >= 70 && app.current_agent() is .Some(a) { to = app.agents[a].model.clone() }
+    if to.is_empty() && width >= 62 && app.current_agent() is .Some(a) { to = app.agents[a].model.clone() }
     if to.is_empty() || composer.len() == 0 { return }
     let used = composer[0].cols(app.wm)
     let need = ui.tokens.str_width_with(to, app.wm)

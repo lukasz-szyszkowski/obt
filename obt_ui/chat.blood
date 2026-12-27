@@ -255,9 +255,15 @@ priv fn deco(text: str, st: St) -> Span {
     Span { text: text.clone(), st, deco: true }
 }
 
+/// A row that is no part of what somebody wrote.
+priv fn framed_line(text: str, st: St) -> Line {
+    Line { spans: [deco(text, st)] }
+}
+
 priv fn click_row(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.tokens.WidthMethod, move act: Act) {
     let s = span(ui.tokens.fit_with(text, if width > 2 { width - 2 } else { 1 }, .Right, wm), st)
     s.hit = .Some(move act)
+    s.deco = true
     out.push(Line { spans: [deco("  ", St {}), move s] })
 }
 
@@ -286,9 +292,10 @@ priv fn author_line(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Voi
     }
     let mark = if e.msg.status is .Streaming { " ⠹" } else { "" }
     let taken = ui.tokens.str_width_with(note, wm) + ui.tokens.str_width_with(mark, wm)
-    let l = line(ui.tokens.fit_with(name, if width > taken + 4 { width - taken } else { 4 }, .Right, wm), st)
-    l.add(note, quiet)
-    l.add(mark, St { ink: .Accent, ground: st.ground })
+    let l = blank()
+    l.frame(ui.tokens.fit_with(name, if width > taken + 4 { width - taken } else { 4 }, .Right, wm), st)
+    l.frame(note, quiet)
+    l.frame(mark, St { ink: .Accent, ground: st.ground })
     l
 }
 
@@ -343,7 +350,7 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
     let text = e.msg.text.clone()
     let empty = text.trim().is_empty()
     if !e.decor.date.is_empty() {
-        out.push(line("── ${e.decor.date} ──", St { ink: .Dim }))
+        out.push(framed_line("── ${e.decor.date} ──", St { ink: .Dim }))
         out.push(blank())
     }
     let lead = out.len()
@@ -354,7 +361,10 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
             if voices.channel {
                 let said = clean(text).replace("\n", " ")
                 let arrow = if said.starts_with("→") { "" } else { "→ " }
-                out.push(line(ui.tokens.fit_with("  $arrow$said", width, .Right, wm), st))
+                let l = blank()
+                l.frame("  $arrow", st)
+                l.add(ui.tokens.fit_with(said, width.saturating_sub(l.cols(wm)), .Right, wm), st)
+                out.push(move l)
             } else {
                 wrap(mut out, Flow.of(clean(text), st), width, wm, [deco("· ", st)], [deco("  ", St {})])
             }
@@ -367,12 +377,15 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
         if !empty && !counted {
             if e.msg.author is .User {
                 let st = if e.pending && !e.accepted { St { ink: .Dim } } else { St {} }
-                wrap(mut out, Flow.of(clean(text), st), width, wm, [deco("  ", St {})], [deco("  ", St {})])
+                wrap(mut out, Flow.of(clean(text), st), std.num.min<u64>(width, PROSE_COLS + 2), wm, [deco("  ", St {})], [deco("  ", St {})])
             } else {
                 let body: Vec<Line> = []
-                let wide = text.contains("```") || text.contains("\n|") || text.starts_with("|")
-                let room = if width > 4 { width - 2 } else { 2 }
-                markdown(mut body, text, if wide { room } else { std.num.min<u64>(room, PROSE_COLS) }, wm)
+                markdown(mut body, text, if width > 4 { width - 2 } else { 2 }, PROSE_COLS, wm)
+                for i in 0..body.len() {
+                    for k in 0..body[i].spans.len() {
+                        if body[i].spans[k].hit is .Some(act) && act is .CopyBlock(_, n) { body[i].spans[k].hit = .Some(.CopyBlock(e.msg.id.clone(), n)) }
+                    }
+                }
                 prefixed(mut out, move body, "  ", St {})
             }
         }
@@ -381,11 +394,14 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
         if out.len() > lead + 1 { out.push(blank()) }
         steps_rows(mut out, e, width, wm)
     }
-    if !e.msg.extra.is_empty() {
-        wrap(mut out, Flow.of("[${clean_line(e.msg.extra)}]", St { ink: .Dim }), width, wm, [deco("  ", St {})], [deco("  ", St {})])
+    // A question of an agent in a channel is on its card; the message only leaves a trace of it.
+    let extra = clean_line(e.msg.extra)
+    if voices.channel && extra == "question" { extra = if empty { "asked a question" } else { "" } }
+    if !extra.is_empty() {
+        wrap(mut out, Flow.of("[$extra]", St { ink: .Dim }), width, wm, [deco("  ", St {})], [deco("  ", St {})])
     }
-    if e.msg.status is .Failed { out.push(line("  ✗ failed", St { ink: .Danger })) }
-    if e.msg.status is .Interrupted { out.push(line("  ⎿ interrupted", St { ink: .Dim })) }
+    if e.msg.status is .Failed { out.push(framed_line("  ✗ failed", St { ink: .Danger })) }
+    if e.msg.status is .Interrupted { out.push(framed_line("  ⎿ interrupted", St { ink: .Dim })) }
     if out.len() > lead { out.push(blank()) }
     (out, lead)
 }

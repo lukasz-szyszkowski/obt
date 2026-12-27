@@ -422,6 +422,9 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
     if app.screen != .Chats && !without_chat(act) && !(act == Act.Reconnect) { return .None }
     if act == Act.Surface { return .None }
     if app.screen == .Chats { app.tip_done() }
+    // An error stands until the next thing the user does; looking around is not one.
+    let looking = act is .Row(_) || act is .ListPage(_) || act is .Expand(_) || act == Act.ScrollStart || act == Act.ScrollEnd
+    if !looking { app.notice = "" }
     match act {
         .Palette(scope) => app.open_palette(scope),
         .SelectServer(id) => {
@@ -586,7 +589,8 @@ priv fn App.history(mut app: App, c: u64, older: bool) -> bool {
     while i > 0 {
         i -= 1
         // In a channel other people write too; theirs carry an id.
-        if app.chats[c].entries[i].msg.author is .User && app.chats[c].entries[i].msg.sender_id.is_empty() && !app.chats[c].entries[i].msg.text.is_empty() {
+        let mine = app.chats[c].chat.is_agent() || app.chats[c].entries[i].msg.sender_id.is_empty()
+        if mine && app.chats[c].entries[i].msg.author is .User && !app.chats[c].entries[i].msg.text.is_empty() {
             sent.push(plain_mentions(clean(app.chats[c].entries[i].msg.text)))
         }
     }

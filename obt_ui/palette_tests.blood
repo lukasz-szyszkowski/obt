@@ -40,11 +40,11 @@ priv fn pal_side(owner: str, thread: str) -> obt_model.ChatRef {
     obt_model.ChatRef { kind: .Agent, owner_id: owner.clone(), thread_id: thread.clone() }
 }
 
-test "Ctrl+K picks an agent by part of the name" {
+test "the agents alone are found by part of the name" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
         let app = online()
-        let _ = ctrl(mut app, 'k')
+        let _ = app.perform(.Palette(.Agents))
         assert draw(mut t, mut app).contains("Go to agent")
         type_text(mut app, "rel")
         let screen = draw(mut t, mut app)

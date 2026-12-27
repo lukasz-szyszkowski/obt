@@ -439,7 +439,10 @@ priv fn App.bar_line(app: App, chat: obt_model.ChatRef, r: WorkRow, name_w: u64,
         .Stopped => if lead { "stopped · write “continue” to resume" } else { "stopped · mention it to resume" },
         .Failed => if r.error.is_empty() { "failed" } else { r.error.clone() },
     }
-    if r.kind == .Working && room > 8 {
+    // What stops along with an agent matters more than how long it has worked.
+    let also = if r.kind == .Working { app.stops_with(chat, r.agent_id) } else { "" }
+    let crowded = !also.is_empty() && room < 8 + ui.tokens.str_width_with(also, app.wm) + 1
+    if r.kind == .Working && room > 8 && !crowded {
         let time = if app.worked_s(r.requested_at) is .Some(s) { short_time(s) } else { "" }
         l.add(padded(app, time, 8), dim())
         room -= 8

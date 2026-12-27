@@ -183,7 +183,7 @@ test "queue: preview and cancel the selected message" {
         assert app.chats[0].entries.len() == 0
         let screen = draw(mut t, mut app)
         assert screen.contains("2 queued") && screen.contains("do this next")
-        let _ = ctrl(mut app, 'o')
+        let _ = app.perform(.Queue)
         let _ = app.take_commands()
         assert draw(mut t, mut app).contains("and that at the end")
         press(mut app, terminal.KEY_DOWN)

@@ -157,7 +157,7 @@ test "SendFailed returns the text to the box, offline keeps the draft" {
         let _ = app.take_commands()
         press(mut app, terminal.KEY_ENTER)
         assert app.take_commands().len() == 0
-        assert draw(mut t, mut app).contains("No connection")
+        assert draw(mut t, mut app).contains("Offline. Your draft is saved.")
         assert app.chats[0].draft.text() == "important"
         let _ = ctrl(mut app, 'r')
         assert has(sent_commands(mut app), "reconnect")
@@ -167,13 +167,23 @@ test "SendFailed returns the text to the box, offline keeps the draft" {
     }
 }
 
-test "Esc interrupts the turn, with a draft only the second time" {
+test "Esc interrupts the turn only the second time, within two seconds" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
         let app = online()
         press(mut app, terminal.KEY_ESCAPE)
         assert app.take_commands().len() == 0
         app.apply(.TurnStarted(on("a1"), "t1"))
+        press(mut app, terminal.KEY_ESCAPE)
+        assert app.take_commands().len() == 0
+        assert draw(mut t, mut app).contains("Esc again")
+        // Too late: it starts over.
+        app.set_now(app.now_ms + 2100)
+        assert !draw(mut t, mut app).contains("Esc again")
+        press(mut app, terminal.KEY_ESCAPE)
+        // A held key stops nothing.
+        let _ = app.on_event(terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_REPEAT }, b"")
+        assert app.take_commands().len() == 0
         press(mut app, terminal.KEY_ESCAPE)
         assert has(sent_commands(mut app), "interrupt a1")
 

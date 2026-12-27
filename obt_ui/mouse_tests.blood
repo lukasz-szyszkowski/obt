@@ -155,7 +155,7 @@ test "the edge of the list is dragged between its limits" {
     // A press alone changes nothing.
     assert mouse(mut app, terminal.MOUSE_PRESS, edge, 5) == .None
     assert mouse(mut app, terminal.MOUSE_RELEASE, edge, 5) == .None
-    assert app.side.width == side
+    assert app.side.width == 0 && app.sidebar_width(160) == side
 
     for col in [edge, edge + 1] {
         app.side.width = side
