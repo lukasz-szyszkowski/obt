@@ -142,7 +142,11 @@ fn extra_of(c: std.json.Cursor) -> str fails { std.json.Bad, LinkError } {
     if c.opt_field("videoGeneration")? is .Some(_) { parts.push("video") }
     if c.opt_field("uiBlock")? is .Some(_) { parts.push("UI block") }
     if c.opt_field("plan")? is .Some(_) { parts.push("plan") }
-    if c.opt_field("questionPrompt")? is .Some(_) { parts.push("question") }
+    if c.opt_field("questionPrompt")? is .Some(asked) {
+        // Once it is answered the text says what was asked and chosen.
+        let open = if asked.kind()? is .Object { asked.opt_field("resolution")?.is_none() } else { true }
+        if open { parts.push("question") }
+    }
     let out = ""
     for part in parts {
         if out.len() > 0 { out.push("; ") }

@@ -78,6 +78,10 @@ pub fn App.status_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     // In a channel the work bar says who works.
     if app.chats[c].chat.is_agent() && app.working(app.chats[c].chat) { out.push(app.activity_row(c, width)) }
+    let chat = app.chats[c].chat.clone()
+    if !app.working(chat) && app.listed_thread(chat) is .Some(t) && t.state == .Queued && !t.hold.is_empty() {
+        out.push(app.one("◌ ${app.hold_text(chat.root(), t.hold)}", St { ink: .Warn }, width))
+    }
     let n = app.chats[c].queue.len()
     if n > 0 {
         let l = app.one("⋮ $n queued: ${clean_line(app.chats[c].queue[0].text)}", dim(), width)

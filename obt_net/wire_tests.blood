@@ -16,6 +16,14 @@ test "a conversation page keeps order, cursor and attachment notes" {
     assert path_part(page.older_cursor) == "c%2B1"
 }
 
+test "a question is marked only until it is answered" {
+    let body = r#"{"agentId":"a1","revision":1,"messages":[
+        {"id":"m1","author":"assistant","text":"Which one?","questionPrompt":{"requestId":"r1","questions":[],"resolution":null}},
+        {"id":"m2","author":"assistant","text":"Which one? A","questionPrompt":{"requestId":"r1","questions":[],"resolution":{"status":"answered"}}}]}"#
+    let page = decode_page(body, false, Map.new(), 0)?
+    assert page.messages[0].extra == "question" && page.messages[1].extra == ""
+}
+
 test "events use either bot or agent ids and unknown ones are ignored" {
     let delta = decode_event(r#"{"type":"conversation-delta","botId":"a","turnId":"t","messageId":"m","delta":"ab","createdAt":"c","revision":3}"#)?
     assert delta is .Text(d) && d.chat == obt_model.ChatRef.main("a") && d.text == "ab" && d.revision == 3

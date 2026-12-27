@@ -33,12 +33,14 @@ pub struct Decor {
     pub running: bool
     pub steps_open: bool
     pub selected: bool
+    // A question that waits: its card says what it asks.
+    pub on_card: bool
 }
 
 priv fn no_decor() -> Decor {
     Decor {
         date: "", folded: false, updates: 0, updates_key: "", updates_open: false, update_texts: [],
-        steps_key: "", steps: [], seconds: 0, running: false, steps_open: false, selected: false,
+        steps_key: "", steps: [], seconds: 0, running: false, steps_open: false, selected: false, on_card: false,
     }
 }
 
@@ -59,7 +61,7 @@ priv fn same_steps(a: Vec<obt_model.Step>, b: Vec<obt_model.Step>) -> bool {
 }
 
 priv fn same_decor(a: Decor, b: Decor) -> bool {
-    a.date == b.date && a.folded == b.folded && a.updates == b.updates && a.updates_key == b.updates_key && a.updates_open == b.updates_open && same_texts(a.update_texts, b.update_texts) && a.steps_key == b.steps_key && same_steps(a.steps, b.steps) && a.seconds == b.seconds && a.running == b.running && a.steps_open == b.steps_open && a.selected == b.selected
+    a.date == b.date && a.folded == b.folded && a.updates == b.updates && a.updates_key == b.updates_key && a.updates_open == b.updates_open && same_texts(a.update_texts, b.update_texts) && a.steps_key == b.steps_key && same_steps(a.steps, b.steps) && a.seconds == b.seconds && a.running == b.running && a.steps_open == b.steps_open && a.selected == b.selected && a.on_card == b.on_card
 }
 
 pub struct Entry {
@@ -151,6 +153,7 @@ pub struct Chat {
     // The running turn and steps the list was last arranged for.
     arranged_turn: str
     arranged_steps: u64
+    arranged_questions: u64
 }
 
 pub fn Chat.new(chat: obt_model.ChatRef) -> Chat {
@@ -193,6 +196,7 @@ pub fn Chat.new(chat: obt_model.ChatRef) -> Chat {
         wm: .Unicode,
         arranged_turn: "",
         arranged_steps: 0,
+        arranged_questions: 0,
     }
 }
 
@@ -383,7 +387,7 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
         if e.decor.updates > 0 { update_rows(mut out, e, width, wm) }
         // The row that only counts updates shows nothing of its own.
         let counted = e.decor.updates > 0 && e.msg.item_type == "commentary"
-        if !empty && !counted {
+        if !empty && !counted && !e.decor.on_card {
             if e.msg.author is .User {
                 let st = if e.pending && !e.accepted { St { ink: .Dim } } else { St {} }
                 wrap(mut out, Flow.of(clean(text), st), std.num.min<u64>(width, PROSE_COLS + 2), wm, [deco("  ", St {})], [deco("  ", St {})])
@@ -403,9 +407,9 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
         if out.len() > lead + 1 { out.push(blank()) }
         steps_rows(mut out, e, width, wm)
     }
-    // A question of an agent in a channel is on its card; the message only leaves a trace of it.
+    // While the card of a question is there, the message only leaves a trace of it.
     let extra = clean_line(e.msg.extra)
-    if voices.channel && extra == "question" { extra = if empty { "asked a question" } else { "" } }
+    if extra == "question" { extra = if empty || e.decor.on_card { "asked a question" } else { "" } }
     if !extra.is_empty() {
         wrap(mut out, Flow.of("[$extra]", St { ink: .Dim }), width, wm, [deco("  ", St {})], [deco("  ", St {})])
     }
@@ -600,6 +604,17 @@ priv fn Chat.arrange(mut c: Chat) {
         next[at].running = true
         next[at].steps_open = c.opened.contains("steps:${c.turn_id}")
     }
+    // The last questions of the conversation are the ones on cards.
+    let waiting = c.questions()
+    c.arranged_questions = waiting
+    let q = n
+    while q > 0 && waiting > 0 {
+        q -= 1
+        if c.entries[q].msg.extra == "question" {
+            next[q].on_card = true
+            waiting -= 1
+        }
+    }
     c.arranged_turn = c.turn_id.clone()
     c.arranged_steps = c.steps_mark()
 
@@ -626,6 +641,15 @@ priv fn Chat.arrange(mut c: Chat) {
     }
 }
 
+/// How many questions of this conversation wait for an answer.
+priv fn Chat.questions(c: Chat) -> u64 {
+    let n: u64 = 0
+    for a in c.cards.asks {
+        if !a.is_permit { n += 1 }
+    }
+    n
+}
+
 priv fn Chat.steps_mark(c: Chat) -> u64 {
     let mark = c.steps.len()
     for s in c.steps { mark = mark * 31 + s.detail.len() * 7 + s.error.len() }
@@ -643,7 +667,7 @@ priv fn Chat.refresh(mut c: Chat) {
 /// and the steps of the running turn.
 pub fn Chat.prepare(mut c: Chat, width: u64, wm: ui.tokens.WidthMethod, move voices: Voices, today: i64, zone_s: i64) {
     let looks = voices.name != c.voices.name || !same_texts(voices.members, c.voices.members) || zone_s != c.zone_s || width != c.width || wm != c.wm
-    let turn = c.arranged_turn != c.turn_id || c.arranged_steps != c.steps_mark()
+    let turn = c.arranged_turn != c.turn_id || c.arranged_steps != c.steps_mark() || c.arranged_questions != c.questions()
     if !looks && !turn && today == c.today { return }
     let held = c.hold()
     if looks {
@@ -762,6 +786,8 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
     }
 
     let seen: Map<str, bool> = Map.new()
+    // Read before it was known who the user is there: signed as if someone else wrote them.
+    let unsure: Map<str, bool> = Map.new()
     let entries: Vec<Entry> = []
     let tail: Vec<Entry> = []
     let waiting: Vec<Entry> = []
@@ -771,6 +797,7 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
             waiting.push(move e)
         } else {
             seen.insert(e.msg.id.clone(), true)
+            if e.msg.author is .User && !e.msg.sender_id.is_empty() { unsure.insert(e.msg.id.clone(), true) }
             if n < keep { entries.push(move e) } else { tail.push(move e) }
         }
         n += 1
@@ -781,12 +808,10 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
     let at: u64 = 0
     for m in move messages {
         if m.text.contains("@[") { m.text = plain_mentions(m.text) }
-        if !seen.contains(m.id) {
-            added = true
-            // Only the user's own messages can be the ones sent from here.
-            if m.author is .User && m.sender_id.is_empty() {
-                arrived.push(Wanted { id: m.id.clone(), text: comparable(m.text), sequence: m.sequence })
-            }
+        if !seen.contains(m.id) { added = true }
+        // Only the user's own messages can be the ones sent from here.
+        if m.author is .User && m.sender_id.is_empty() && (!seen.contains(m.id) || unsure.contains(m.id)) {
+            arrived.push(Wanted { id: m.id.clone(), text: comparable(m.text), sequence: m.sequence })
         }
         let e = entry_of(move m)
         // An unchanged message keeps its formatted lines. Both lists are in the same order.

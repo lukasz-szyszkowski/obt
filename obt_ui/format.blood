@@ -76,6 +76,41 @@ pub fn Line.plain(l: Line) -> str {
     out
 }
 
+/// `text` with "[name](address)" as "name".
+priv fn without_addresses(text: str) -> str {
+    let parts = text.split("](")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = parts[i].find(")") ?? parts[i].len()
+        let open = out.rfind("[") ?? out.len()
+        if end == parts[i].len() || open == out.len() {
+            out.push("](")
+            out.push(parts[i])
+        } else {
+            out = "${out[0..open]}${out[open + 1..]}${parts[i][end + 1..]}"
+        }
+    }
+    out
+}
+
+/// The first line of a message as plain text, without the signs of its formatting.
+pub fn plain_preview(text: str, wm: ui.tokens.WidthMethod) -> str {
+    for l in text.lines() {
+        if l.trim().is_empty() || l.trim().starts_with("```") { continue }
+        let rows: Vec<Line> = []
+        markdown(mut rows, without_addresses(l), 4000, 4000, wm)
+        for r in rows {
+            let out = ""
+            for s in r.spans {
+                if !s.deco { out.push(s.text) }
+            }
+            let said = clean_line(out).trim().clone()
+            if !said.is_empty() { return said }
+        }
+    }
+    ""
+}
+
 pub fn Line.cols(l: Line, wm: ui.tokens.WidthMethod) -> u64 {
     let n: u64 = 0
     for s in l.spans { n += ui.tokens.str_width_with(s.text, wm) }

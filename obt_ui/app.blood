@@ -2,6 +2,9 @@ namespace obt_ui
 
 // UI state and its reaction to network events. No network or files here.
 
+// The host cuts a waiting message at 500 characters; a shorter one is there in full.
+const QUEUED_CUT: u64 = 400
+
 @derive(Copy, Eq)
 pub enum Screen { Start, Email, Code, Servers, Chats, Dead }
 
@@ -601,7 +604,7 @@ priv fn clean_channel(c: obt_model.Channel) -> obt_model.Channel {
     out.name = clean_line(c.name)
     out.title = clean_line(c.title)
     out.preview_author = clean_line(c.preview_author)
-    out.preview = clean_line(c.preview)
+    out.preview = plain_preview(c.preview, .Unicode)
     out
 }
 
@@ -735,7 +738,7 @@ priv fn App.agents_listed(mut app: App, move list: Vec<obt_model.Agent>) {
             name: clean_line(a.name),
             title: clean_line(a.title),
             model: clean_line(a.model),
-            preview: clean_line(a.preview),
+            preview: plain_preview(a.preview, app.wm),
             updated_at: a.updated_at.clone(),
             busy: a.busy,
             unread: a.unread,
@@ -862,6 +865,13 @@ priv fn App.turn_completed(mut app: App, chat: obt_model.ChatRef, status: str) {
     }
 }
 
+/// Whether the host's text of a waiting message is the one sent from here. The host cuts long ones.
+priv fn same_waiting(sent: str, listed: str) -> bool {
+    if sent == listed { return true }
+    let start = if listed.ends_with("…") { listed[0..listed.len() - "…".len()].clone() } else { listed.clone() }
+    start.len() >= QUEUED_CUT && sent.starts_with(start)
+}
+
 priv fn App.queued(mut app: App, chat: obt_model.ChatRef, move items: Vec<obt_model.QueueItem>) {
     let c = app.chat_at(chat)
     let fresh: Vec<str> = []
@@ -880,7 +890,7 @@ priv fn App.queued(mut app: App, chat: obt_model.ChatRef, move items: Vec<obt_mo
     // A message waiting in the queue is no longer part of the conversation.
     for text in fresh {
         for i in 0..app.chats[c].entries.len() {
-            if app.chats[c].entries[i].pending && app.chats[c].entries[i].msg.text.trim() == text {
+            if app.chats[c].entries[i].pending && same_waiting(app.chats[c].entries[i].msg.text.trim(), text) {
                 let id = app.chats[c].entries[i].msg.id.clone()
                 let _ = app.chats[c].drop_pending(id, app.view_w, app.view_h.to_i64())
                 break

@@ -1,0 +1,224 @@
+namespace obt_ui
+
+// Mistakes found when the program was used with a real host, one test each.
+
+/// Another person's message, as the network layer passes it on.
+priv fn msg_by(id: str, name: str, text: str) -> obt_model.Message {
+    let m = msg(id, .User, text)
+    m.sender_id = "m-$name"
+    m.sender = name.clone()
+    m
+}
+
+priv fn times(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+test "a sent message is there once, also when the account was not known at first" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    type_text(mut app, "Build it please")
+    press(mut app, terminal.KEY_ENTER)
+    // The host names the writer of every message; this page came before the account was known.
+    let early = msg_by("h1", "user@example.com", "Build it please")
+    app.apply(page("a1", [early], "", false))
+    app.apply(page("a1", [msg("h1", .User, "Build it please"), msg_by("h2", "Ann", "Wait for me")], "", false))
+    let s = draw(mut t, mut app)
+    assert times(s, "Build it please") == 1 && s.contains("You") && s.contains("Ann") && !s.contains("example.com")
+}
+
+test "the arrow brings back only own messages, also in the chat of an agent" {
+    let app = online()
+    app.apply(page("a1", [msg("m1", .User, "mine"), msg_by("m2", "Ann", "theirs")], "", false))
+    press(mut app, terminal.KEY_UP)
+    let c = app.chat_index(on("a1")) ?? 99
+    assert app.chats[c].draft.text() == "mine"
+}
+
+test "a long message in the queue is not also shown as sent" {
+    let app = online()
+    let long = ""
+    for i in 0..90 { long.push("word $i ") }
+    app.chats[app.chat_index(on("a1")) ?? 99].draft.set_text(long.clone())
+    press(mut app, terminal.KEY_ENTER)
+    let c = app.chat_index(on("a1")) ?? 99
+    assert app.chats[c].entries.len() == 1
+    app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "q1", text: long[0..500].clone(), status: "queued", error: "" }]))
+    assert app.chats[c].entries.len() == 0 && app.chats[c].queue.len() == 1
+
+    // A short beginning says nothing.
+    type_text(mut app, "word 0 and more")
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "q2", text: "word", status: "queued", error: "" }]))
+    assert app.chats[c].entries.len() == 1
+}
+
+priv fn held_thread(id: str, hold: str) -> obt_model.Thread {
+    let t = tree_thread_of(id, "Audit $id", .Queued, 0)
+    t.hold = hold.clone()
+    t
+}
+
+test "a thread that waits for its turn says why, in the list and in the conversation" {
+    // The list of a narrow window lies over the conversation and has room for details.
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(.Supports(tree_features()))
+    app.apply(.Threads(on("a1"), [tree_thread_of("r1", "One", .Running, 0), tree_thread_of("r2", "Two", .Running, 0), held_thread("deps", "task-limit"), held_thread("later", "usage-limit")]))
+    app.switch_to(tree_side("a1", "deps"))
+    assert draw(mut t, mut app).contains("Waiting: 2 threads already running")
+    let _ = app.focus_list()
+    let row = screen_line(draw(mut t, mut app), "⋮ Audit deps")
+    assert row.contains("Waiting: 2 threads already running")
+    app.switch_to(tree_side("a1", "later"))
+    assert draw(mut t, mut app).contains("Waiting: usage limit reached")
+    // Working again there is nothing to explain.
+    app.apply(.Threads(on("a1"), [tree_thread_of("later", "Audit later", .Running, 0)]))
+    assert !draw(mut t, mut app).contains("Waiting: ")
+}
+
+test "unread threads nobody listed are news only when the agent was active lately, and are then listed" {
+    let app = online()
+    app.set_wall(tree_wall())
+    app.apply(.Supports(tree_features()))
+    let old = tree_agent("a2", "Release Bot", 0, TREE_OLD, "")
+    old.thread_unread = 4
+    let lately = tree_agent("a3", "Chronicler", 0, TREE_RECENT, "")
+    lately.thread_unread = 2
+    app.apply(.Agents([agent("a1", "Tester"), old, lately]))
+    let _ = app.take_commands()
+    let t = tui.TestApp.new<u8>(100, 30)
+    let s = draw(mut t, mut app)
+    assert screen_line(s, "Release Bot").contains("·") && !screen_line(s, "Release Bot").contains("4")
+    assert screen_line(s, "Chronicler").contains("2")
+    let asked = sent_commands(mut app)
+    assert has(asked, "threads a2") && has(asked, "threads a3")
+    // The list says how old they are; what it leaves out is in the archive.
+    let stale = tree_thread_of("t1", "Old one", .Idle, 1)
+    stale.updated_at = TREE_OLD
+    app.apply(.Threads(on("a3"), [stale]))
+    let row = screen_line(draw(mut t, mut app), "Chronicler")
+    assert row.contains("·") && !row.contains("2")
+    assert !has(sent_commands(mut app), "threads a")
+}
+
+test "a question that waits is on its card only, and leaves its text once answered" {
+    for size in [Size { cols: 80, rows: 24 }, Size { cols: 160, rows: 50 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = online()
+        let q = msg("m2", .Assistant, "Which month do you mean?")
+        q.extra = "question"
+        app.apply(page("a1", [msg("m1", .User, "Check the invoices"), q], "", false))
+        app.apply(asked("a1", [question("q1", "Which month do you mean?", false, false, [choice("March", ""), choice("April", "")])]))
+        let s = draw(mut t, mut app)
+        assert times(s, "Which month do you mean?") == 1 && s.contains("asked a question") && !s.contains("[question]")
+        app.apply(.InputResolved(on("a1"), "\"r1\""))
+        s = draw(mut t, mut app)
+        assert times(s, "Which month do you mean?") == 1 && !s.contains("question]")
+    }
+}
+
+test "the mark of the server says what waits: a question or an approval" {
+    let t = tui.TestApp.new<u8>(160, 50)
+    let app = two_servers()
+    app.apply(asked("a2", [question("q1", "Which one?", false, false, [])]))
+    assert screen_line(draw(mut t, mut app), "● home").contains("?1")
+    app.apply(request("a1", "9", "ls"))
+    assert screen_line(draw(mut t, mut app), "● home").contains("!2")
+}
+
+test "a server shows no count it does not know" {
+    let t = tui.TestApp.new<u8>(160, 50)
+    let app = two_servers()
+    app.apply(.Servers([server("s1", "home", .Online), server("s2", "office", .Online)]))
+    for view in 0..2 {
+        let s = draw(mut t, mut app)
+        assert !screen_line(s, "office").contains("0") && !screen_line(s, "home").contains("0")
+        if view == 0 { let _ = app.perform(.Palette(.Servers)) }
+    }
+    // The servers' last known number is not repeated for the one on screen: its list is there.
+    app.servers[0].unread = 7
+    app.panel = .None
+    let row = screen_line(draw(mut t, mut app), "● home")
+    assert !row.contains("7")
+}
+
+test "previews in the list carry no markdown" {
+    // The list of a narrow window lies over the conversation and has room for details.
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(.Supports(tree_features()))
+    let a = agent("a2", "Release Bot")
+    a.preview = "**Done.** See `notes.md` and [the plan](https://example.com/x)"
+    app.apply(.Agents([agent("a1", "Tester"), a]))
+    let ch = tree_channel("c1", "Launch")
+    ch.preview = "## Results 2 * 3 = 6"
+    app.apply(.Channels([ch]))
+    app.apply(.Threads(on("a1"), [tree_thread_of("t1", "Side", .Idle, 0)]))
+    app.apply(.PageLoaded(obt_model.Page { chat: tree_side("a1", "t1"), active_turn_id: "", revision: 1, messages: [msg("m", .Assistant, "- **All** good")], older_cursor: "", older: false, turn_age_ms: 0 }))
+    let _ = app.focus_list()
+    let s = draw(mut t, mut app)
+    assert s.contains("Done. See notes.md and the plan") && s.contains("Results 2 * 3 = 6") && s.contains("All good")
+    assert !s.contains("**") && !s.contains("##") && !s.contains("https")
+}
+
+test "the menu of the right button opens at the pointer and stays inside the window" {
+    for size in sizes() {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = tree_demo()
+        let _ = app.focus_list()
+        let _ = draw(mut t, mut app)
+        for step in 0..4u32 {
+            // Down the list, the last one close to the lower edge.
+            let y = 4 + step * (size.rows.to_u32() - 7) / 3
+            let before = draw(mut t, mut app)
+            for kind in [terminal.MOUSE_PRESS, terminal.MOUSE_RELEASE] {
+                let _ = app.on_event(terminal.Event.Mouse { kind, button: 2, col: 8, row: y, mods: 0 }, b"")
+            }
+            if app.panel != .Menu { continue }
+            let s = draw(mut t, mut app)
+            assert whole(s, size.cols.to_u64())
+            let at = spot(s, "Esc close")
+            let top: u32 = 999
+            let row: u32 = 0
+            for l in s.lines() {
+                let parts = l.split("╭")
+                let col: u64 = 0
+                for i in 0..parts.len() - 1 {
+                    col += ui.tokens.str_width_with(parts[i], .Unicode)
+                    if col == 8 && row <= at.1 { top = row }
+                    col += 1
+                }
+                row += 1
+            }
+            // It starts at the pointer unless it would not fit below.
+            assert top <= y && (top == y || at.1 + 3 >= size.rows.to_u32())
+            press(mut app, terminal.KEY_ESCAPE)
+            assert before.len() > 0
+        }
+        // From the keyboard there is no pointer to follow.
+        let _ = app.open_menu(.Chat(on("release")))
+        let s = draw(mut t, mut app)
+        assert whole(s, size.cols.to_u64()) && s.contains("Esc close")
+    }
+}
+
+test "threads of one name are told apart by age, or by a number when the age is the same" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.set_wall(tree_wall())
+    app.apply(.Supports(tree_features()))
+    let old = tree_thread_of("t2", "Fix deploy", .Idle, 0)
+    old.updated_at = TREE_OLD
+    app.apply(.Threads(on("a1"), [tree_thread_of("t1", "Fix deploy", .Idle, 0), old, tree_thread_of("t3", "Other", .Idle, 0)]))
+    let s = draw(mut t, mut app)
+    assert s.contains("Fix deploy (1h)") && s.contains("Fix deploy (7d)") && !s.contains("Other (")
+    app.apply(.Threads(on("a1"), [tree_thread_of("t9", "Fix deploy", .Idle, 0), tree_thread_of("t1", "Fix deploy", .Idle, 0)]))
+    s = draw(mut t, mut app)
+    assert s.contains("Fix deploy (#1)") && s.contains("Fix deploy (#2)")
+    // The number belongs to the thread, whatever the order.
+    assert row_of(s, "(#2)") < row_of(s, "(#1)")
+    app.apply(.Threads(on("a1"), [tree_thread_of("t1", "Fix deploy with a very long name indeed", .Idle, 0), tree_thread_of("t2", "Fix deploy with a very long name indeed", .Idle, 0)]))
+    s = draw(mut t, mut app)
+    assert s.contains("(#1)") && s.contains("(#2)")
+}

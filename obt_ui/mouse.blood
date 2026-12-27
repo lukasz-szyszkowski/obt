@@ -102,6 +102,11 @@ pub fn Mouse.new() -> Mouse {
     Mouse { on: true, reporting: true, regions: [], targets: [], pointer: .None, hover: .None, press: .None, focus_ms: .None, clicks: 0, click_col: 0, click_row: 0, click_ms: 0 }
 }
 
+/// The cell the pointer was last seen in.
+pub fn Mouse.at(m: Mouse) -> Option<(u64, u64)> {
+    m.pointer
+}
+
 /// Forgets the regions of the previous frame.
 pub fn Mouse.begin(mut m: Mouse) {
     m.regions.truncate(0)

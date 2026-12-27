@@ -51,6 +51,8 @@ pub struct ListRow {
     pub marks: Marks = Marks {}
     // Wall clock of the oldest request waiting here; 0 when there is none.
     pub since_ms: u64 = 0
+    // Tells a thread from others of the same name; "" for a name of its own.
+    pub tag: str = ""
     // Last message or step, for a wide list.
     pub detail: str = ""
 }
@@ -439,10 +441,11 @@ priv fn App.tree_with_threads(app: App, chat: obt_model.ChatRef, main: Marks, th
         unread += t.unread
         if t.unread > 0 && app.tree_fresh(t.updated_at) { fresh = true }
     }
-    // The host also counts threads that are not listed yet.
+    // The host also counts threads that are not listed. Until the list says how old they are, the
+    // agent's own time has to do; what a list leaves out is in the archive.
     if app.agent_index(chat.owner_id) is .Some(a) && chat.is_agent() && app.agents[a].thread_unread > unread {
         unread = app.agents[a].thread_unread
-        fresh = true
+        if !app.threads.contains(chat.owner_key()) && app.tree_fresh(app.agents[a].updated_at) { fresh = true }
     }
     m.unread += unread
     if fresh { m.fresh = true }
@@ -570,7 +573,7 @@ priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: 
     if !filtering && parked is .Some(left) {
         out.push(ListRow { kind: .Thread, label: "New thread", act: .OpenChat(left.clone()), depth: 1, detail: "draft, not sent" })
     }
-    for i in picked { out.push(app.tree_thread(chat, threads[i])) }
+    for i in picked { out.push(app.tree_thread(chat, threads[i], threads)) }
     if !open { return out }
 
     if hidden.len() > 0 {
@@ -610,7 +613,60 @@ priv fn App.tree_thread_order(app: App, chat: obt_model.ChatRef, threads: Vec<ob
     out
 }
 
-priv fn App.tree_thread(app: App, chat: obt_model.ChatRef, t: obt_model.Thread) -> ListRow {
+/// Why a thread of `owner` waits, from the host's word for it.
+pub fn App.hold_text(app: App, owner: obt_model.ChatRef, hold: str) -> str {
+    let running: u64 = 0
+    for t in app.tree_threads(owner) {
+        if t.state == .Running { running += 1 }
+    }
+    let why = match hold {
+        "task-limit" => if running == 0 {
+            "as many threads run as may"
+        } else if running == 1 {
+            "1 thread already running"
+        } else {
+            "$running threads already running"
+        },
+        "usage-limit" => "usage limit reached",
+        "server-busy" => "the server is busy",
+        "agent-busy" => "the agent is busy",
+        "agent-restarting" => "the agent is restarting",
+        "one-turn" => "the agent does one thing at a time",
+        "sign-in" => "the agent has to be signed in",
+        // A reason this version does not know.
+        _ => hold.replace("-", " "),
+    }
+    "Waiting: $why"
+}
+
+/// What tells `t` from other listed threads of the same name: its age, or a number where the ages
+/// are the same. The number follows the ids, so it does not change with the order of the list.
+priv fn App.thread_tag(app: App, t: obt_model.Thread, threads: Vec<obt_model.Thread>) -> str {
+    let age = app.thread_age(t)
+    let alike = false
+    let unclear = age.is_empty()
+    let number: u64 = 1
+    let ages: Vec<str> = [age.clone()]
+    for other in threads {
+        if other.id == t.id || other.title != t.title { continue }
+        alike = true
+        if other.id < t.id { number += 1 }
+        let its = app.thread_age(other)
+        if its.is_empty() || ages.contains(its) { unclear = true }
+        ages.push(move its)
+    }
+    if !alike { "" } else if unclear { "(#$number)" } else { "($age)" }
+}
+
+priv fn App.thread_age(app: App, t: obt_model.Thread) -> str {
+    if app.wall_ms == 0 || t.updated_at.is_empty() { return "" }
+    let at = std.time.parse_rfc3339(t.updated_at) catch { std.Malformed { .. } => return "" }
+    let ms = at.ns / 1_000_000
+    if ms <= 0 { return "" }
+    age_text(app.wall_ms.saturating_sub(ms.to_u64()))
+}
+
+priv fn App.tree_thread(app: App, chat: obt_model.ChatRef, t: obt_model.Thread, threads: Vec<obt_model.Thread>) -> ListRow {
     let ref = obt_model.ChatRef { kind: chat.kind, owner_id: chat.owner_id.clone(), thread_id: t.id.clone() }
     let (marks, since_ms) = app.tree_asks(ref, t.host_thread_id)
     marks.working = t.state == .Running
@@ -625,9 +681,10 @@ priv fn App.tree_thread(app: App, chat: obt_model.ChatRef, t: obt_model.Thread) 
         detail = "needs your answer"
     } else if marks.working {
         detail = app.tree_step(ref)
+    } else if marks.queued && !t.hold.is_empty() {
+        detail = app.hold_text(chat, t.hold)
     } else if app.chat_index(ref) is .Some(i) && app.chats[i].entries.len() > 0 {
-        let lines = app.chats[i].entries[app.chats[i].entries.len() - 1].msg.text.trim().split("\n")
-        detail = clean_line(lines[0])
+        detail = plain_preview(app.chats[i].entries[app.chats[i].entries.len() - 1].msg.text, app.wm)
     }
     ListRow {
         kind: .Thread,
@@ -638,6 +695,7 @@ priv fn App.tree_thread(app: App, chat: obt_model.ChatRef, t: obt_model.Thread) 
         current: app.current == ref,
         marks,
         since_ms,
+        tag: app.thread_tag(t, threads),
         detail,
     }
 }

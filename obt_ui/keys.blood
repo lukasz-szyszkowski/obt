@@ -591,8 +591,8 @@ priv fn App.history(mut app: App, c: u64, older: bool) -> bool {
     let i = app.chats[c].entries.len()
     while i > 0 {
         i -= 1
-        // In a channel other people write too; theirs carry an id.
-        let mine = app.chats[c].chat.is_agent() || app.chats[c].entries[i].msg.sender_id.is_empty()
+        // Other people write here too; theirs carry an id.
+        let mine = app.chats[c].entries[i].msg.sender_id.is_empty()
         if mine && app.chats[c].entries[i].msg.author is .User && !app.chats[c].entries[i].msg.text.is_empty() {
             sent.push(plain_mentions(clean(app.chats[c].entries[i].msg.text)))
         }

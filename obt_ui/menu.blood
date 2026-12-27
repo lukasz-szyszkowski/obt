@@ -54,12 +54,14 @@ pub struct Menu {
     renaming: bool
     // Opened on a row that waits for the user.
     only_open: bool
+    // The cell of the pointer that opened it; .None for a menu opened from the keyboard.
+    at: Option<(u64, u64)>
     changes: Vec<Change>
     undo: Option<Undoable>
 }
 
 pub fn Menu.new() -> Menu {
-    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, changes: [], undo: .None }
+    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, at: .None, changes: [], undo: .None }
 }
 
 struct MenuRow {
@@ -85,6 +87,7 @@ pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
     app.menu.target = .Some(target.clone())
     app.menu.view = .Actions
     app.menu.only_open = waiting
+    app.menu.at = .None
     app.menu.pick = 0
     if app.menu_rows().len() == 0 { return .Redraw }
     app.back = back
@@ -94,6 +97,12 @@ pub fn App.open_menu(mut app: App, target: MenuTarget) -> tui.Action {
 
 /// The right button: the menu of what the left one would open there.
 pub fn App.context_menu(mut app: App, act: Act) -> tui.Action {
+    let action = app.context_target(act)
+    if app.panel == .Menu { app.menu.at = app.mouse.at() }
+    action
+}
+
+priv fn App.context_target(mut app: App, act: Act) -> tui.Action {
     match act {
         .OpenChat(chat) => app.open_menu(.Chat(chat.clone())),
         // "Pinned" and "No folder" are headings, not folders of the host.
@@ -852,6 +861,14 @@ pub fn App.menu_draw(app: App, mut screen: Vec<Line>) {
         .Name => " Shared with everyone here · Esc",
     }
     let rows = app.window(title, [body, [app.one(foot, dim(), inner)]], width, 0, marked)
+    if app.menu.view == .Actions && app.menu.at is .Some(cell) {
+        // At the pointer, pushed in from the edges of the window.
+        let (col, row) = cell
+        let x = std.num.min<u64>(col, cols - width)
+        let y = std.num.min<u64>(row, screen.len().saturating_sub(rows.len()))
+        put(mut screen, x, y, width, rows, app.wm)
+        return
+    }
     let left = app.layout.body_x
     let space = app.layout.body_w
     if width > space {

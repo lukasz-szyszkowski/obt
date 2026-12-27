@@ -180,8 +180,11 @@ priv fn App.list_first_visit(mut app: App, height: u64) {
 fn App.list_ask_threads(mut app: App, rows: Vec<ListRow>) {
     if !app.features.threads || app.link != .Online { return }
     for r in rows {
-        if r.kind != .Chat || !r.open { continue }
+        if r.kind != .Chat { continue }
         if r.act is .OpenChat(chat) {
+            // Besides what is open: unread threads whose age decides whether they are news.
+            let unread = chat.is_agent() && app.agent_index(chat.owner_id) is .Some(a) && app.agents[a].thread_unread > 0
+            if !r.open && !unread { continue }
             if !chat.is_agent() && !app.features.channel_threads { continue }
             let key = chat.owner_key()
             if app.threads.contains(key) || app.side.asked.contains(key) { continue }
@@ -229,9 +232,15 @@ priv fn App.list_servers(mut app: App, mut out: Vec<Line>, width: u64) {
         let l = line(if current { "▌" } else { " " }, St { ink: .Accent, bold: true })
         l.add("  ", St {})
         l.add(sign, St { ink })
+        let permit = for w in (if current { app.waiting() } else { app.servers[i].waiting.clone() }) {
+            if w.kind == .Approval { break true }
+        } else {
+            false
+        }
         let right = if asks > 0 {
-            line("!$asks", St { ink: .Warn, bold: true })
-        } else if app.servers[i].unread > 0 {
+            line("${if permit { "!" } else { "?" }}$asks", St { ink: .Warn, bold: true })
+        } else if app.servers[i].unread > 0 && !(current && app.listed) {
+            // As last seen; the server on screen has its own list below.
             line("${app.servers[i].unread}", St {})
         } else if app.servers[i].state == .Offline {
             line("offline", dim())
@@ -445,12 +454,14 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool) -> L
     let detail_at = 4 + column + 2
     let detail = wide && !r.detail.is_empty() && width > detail_at + tail + gap + 8
     if detail { room = std.num.min<u64>(room, 4 + column - used) }
+    let tagged = if r.tag.is_empty() { 0 } else { r.tag.len() + 1 }
     let name = match r.kind {
         .Chat | .Waiting | .Folder => app.name_fit(r.label, room),
-        _ => app.cut(r.label, room),
+        _ => app.cut(r.label, if room > tagged + 1 { room - tagged } else { 1 }),
     }
     if selected && name != r.label { app.side.cut = r.label.clone() }
     l.add(name, name_st)
+    if tagged > 0 { l.add(" ${r.tag}", dim()) }
     if detail {
         let at = l.cols(app.wm)
         if detail_at > at { l.add(spaces(detail_at - at), St {}) }
