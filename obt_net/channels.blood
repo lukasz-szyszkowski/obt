@@ -93,6 +93,9 @@ pub struct ChannelsState {
     thread_support: ThreadSupport
     member_id: str
     member_ask: MemberAsk
+    member_failures: u32
+    /// A page of an agent's chat was read before the account was known.
+    member_missed: bool
 
     // Channels and channel threads, and the last replies they came from.
     channels: Vec<obt_model.Channel>
@@ -157,6 +160,8 @@ pub fn ChannelsState.new() -> ChannelsState {
         thread_support: .Unknown,
         member_id: "",
         member_ask: .Unasked,
+        member_failures: 0u32,
+        member_missed: false,
         channels: [],
         channel_contexts: [],
         threads: [],
@@ -357,6 +362,7 @@ fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str)
             e.channels.page_body = ""
             e.channels.page_stale = true
         }
+        if !e.channels.member_id.is_empty() { e.member_known()? }
     } else if op == "send" {
         e.channel_sent(key)
     } else if op == "create" {
@@ -385,8 +391,9 @@ fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str)
 
 fn Engine.channels_failed(mut e: Engine, op: str, key: str, why: str) {
     if op == "me" {
-        // Asked again with the next list.
+        // Asked again with the next list or page.
         e.channels.member_ask = .Done
+        e.channels.member_failures += 1u32
     } else if op == "list" || op == "threads" {
         e.channel_list_failed(op, why)
     } else if op == "page" {
@@ -528,10 +535,7 @@ priv fn Engine.channel_look_up_asks(mut e: Engine) {
 }
 
 priv fn Engine.channel_fetch_list(mut e: Engine, now: u64) needs { std.sys.Clock } fails { LinkError } {
-    if e.channels.member_id.is_empty() && e.channels.member_ask != MemberAsk.Asking {
-        e.channels.member_ask = .Asking
-        e.request(Want.Channels { op: "me", key: "" }, Verb.Get, "/v1/me", "")?
-    }
+    e.ask_member()?
     e.channels.list_stale = false
     e.channels.list_sent_ms = .Some(now)
     e.channels.list_flights = 1

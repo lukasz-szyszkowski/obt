@@ -13,6 +13,10 @@ const REJECTED: str = r#"{"error":{"code":"unauthorized","message":"The session 
 const LIMITED: str = r#"{"error":{"code":"rate_limited","message":"slow down"}}"#
 const BROKEN: str = r#"{"error":{"code":"internal","message":"oops"}}"#
 const PORTAL: str = "<html>sign in to this network</html>"
+/// The member the test account is on the host. Hosts name a person without a name by the e-mail.
+const OWN_ACCOUNT: str = r#"{"id":"m-me","name":"user@example.com"}"#
+/// A page as hosts send it: every message of a person names its writer, the account's own too.
+const SIGNED_PAGE: str = r#"{"agentId":"a1","revision":3,"messages":[{"id":"own","author":"user","text":"mine","senderMember":{"id":"m-me","name":"user@example.com"}},{"id":"other","author":"user","text":"theirs","senderMember":{"id":"m-2","name":"Ann"}},{"id":"reply","author":"assistant","text":"ok"}]}"#
 const AGENTS_REPLY: str = r#"[{"id":"a1","name":"Alpha"},{"id":"a2","name":"Beta"}]"#
 
 /// What the host side holds, and what it has seen and answered.
@@ -126,8 +130,9 @@ priv fn reply_for(h: FakeHost, path: str) -> str {
     if h.answers.lookup(path) is .Some(body) { return body }
     if path.contains("/v1/compatibility") { return h.compatibility.clone() }
     if path.contains("/conversation-reads") { return "{}" }
+    if path == "/v1/me" { return OWN_ACCOUNT.clone() }
     if path.contains("&before=") {
-        return r#"{"agentId":"a1","revision":1,"messages":[{"id":"m0","author":"user","text":"earlier"}]}"#
+        return r#"{"agentId":"a1","revision":1,"messages":[{"id":"m0","author":"user","text":"earlier","senderMember":{"id":"m-me","name":"user@example.com"}}]}"#
     }
     if path.contains("/conversation-page") { return r#"{"agentId":"a1","revision":1,"messages":[]}"# }
     if path.contains("/queue") { return r#"{"deliveries":[]}"# }
@@ -1237,5 +1242,60 @@ test "leaving a channel for a thread stops reading the channel" {
         assert e.channels.open == obt_model.ChatRef.channel("c1")
         command(mut e, mut h, obt_model.Command.OpenChat(obt_model.ChatRef { owner_id: "a1", thread_id: "t1", ..main_chat("a1") }))?
         assert e.channels.open.owner_id.is_empty()
+    }
+}
+
+/// "id sender_id sender" of the messages of the last page.
+priv fn page_senders(h: FakeHost) -> str {
+    let out = "<no page>"
+    for event in h.raw {
+        if event is .PageLoaded(page) {
+            let lines: Vec<str> = []
+            for m in page.messages { lines.push("${m.id}:${m.sender_id}:${m.sender}") }
+            out = std.text.join(lines, " ")
+        }
+    }
+    out
+}
+
+test "own messages in an agent's chat carry no sender, those of other people do" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.answers.insert("/v1/agents/a1/conversation-page?limit=50", SIGNED_PAGE.clone())
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        assert page_senders(h) == "own:: other:m-2:Ann reply::"
+        command(mut e, mut h, obt_model.Command.LoadOlder(main_chat("a1"), "c"))?
+        assert h.raw[h.raw.len() - 1] is .PageLoaded(page) && page.older && page.messages[0].sender_id == "" && page.messages[0].sender == ""
+    }
+}
+
+test "a page that came before the member is known is read again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.answers.insert("/v1/agents/a1/conversation-page?limit=50",
+            SIGNED_PAGE.replace("user@example.com", "Me Myself"))
+        h.muted = "/v1/me"
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        assert page_senders(h) == "own:m-me:Me Myself other:m-2:Ann reply::"
+        for i in 0..h.requests.len() {
+            if h.requests[i] == "GET /v1/me" { respond(mut h, h.ids[i].clone(), OWN_ACCOUNT)? }
+        }
+        pump(mut e, mut h)?
+        assert page_senders(h) == "own:: other:m-2:Ann reply::"
+    }
+}
+
+test "the account's e-mail is never shown as a sender, and a failed member request is asked again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.answers.insert("/v1/agents/a1/conversation-page?limit=50", SIGNED_PAGE.clone())
+        h.refused.insert("/v1/me", 500)
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        assert page_senders(h) == "own:: other:m-2:Ann reply::"
+        assert count(h.requests, "GET /v1/me") >= 2 && count(h.requests, "GET /v1/me") <= 4
+        assert count_containing(h.events, "Failure") == 0
     }
 }

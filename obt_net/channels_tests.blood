@@ -464,7 +464,7 @@ test "a server without channels works as before" {
         rig_connect(mut r)?
         rig_event(mut r, channel_changed(r, "c1", 2))?
         rig_advance(mut r, 3000)?
-        assert count_containing(r.h.requests, "/v1/channel") == 0 && count(r.h.requests, "GET /v1/me") == 0
+        assert count_containing(r.h.requests, "/v1/channel") == 0 && sent_to(r, "GET /v1/me") == 1
         assert count_containing(r.h.events, "Failure") == 0 && count_containing(r.h.events, "Agents 2") >= 1
         rig_command(mut r, obt_model.Command.Send(channel_of("c1"), "hi", "client-1"))?
         rig_command(mut r, obt_model.Command.LoadThreads(channel_of("c1")))?

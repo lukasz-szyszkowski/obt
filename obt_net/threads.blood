@@ -511,7 +511,7 @@ fn Engine.threads_answer(mut e: Engine, op: str, key: str, body: str) needs { st
         "older" => {
             let (agent, task) = thread_key_parts(key)
             let conversation = utf8(json.field("conversation")?.raw()?)?
-            let page = decode_page(conversation, true, e.names(), std.time.wall_ns() / 1000000)?
+            let page = e.read_page(conversation, true)?
             page.chat = side_thread_chat(agent, task)
             page.older_cursor = if json.bool_or("hasOlder", false)? && page.messages.len() > 0 { page.messages[0].id.clone() } else { "" }
             e.emit(obt_model.Event.PageLoaded(move page))
@@ -994,7 +994,7 @@ fn Engine.thread_read_answered(mut e: Engine, key: str, body: str)
     // Another chat is on screen by now.
     if e.threads.open != chat { return }
     e.threads.loading = false
-    let page = decode_page(body, false, e.names(), std.time.wall_ns() / 1000000)?
+    let page = e.read_page(body, false)?
     page.chat = move chat
     e.show_side_page(move page)
     if e.threads.dirty { e.fetch_side_thread()? }
@@ -1009,7 +1009,7 @@ fn Engine.thread_snapshot(mut e: Engine, json: std.json.Cursor) needs { std.sys.
     let snapshot = json.field("snapshot")?
     let agent = agent_id_of(snapshot)?
     if !e.thread_on_screen(agent, task) { return }
-    let page = decode_page(utf8(snapshot.raw()?)?, false, e.names(), std.time.wall_ns() / 1000000)?
+    let page = e.read_page(utf8(snapshot.raw()?)?, false)?
     page.chat = e.threads.open.clone()
     e.show_side_page(move page)
 }

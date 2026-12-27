@@ -36,7 +36,7 @@ priv fn threads_changed_event(tasks: Vec<str>) -> str {
 
 priv fn thread_snapshot_json(revision: u64, turn: str, message: str, text: str) -> str {
     let active = if turn.is_empty() { "null" } else { "\"$turn\"" }
-    "{\"agentId\":\"a1\",\"threadId\":\"th-k1\",\"activeTurnId\":$active,\"revision\":$revision,\"messages\":[{\"id\":\"$message\",\"author\":\"user\",\"text\":\"$text\"}]}"
+    "{\"agentId\":\"a1\",\"threadId\":\"th-k1\",\"activeTurnId\":$active,\"revision\":$revision,\"messages\":[{\"id\":\"$message\",\"author\":\"user\",\"text\":\"$text\",\"senderMember\":{\"id\":\"m-me\",\"name\":\"user@example.com\"}}]}"
 }
 
 priv fn thread_delta_event(task: str, revision: u64) -> str {
@@ -583,5 +583,17 @@ test "a host without threads is asked nothing about them" {
         assert count_containing(h.requests, "agent-task") == 0 && count_containing(h.requests, "agent-thread") == 0
         assert count_containing(h.events, "Threads") == 0 && count_containing(h.events, "TurnStarted") == 0
         assert count(h.events, "SendFailed c1") == 1 && e.threads_due() == NEVER
+    }
+}
+
+test "own messages in a side thread carry no sender" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        assert page_senders(h) == "m5::"
+        host_event(mut e, mut h, "{\"type\":\"agent-task-conversation\",\"taskId\":\"k1\",\"snapshot\":${thread_snapshot_json(6, "", "m6", "again")}}")?
+        assert page_senders(h) == "m6::"
     }
 }

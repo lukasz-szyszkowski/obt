@@ -7,6 +7,8 @@ const PHASE_MS: u64 = 30000
 const REQUEST_MS: u64 = 60000
 const SEND_GIVE_UP_MS: u64 = 120000
 const AGENTS_DEBOUNCE_MS: u64 = 300
+/// Failed requests for the own member id before pages stop asking for it.
+const MEMBER_ASKS_MAX: u32 = 3u32
 const PAGE_SIZE: str = "50"
 const STEP_LIMIT: u64 = 200
 const NEVER: u64 = 9223372036854775807
@@ -654,6 +656,43 @@ fn Engine.names(e: Engine) -> Map<str, str> {
     out
 }
 
+/// Asks who this account is on the host, unless that is known or asked already.
+fn Engine.ask_member(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if !e.channels.member_id.is_empty() || e.channels.member_ask == MemberAsk.Asking { return }
+    e.channels.member_ask = .Asking
+    e.request(Want.Channels { op: "me", key: "" }, Verb.Get, "/v1/me", "")?
+}
+
+/// The account is known now: a page read without it shows own messages as someone else's.
+fn Engine.member_known(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if !std.mem.replace(mut e.channels.member_missed, false) { return }
+    e.fetch_latest()?
+    e.fetch_side_thread()?
+}
+
+/// A page of an agent's chat. Own messages carry no sender, like those of a channel.
+fn Engine.read_page(mut e: Engine, body: str, older: bool) -> obt_model.Page
+    needs { std.sys.Clock } fails { std.json.Bad, LinkError } {
+    let page = decode_page(body, older, e.names(), std.time.wall_ns() / 1000000)?
+    let own = e.channels.member_id.clone()
+    let email = if e.account is .Some(a) { a.email.lower() } else { "" }
+    let unsure = false
+    for m in mut page.messages {
+        if m.author != obt_model.Author.User || m.sender_id.is_empty() { continue }
+        if own.is_empty() { unsure = true }
+        // Hosts name a person without a name by the e-mail.
+        if m.sender_id == own || (!email.is_empty() && m.sender.lower() == email) {
+            m.sender_id = ""
+            m.sender = ""
+        }
+    }
+    if unsure {
+        e.channels.member_missed = true
+        if e.channels.member_failures < MEMBER_ASKS_MAX { e.ask_member()? }
+    }
+    page
+}
+
 fn Engine.emit_agents(mut e: Engine) {
     if !e.have_agents { return }
     let out: Vec<obt_model.Agent> = []
@@ -813,7 +852,7 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
             e.emit_agents()
         },
         .Page { agent_id, older } => {
-            let page = decode_page(body, older, e.names(), std.time.wall_ns() / 1000000)?
+            let page = e.read_page(body, older)?
             let turn = page.active_turn_id.clone()
             if !older && e.page_loading == agent_id {
                 e.page_loading = ""
@@ -888,6 +927,9 @@ fn Engine.compatible(mut e: Engine, body: str)
     features = e.layout_features(body, features)
     e.features = features
     e.emit(obt_model.Event.Supports(features))
+    // First, so that the pages that follow can tell own messages from other people's.
+    e.channels.member_failures = 0u32
+    e.ask_member()?
     e.refresh_all()?
     e.threads_online()?
     e.channels_online()?
