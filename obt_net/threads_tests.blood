@@ -597,3 +597,32 @@ test "own messages in a side thread carry no sender" {
         assert page_senders(h) == "m6::"
     }
 }
+
+test "unread counts that could not be read are asked for again" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":2}]}]}"#)
+        h.refused.insert(THREAD_UNREAD.clone(), 500)
+        let e = connected(mut h)?
+        let _ = h.refused.remove(THREAD_UNREAD)
+        pass(mut e, mut h, 10000)?
+        assert last_thread_unread(h) == 2
+
+        open_thread_list(mut e, mut h)?
+        h.refused.insert(THREAD_READS.clone(), 500)
+        host_event(mut e, mut h, r#"{"type":"agent-thread-reads-changed","agentId":"a1"}"#)?
+        pass(mut e, mut h, 1000)?
+        assert last_thread_unread(h) == 2
+        forget_seen(mut h)
+        // While it keeps failing it is asked rarely.
+        pass(mut e, mut h, 60000)?
+        assert thread_requests(h, THREAD_READS) >= 2 && thread_requests(h, THREAD_READS) <= 5
+        let _ = h.refused.remove(THREAD_READS)
+        pass(mut e, mut h, 70000)?
+        assert last_thread_unread(h) == 0
+        // Once it was read there is nothing to repeat.
+        forget_seen(mut h)
+        pass(mut e, mut h, 70000)?
+        assert thread_requests(h, THREAD_READS) == 0
+    }
+}

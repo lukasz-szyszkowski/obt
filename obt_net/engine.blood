@@ -769,12 +769,12 @@ fn Engine.drop_outgoing(mut e: Engine, client_id: str) {
     e.outbox = kept
 }
 
-fn Engine.request_failed(mut e: Engine, id: str, why: str) {
+fn Engine.request_failed(mut e: Engine, id: str, why: str) needs { std.sys.Clock } {
     let .Some(want) = e.take_pending(id) else { return }
     e.want_failed(want, why)
 }
 
-fn Engine.want_failed(mut e: Engine, want: Want, why: str) {
+fn Engine.want_failed(mut e: Engine, want: Want, why: str) needs { std.sys.Clock } {
     match want {
         .Send { client_id } => {
             e.drop_outgoing(client_id)
@@ -822,6 +822,10 @@ fn Engine.response(mut e: Engine, id: str, status: u64, body: str)
         // Threads tell a refusal from a lost reply by the status.
         if want is .Threads { op, key } {
             e.threads_refused(op, key, status, error_text(status, body))
+            return
+        }
+        if want is .Channels { op, key } {
+            e.channels_refused(op, key, status, error_text(status, body))
             return
         }
         e.want_failed(want, error_text(status, body))
@@ -1369,7 +1373,7 @@ pub fn Engine.next_deadline(e: Engine) -> u64 {
     std.num.min<u64>(at, e.threads_expiry())
 }
 
-fn Engine.give_up(mut e: Engine, now: u64) {
+fn Engine.give_up(mut e: Engine, now: u64) needs { std.sys.Clock } {
     e.threads_expire(now)
     let expired: Vec<str> = []
     for i in 0..e.outbox.len() {

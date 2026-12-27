@@ -475,3 +475,38 @@ test "a server without channels works as before" {
         assert sent_to(r, "POST /v1/agents/a1/conversation/read") == 1
     }
 }
+
+test "a passing failure of the list of channel threads does not turn them off, a missing route does" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let r = rig_new()
+        r.refused.insert("POST /v1/channel-threads/list", 500)
+        rig_connect(mut r)?
+        assert !r.e.layout.features.channel_threads && count(r.h.events, "Failure not allowed here") == 1
+        // Asked again, more and more rarely, and reported once.
+        rig_advance(mut r, 14500)?
+        let asked = sent_to(r, "POST /v1/channel-threads/list")
+        assert asked >= 3 && asked <= 4 && count(r.h.events, "Failure not allowed here") == 1
+        let _ = r.refused.remove("POST /v1/channel-threads/list")
+        rig_advance(mut r, 20000)?
+        assert channels_seen(r).len() == 2
+        assert last_support(r)
+
+        for status in [400u64, 404] {
+            let old = rig_new()
+            old.refused.insert("POST /v1/channel-threads/list", status)
+            rig_connect(mut old)?
+            rig_advance(mut old, 30000)?
+            assert sent_to(old, "POST /v1/channel-threads/list") == 1 && count_containing(old.h.events, "Failure") == 0
+            assert !last_support(old)
+        }
+    }
+}
+
+/// Whether the host was last said to have channel threads.
+priv fn last_support(r: Rig) -> bool {
+    let out = false
+    for event in r.seen {
+        if event is .Supports(features) { out = features.channel_threads }
+    }
+    out
+}

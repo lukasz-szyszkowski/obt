@@ -36,6 +36,7 @@ pub enum Change {
     Started(Turn)
     Completed { turn: Turn, status: str }
     /// `shown` is the status line, `step` the line to add to the turn's list.
+    /// `step` has no text when the line is only a status.
     Progress { agent_id: str, turn_id: str, shown: str, step: obt_model.Step }
     /// The tool calls still running, sent when the client catches up.
     Steps { agent_id: str, thread_id: str, turn_id: str, steps: Vec<obt_model.Step> }
@@ -300,6 +301,15 @@ fn decode_steps(c: std.json.Cursor) -> Vec<obt_model.Step> fails { std.json.Bad,
     out
 }
 
+/// What the host says while no call runs. It is worth showing, but it is not a step of the turn.
+const REVIEWING: str = "Reviewing the latest tool result…"
+
+/// Whether a line of progress names a call, now or as failed, rather than the pause after one.
+fn names_step(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !text_or(c, "callId")?.is_empty() || !text_or(c, "error")?.is_empty() { return true }
+    text_or(c, "activity")? != "reviewing" && text_or(c, "detail")? != REVIEWING
+}
+
 /// With several calls open the host describes them together in `openCalls`.
 fn decode_progress(c: std.json.Cursor) -> Change fails { std.json.Bad } {
     let detail = text_or(c, "detail")?
@@ -314,7 +324,7 @@ fn decode_progress(c: std.json.Cursor) -> Change fails { std.json.Bad } {
         agent_id: agent_id_of(c)?,
         turn_id: text_or(c, "turnId")?,
         shown,
-        step: obt_model.Step { call_id: text_or(c, "callId")?, detail, error: text_or(c, "error")? },
+        step: obt_model.Step { call_id: text_or(c, "callId")?, detail: if names_step(c)? { detail } else { "" }, error: text_or(c, "error")? },
     }
 }
 

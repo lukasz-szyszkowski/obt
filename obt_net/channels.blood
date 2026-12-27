@@ -114,6 +114,7 @@ pub struct ChannelsState {
     list_flights: u64
     list_sent_ms: Option<u64>
     list_failures: u32
+    thread_failures: u32
     /// Channels whose threads the interface asked for, and what it was told last.
     threads_asked: Set<str>
     told_threads: Map<str, str>
@@ -178,6 +179,7 @@ pub fn ChannelsState.new() -> ChannelsState {
         list_flights: 0,
         list_sent_ms: .None,
         list_failures: 0u32,
+        thread_failures: 0u32,
         threads_asked: Set.new(),
         told_threads: Map.new(),
         archived_asked: [],
@@ -240,6 +242,7 @@ fn Engine.channels_online(mut e: Engine) needs { std.sys.Clock } fails { LinkErr
     if e.channels.supported {
         e.channels.list_stale = true
         e.channels.list_failures = 0u32
+        e.channels.thread_failures = 0u32
     } else {
         e.channels.thread_support = .No
         e.channel_tell_threads()
@@ -301,7 +304,7 @@ fn Engine.channels_due(e: Engine) -> u64 {
     if !e.channels.marking && e.channels.marks.len() > 0 { return 0 }
     let at = NEVER
     if e.channel_list_waits() {
-        at = std.num.min<u64>(at, channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channels.list_failures))
+        at = std.num.min<u64>(at, channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channel_lists_failed()))
     }
     if e.channel_read_waits() {
         at = std.num.min<u64>(at, channel_gate(e.channels.read_sent_ms, CHANNEL_READ_GAP_MS, e.channels.read_failures))
@@ -389,13 +392,21 @@ fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str)
     e.channel_pump(now_ms())?
 }
 
+/// No usable reply: the request timed out or was not answered properly.
 fn Engine.channels_failed(mut e: Engine, op: str, key: str, why: str) {
+    e.channels_refused(op, key, 0, why)
+}
+
+/// `status` is the host's HTTP status, 0 when there is none.
+fn Engine.channels_refused(mut e: Engine, op: str, key: str, status: u64, why: str) {
     if op == "me" {
         // Asked again with the next list or page.
         e.channels.member_ask = .Done
         e.channels.member_failures += 1u32
-    } else if op == "list" || op == "threads" {
-        e.channel_list_failed(op, why)
+    } else if op == "list" {
+        e.channel_list_failed(why)
+    } else if op == "threads" {
+        e.channel_threads_failed(status == 400 || status == 404, why)
     } else if op == "page" {
         e.channels.reading = ""
         e.channels.page_stale = true
@@ -509,7 +520,7 @@ priv fn Engine.channel_pump(mut e: Engine, now: u64) needs { std.sys.Clock } fai
     if e.channels.supported {
         e.channel_look_up_asks()
         if e.channel_list_waits()
-            && now >= channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channels.list_failures) {
+            && now >= channel_gate(e.channels.list_sent_ms, CHANNEL_LIST_GAP_MS, e.channel_lists_failed()) {
             e.channel_fetch_list(now)?
         }
         if e.channel_read_waits()
@@ -753,6 +764,7 @@ priv fn Engine.channel_threads_answer(mut e: Engine, after: str, body: str)
         return
     }
     if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
+    e.channels.thread_failures = 0u32
     e.channels.threads = std.mem.replace(mut e.channels.gathered, [])
     e.channels.thread_contexts = std.mem.replace(mut e.channels.gathered_contexts, [])
     e.channels.threads_body = std.mem.replace(mut e.channels.gathered_body, "")
@@ -767,18 +779,30 @@ priv fn Engine.channel_threads_answer(mut e: Engine, after: str, body: str)
     e.channel_answer_archived()
 }
 
-priv fn Engine.channel_list_failed(mut e: Engine, op: str, why: str) {
+priv fn Engine.channel_list_failed(mut e: Engine, why: str) {
     if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
-    if op == "threads" && e.channels.thread_support == ThreadSupport.Unknown {
-        // A host without channel threads refuses the route.
+    e.channels.list_stale = true
+    if e.channels.list_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
+    e.channels.list_failures += 1
+}
+
+/// `missing`: the host has no such route.
+priv fn Engine.channel_threads_failed(mut e: Engine, missing: bool, why: str) {
+    if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
+    if missing && e.channels.thread_support == ThreadSupport.Unknown {
         e.channels.thread_support = .No
         e.channel_tell_threads()
         e.channel_answer_archived()
         return
     }
     e.channels.list_stale = true
-    if e.channels.list_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
-    e.channels.list_failures += 1
+    if e.channels.thread_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
+    e.channels.thread_failures += 1
+}
+
+/// Failures of the worse of the two lists, which are read together.
+priv fn Engine.channel_lists_failed(e: Engine) -> u32 {
+    std.num.max<u32>(e.channels.list_failures, e.channels.thread_failures)
 }
 
 /// Tells the interface what changed in the lists.

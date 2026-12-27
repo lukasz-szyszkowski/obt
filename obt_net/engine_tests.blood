@@ -1299,3 +1299,19 @@ test "the account's e-mail is never shown as a sender, and a failed member reque
         assert count_containing(h.events, "Failure") == 0
     }
 }
+
+test "what the host says between two steps is a status, not a step" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        for i in 1..4u64 {
+            host_event(mut e, mut h, "{\"type\":\"turn-progress\",\"agentId\":\"a1\",\"turnId\":\"t1\",\"detail\":\"make $i\",\"running\":true,\"activity\":\"command\",\"callId\":\"c$i\"}")?
+            host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"Reviewing the latest tool result…","activity":"reviewing"}"#)?
+        }
+        assert last_steps(h) == "TurnSteps a1 make 1|make 2|make 3"
+        assert h.events[h.events.len() - 1] == "TurnProgress a1 Reviewing the latest tool result…"
+        // One that failed is worth a line.
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"make 4","activity":"reviewing","error":"exit 2"}"#)?
+        assert last_steps(h) == "TurnSteps a1 make 1|make 2|make 3|make 4"
+    }
+}
