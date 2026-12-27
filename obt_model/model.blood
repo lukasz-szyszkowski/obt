@@ -1,0 +1,175 @@
+namespace obt_model
+
+// Wspólny język warstwy sieciowej (obt_net) i interfejsu (obt_ui).
+// Sieć wysyła Event, interfejs wysyła Command. Żadna strona nie zna wnętrza drugiej.
+
+pub struct Server {
+    pub id: str
+    pub name: str
+    pub online: bool
+}
+
+pub struct Agent {
+    pub id: str
+    pub name: str
+    pub title: str
+    pub model: str
+    pub preview: str
+    pub updated_at: str
+    pub busy: bool
+    pub unread: u64
+}
+
+@derive(Copy, Eq)
+pub enum Author { User, Assistant, Agent, System }
+
+@derive(Copy, Eq)
+pub enum MessageStatus { Streaming, Completed, Failed, Interrupted }
+
+pub struct Message {
+    pub id: str
+    pub turn_id: str
+    pub author: Author
+    pub sender: str
+    pub text: str
+    pub created_at: str
+    pub status: MessageStatus
+    pub item_type: str
+    // Krótki opis tego, czego terminal nie pokaże: załącznik, blok UI, obraz. Pusty, gdy nic takiego nie ma.
+    pub extra: str
+}
+
+pub struct Page {
+    pub agent_id: str
+    pub active_turn_id: str
+    pub revision: u64
+    pub messages: Vec<Message>
+    // Pusty, gdy nie ma starszych wiadomości.
+    pub older_cursor: str
+    // true: strona starszych wiadomości do dołożenia na początku. false: zastępuje najnowszą część rozmowy.
+    pub older: bool
+}
+
+pub struct Delta {
+    pub agent_id: str
+    pub turn_id: str
+    pub message_id: str
+    pub text: str
+    pub created_at: str
+    pub revision: u64
+    pub item_type: str
+}
+
+pub struct Step {
+    pub call_id: str
+    pub detail: str
+    pub error: str
+}
+
+pub struct Choice {
+    pub label: str
+    pub description: str
+}
+
+pub struct Question {
+    pub id: str
+    pub header: str
+    pub text: str
+    pub detail: str
+    pub secret: bool
+    pub multi: bool
+    pub choices: Vec<Choice>
+}
+
+// request_id to surowy JSON (liczba albo napis w cudzysłowie). Odsyłamy go bez zmian.
+pub struct Prompt {
+    pub request_id: str
+    pub agent_id: str
+    pub questions: Vec<Question>
+}
+
+pub struct Approval {
+    pub request_id: str
+    pub agent_id: str
+    pub kind: str
+    pub command: str
+    pub cwd: str
+    pub reason: str
+    pub detail: str
+}
+
+pub struct Answer {
+    pub question_id: str
+    pub values: Vec<str>
+}
+
+pub struct QueueItem {
+    pub id: str
+    pub text: str
+    pub status: str
+    pub error: str
+}
+
+pub enum Event {
+    NeedEmail
+    CodeSent(str)
+    LoggedIn(str)
+    LoggedOut
+    Servers(Vec<Server>)
+    Connecting(str)
+    Online(str)
+    // Powód i liczba sekund do następnej próby.
+    Offline(str, u64)
+    Agents(Vec<Agent>)
+    PageLoaded(Page)
+    TextDelta(Delta)
+    TurnStarted(str, str)
+    // agent_id, opis kroku
+    TurnProgress(str, str)
+    // agent_id, kroki trwającej tury
+    TurnSteps(str, Vec<Step>)
+    // agent_id, status
+    TurnCompleted(str, str)
+    PromptAsked(Prompt)
+    ApprovalAsked(Approval)
+    // agent_id, request_id
+    InputResolved(str, str)
+    Queue(str, Vec<QueueItem>)
+    // client_id wiadomości, którą host przyjął
+    Sent(str)
+    // client_id, powód. Interfejs ma oddać tekst do pola.
+    SendFailed(str, str)
+    // Błąd do pokazania użytkownikowi.
+    Failure(str)
+    // Praca wymaga nowszego klienta albo nie może trwać dalej.
+    Fatal(str)
+}
+
+pub enum Command {
+    RequestCode(str)
+    VerifyCode(str, str)
+    Logout
+    SelectServer(str)
+    RefreshAgents
+    OpenAgent(str)
+    // agent_id, older_cursor
+    LoadOlder(str, str)
+    // agent_id, tekst, client_id
+    Send(str, str, str)
+    Interrupt(str)
+    // agent_id, id ostatniej widocznej wiadomości
+    MarkRead(str, str)
+    AnswerPrompt(str, Vec<Answer>)
+    // request_id, zgoda
+    AnswerApproval(str, bool)
+    CancelQueued(str, str)
+    Reconnect
+    Quit
+}
+
+test "the shared types carry a page and a command" {
+    let page = Page { agent_id: "a", active_turn_id: "", revision: 1, messages: [], older_cursor: "", older: false }
+    let ev = Event.PageLoaded(move page)
+    assert ev is .PageLoaded(p) && p.revision == 1
+    assert Command.Send("a", "hej", "c1") is .Send(_, text, _) && text == "hej"
+}
