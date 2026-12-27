@@ -365,7 +365,10 @@ fn Engine.channels_answer(mut e: Engine, op: str, key: str, body: str)
             e.channels.page_body = ""
             e.channels.page_stale = true
         }
-        if !e.channels.member_id.is_empty() { e.member_known()? }
+        if !e.channels.member_id.is_empty() {
+            e.emit(obt_model.Event.Member(e.channels.member_id.clone()))
+            e.member_known()?
+        }
     } else if op == "send" {
         e.channel_sent(key)
     } else if op == "create" {

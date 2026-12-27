@@ -84,7 +84,9 @@ pub fn App.status_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     }
     let n = app.chats[c].queue.len()
     if n > 0 {
-        let l = app.one("⋮ $n queued: ${clean_line(app.chats[c].queue[0].text)}", dim(), width)
+        // An empty conversation shows the waiting messages themselves.
+        let bare = app.chats[c].loaded && app.chats[c].entries.len() == 0
+        let l = app.one(if bare { "⋮ $n queued" } else { "⋮ $n queued: ${clean_line(app.chats[c].queue[0].text)}" }, dim(), width)
         l.spans[0].hit = .Some(Act.Queue)
         out.push(move l)
     }
@@ -103,7 +105,13 @@ priv fn App.empty_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     if app.chats[c].loaded {
         app.chats[c].waiting_ms = 0
-        if app.chats[c].chat.is_draft() {
+        if app.chats[c].queue.len() > 0 {
+            for item in app.chats[c].queue.clone() {
+                out.push(app.one("You · waiting", dim(), width))
+                app.wrapped(mut out, item.text, St {}, width, "  ")
+                out.push(blank())
+            }
+        } else if app.chats[c].chat.is_draft() {
             app.wrapped(mut out, "New thread with ${app.owner_label(app.chats[c].chat)}. Your first message starts it.", dim(), width, "  ")
         } else {
             app.wrapped(mut out, "No messages yet. Write the first one below.", dim(), width, "  ")

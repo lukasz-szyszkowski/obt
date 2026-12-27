@@ -458,3 +458,47 @@ test "unread threads are asked for again after a change of server, with the list
     let _ = draw(mut t, mut app)
     assert has(sent_commands(mut app), "threads a2")
 }
+
+test "pages shown before the account's id was known turn into its own, once each" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let mine = msg("m1", .User, "from last week")
+    mine.sender = "user@example.com"
+    mine.sender_id = "m-me"
+    let theirs = msg("m2", .User, "from Ann")
+    theirs.sender = "Ann"
+    theirs.sender_id = "m-2"
+    let sent = msg("m3", .User, "just now")
+    sent.sender = "user@example.com"
+    sent.sender_id = "m-me"
+    type_text(mut app, "just now")
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(page("a1", [sent.clone()], "m3", false))
+    app.apply(page("a1", [mine.clone(), theirs], "", true))
+    assert draw(mut t, mut app).contains("user@example.com")
+    app.apply(.Member("m-me"))
+    let s = draw(mut t, mut app)
+    assert !s.contains("user@example.com") && s.contains("Ann") && s.contains("You")
+    // The page read again joins the message with the one sent from here.
+    sent.sender = ""
+    sent.sender_id = ""
+    app.apply(page("a1", [sent], "m3", false))
+    let again = draw(mut t, mut app)
+    assert std.text.split(again, "just now").len() == 2 && again.contains("from last week")
+}
+
+test "a new thread shows the message that waits in its queue" {
+    for size in [Size { cols: 60, rows: 15 }, Size { cols: 100, rows: 30 }] {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = online()
+        app.apply(page("a1", [], "", false))
+        assert draw(mut t, mut app).contains("No messages yet")
+        app.apply(.Queue(on("a1"), [obt_model.QueueItem { id: "q1", text: "Check the invoices", status: "queued", error: "" }]))
+        let s = draw(mut t, mut app)
+        assert !s.contains("No messages yet") && s.contains("You · waiting") && s.contains("1 queued")
+        assert std.text.split(s, "Check the invoices").len() == 2
+        app.apply(page("a1", [msg("m1", .User, "Check the invoices")], "", false))
+        app.apply(.Queue(on("a1"), []))
+        assert !draw(mut t, mut app).contains("waiting")
+    }
+}

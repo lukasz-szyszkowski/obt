@@ -413,6 +413,8 @@ pub enum Event {
     TurnStarted(ChatRef, str)
     // chat, step description
     TurnProgress(ChatRef, str)
+    // The id this account has on the host. Messages shown before it was known may name it as their sender.
+    Member(str)
     // chat, steps of the running turn
     TurnSteps(ChatRef, Vec<Step>)
     // chat, status: "completed", "failed" or "interrupted"

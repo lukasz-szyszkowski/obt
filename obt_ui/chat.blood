@@ -69,6 +69,8 @@ pub struct Entry {
     // Sent from here and not yet seen in the host history. `msg.id` is the client_id.
     pub pending: bool
     pub accepted: bool
+    // Known to be the user's own only after it was shown; it may still have a pending twin.
+    pub claimed: bool
     pub lines: Vec<Line>
     // Width `lines` were built for; 0 means not cached.
     pub width: u64
@@ -216,7 +218,18 @@ fn stamp_of(wall_ms: u64) -> str {
 
 priv fn entry_of(move msg: obt_model.Message) -> Entry {
     let at_s = seconds_of(msg.created_at)
-    Entry { msg, pending: false, accepted: false, lines: [], width: 0, at_s, after: 0, lead: 0, decor: no_decor() }
+    Entry { msg, pending: false, accepted: false, claimed: false, lines: [], width: 0, at_s, after: 0, lead: 0, decor: no_decor() }
+}
+
+/// The account's messages that came before its id on the host was known become its own.
+fn Chat.claim(mut c: Chat, member: str) {
+    for i in 0..c.entries.len() {
+        if !(c.entries[i].msg.author is .User) || c.entries[i].msg.sender_id != member { continue }
+        c.entries[i].msg.sender_id = ""
+        c.entries[i].msg.sender = ""
+        c.entries[i].claimed = true
+        c.entries[i].width = 0
+    }
 }
 
 /// A message with nothing to show.
@@ -797,7 +810,7 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
             waiting.push(move e)
         } else {
             seen.insert(e.msg.id.clone(), true)
-            if e.msg.author is .User && !e.msg.sender_id.is_empty() { unsure.insert(e.msg.id.clone(), true) }
+            if e.msg.author is .User && (e.claimed || !e.msg.sender_id.is_empty()) { unsure.insert(e.msg.id.clone(), true) }
             if n < keep { entries.push(move e) } else { tail.push(move e) }
         }
         n += 1

@@ -147,6 +147,8 @@ pub struct Engine {
     busy: Map<str, str>
     /// Step lines of running turns by turn id; the host only sends them one at a time.
     steps: Map<str, Vec<obt_model.Step>>
+    // Calls of a running turn that may still be open.
+    calls: Map<str, Vec<str>>
     open_agent: str
     /// Waiting requests by request id, with the chat they were reported in.
     prompts: Map<str, obt_model.Prompt>
@@ -187,6 +189,7 @@ pub fn Engine.new(dir: str) -> Engine {
         reads: Map.new(),
         busy: Map.new(),
         steps: Map.new(),
+        calls: Map.new(),
         open_agent: "",
         prompts: Map.new(),
         approvals: Map.new(),
@@ -347,6 +350,7 @@ fn Engine.disconnect(mut e: Engine) {
     e.page_dirty = false
     // The host sends the running calls again after a reconnect.
     e.steps = Map.new()
+    e.calls = Map.new()
     e.threads_offline()
     e.channels_offline()
     e.layout_offline()
@@ -680,8 +684,8 @@ fn Engine.read_page(mut e: Engine, body: str, older: bool) -> obt_model.Page
     for m in mut page.messages {
         if m.author != obt_model.Author.User || m.sender_id.is_empty() { continue }
         if own.is_empty() { unsure = true }
-        // Hosts name a person without a name by the e-mail.
-        if m.sender_id == own || (!email.is_empty() && m.sender.lower() == email) {
+        // Every sender has an id. Until the own one is known, the e-mail tells: hosts name a person without a name by it.
+        if m.sender_id == own || (own.is_empty() && !email.is_empty() && m.sender.lower() == email) {
             m.sender_id = ""
             m.sender = ""
         }
@@ -1037,6 +1041,33 @@ fn add_step(mut lines: Vec<obt_model.Step>, step: obt_model.Step) -> bool {
     true
 }
 
+/// Takes a line of progress into the steps of its turn. `.None`: they stay as they are.
+/// `running`: other calls are still open.
+fn Engine.note_step(mut e: Engine, turn: str, step: obt_model.Step, running: bool) -> Option<Vec<obt_model.Step>> {
+    let lines = e.steps.get(turn) ?? []
+    let calls = e.calls.get(turn) ?? []
+    if !step.call_id.is_empty() {
+        if !calls.contains(step.call_id) { calls.push(step.call_id.clone()) }
+        e.calls.insert(turn.clone(), calls.clone())
+    } else if !running {
+        let _ = e.calls.remove(turn)
+    }
+    if step.detail.trim().is_empty() { return .None }
+    // The host does not say which call failed. It is known when only one was open.
+    if step.call_id.is_empty() && !step.error.is_empty() && calls.len() == 1 {
+        for i in 0..lines.len() {
+            if lines[i].call_id != calls[0] { continue }
+            if lines[i].error == step.error { return .None }
+            lines[i].error = step.error.clone()
+            e.steps.insert(turn.clone(), lines.clone())
+            return .Some(lines)
+        }
+    }
+    if !add_step(mut lines, step) { return .None }
+    e.steps.insert(turn.clone(), lines.clone())
+    .Some(lines)
+}
+
 /// Puts the running calls nobody saw start before the first later call that is already listed.
 fn add_running(mut lines: Vec<obt_model.Step>, running: Vec<obt_model.Step>) {
     let before = lines.len()
@@ -1085,15 +1116,14 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
         .Completed { turn, status } => {
             let _ = e.busy.remove(turn.agent_id)
             let _ = e.steps.remove(turn.turn_id)
+            let _ = e.calls.remove(turn.turn_id)
             e.emit(obt_model.Event.TurnCompleted(obt_model.ChatRef.main(turn.agent_id), status.clone()))
             e.emit_agents()
             e.schedule_agents()
             if turn.agent_id == e.open_agent { e.fetch_latest()? }
         },
-        .Progress { agent_id, turn_id, shown, step } => {
-            let lines = e.steps.get(turn_id) ?? []
-            if !step.detail.trim().is_empty() && add_step(mut lines, step) {
-                e.steps.insert(turn_id.clone(), lines.clone())
+        .Progress { agent_id, turn_id, shown, step, running } => {
+            if e.note_step(turn_id, step, running) is .Some(lines) {
                 e.emit(obt_model.Event.TurnSteps(obt_model.ChatRef.main(agent_id), lines))
             }
             // After the steps: the status line wins over the last step.

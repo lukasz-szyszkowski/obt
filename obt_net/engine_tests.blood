@@ -251,6 +251,7 @@ priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
         .TextDelta(delta) => "TextDelta ${where_of(delta.chat)}",
         .OlderFailed(chat, why) => "OlderFailed ${where_of(chat)} ${why}",
         .TurnStarted(chat, _) => "TurnStarted ${where_of(chat)}",
+        .Member(id) => "Member ${id}",
         .TurnProgress(chat, what) => "TurnProgress ${where_of(chat)} ${what}",
         .TurnSteps(chat, steps) => {
             let lines: Vec<str> = []
@@ -1283,6 +1284,7 @@ test "a page that came before the member is known is read again" {
             if h.requests[i] == "GET /v1/me" { respond(mut h, h.ids[i].clone(), OWN_ACCOUNT)? }
         }
         pump(mut e, mut h)?
+        assert count(h.events, "Member m-me") == 1
         assert page_senders(h) == "own:: other:m-2:Ann reply::"
     }
 }
@@ -1310,8 +1312,58 @@ test "what the host says between two steps is a status, not a step" {
         }
         assert last_steps(h) == "TurnSteps a1 make 1|make 2|make 3"
         assert h.events[h.events.len() - 1] == "TurnProgress a1 Reviewing the latest tool result…"
-        // One that failed is worth a line.
-        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"make 4","activity":"reviewing","error":"exit 2"}"#)?
-        assert last_steps(h) == "TurnSteps a1 make 1|make 2|make 3|make 4"
+    }
+}
+
+test "every status line of the host stays out of the steps" {
+    let told = ["Reviewing the screen capture…", "Reviewing the web page…", "Reviewing the sources and information I found…",
+        "Reviewing the information I gathered…", "Reviewing the verification results…", "Reviewing the changes I made…",
+        "Reviewing the other agent’s response…", "Deciding the next step in the app…", "Working on it…", "Running a command…",
+        "Working through the next tool-assisted step…", "A tool step failed; reviewing the result and deciding what to try next…",
+        "Searched its memories: 3 found", "Claude cannot connect to its server. Retry 2 of 10.", "Claude cannot connect to its server and tries again.",
+        "The Claude server is busy or has an error. Claude tries again.", "Trying Codex again…", "Claude gets answers from its server again.",
+        "The model provider is busy or has an error. OpenCode tries again: attempt 2.", "The model provider answers again.",
+        "The model stopped before it finished. Codex tried again."]
+    for line in told {
+        // Thread events carry no activity, so the words have to do.
+        let step = step_of(std.json.Cursor.new("{\"detail\":\"$line\"}"))?
+        assert step.detail.is_empty() || step.error == "failed"
+    }
+    // Calls that run are steps, also ones named in general words.
+    for line in ["make test", "Running a command…", "Looking for the right tool…"] {
+        assert step_of(std.json.Cursor.new("{\"detail\":\"$line\",\"callId\":\"c1\",\"activity\":\"running\",\"running\":true}"))?.detail == line
+    }
+    assert step_of(std.json.Cursor.new(r#"{"detail":"Working through the next tool-assisted step…","callId":"c1","activity":"working","running":true}"#))?.detail.is_empty()
+}
+
+test "a failed call marks its own step and adds none" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        let failed = r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"A tool step failed; reviewing the result and deciding what to try next…","activity":"reviewing","error":"exit 2"}"#
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"ls","activity":"running","running":true,"callId":"c1"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"Reviewing the information I gathered…","activity":"reviewing"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"make","activity":"running","running":true,"callId":"c2"}"#)?
+        host_event(mut e, mut h, failed)?
+        assert last_steps(h) == "TurnSteps a1 ls|make"
+        let lines = e.steps.get("t1") ?? []
+        assert lines[0].error.is_empty() && lines[1].error == "exit 2"
+
+        // Of two open calls nobody knows which one failed: no call is blamed.
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"one","activity":"running","running":true,"callId":"c3"}"#)?
+        host_event(mut e, mut h, r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"two","activity":"running","running":true,"callId":"c4"}"#)?
+        host_event(mut e, mut h, failed.replace("\"error\"", "\"running\":true,\"error\""))?
+        let after = e.steps.get("t1") ?? []
+        assert after.len() == 5 && after[2].error.is_empty() && after[3].error.is_empty() && after[4].error == "exit 2"
+    }
+}
+
+test "once the own id is known, a sender whose name is the account's e-mail is not the account" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        h.answers.insert("/v1/agents/a1/conversation-page?limit=50", SIGNED_PAGE.replace("\"Ann\"", "\"user@example.com\""))
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(main_chat("a1")))?
+        assert page_senders(h) == "own:: other:m-2:user@example.com reply::"
     }
 }

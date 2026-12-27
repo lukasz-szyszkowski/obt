@@ -619,6 +619,9 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
             app.chats[c].seen_start = true
             if chat.is_agent_main() && app.agent_index(chat.owner_id) is .Some(a) { app.agents[a].busy = true }
         },
+        .Member(id) => {
+            for c in 0..app.chats.len() { app.chats[c].claim(id) }
+        },
         .TurnProgress(chat, what) => {
             let c = app.chat_at(chat)
             app.chats[c].progress = clean_line(what)

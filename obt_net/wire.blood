@@ -37,7 +37,7 @@ pub enum Change {
     Completed { turn: Turn, status: str }
     /// `shown` is the status line, `step` the line to add to the turn's list.
     /// `step` has no text when the line is only a status.
-    Progress { agent_id: str, turn_id: str, shown: str, step: obt_model.Step }
+    Progress { agent_id: str, turn_id: str, shown: str, step: obt_model.Step, running: bool }
     /// The tool calls still running, sent when the client catches up.
     Steps { agent_id: str, thread_id: str, turn_id: str, steps: Vec<obt_model.Step> }
     Asked(obt_model.Prompt)
@@ -305,13 +305,39 @@ fn decode_steps(c: std.json.Cursor) -> Vec<obt_model.Step> fails { std.json.Bad,
     out
 }
 
-/// What the host says while no call runs. It is worth showing, but it is not a step of the turn.
-const REVIEWING: str = "Reviewing the latest tool result…"
+/// The host's words for a call that ended with an error. The reason comes in `error`.
+const CALL_FAILED: str = "A tool step failed; reviewing the result and deciding what to try next…"
 
-/// Whether a line of progress names a call, now or as failed, rather than the pause after one.
-fn names_step(c: std.json.Cursor) -> bool fails { std.json.Bad } {
-    if !text_or(c, "callId")?.is_empty() || !text_or(c, "error")?.is_empty() { return true }
-    text_or(c, "activity")? != "reviewing" && text_or(c, "detail")? != REVIEWING
+/// The host's words for a call it cannot name, such as one that only wraps another call.
+const CALL_UNNAMED: str = "Working through the next tool-assisted step…"
+
+/// What the host says between calls or about the turn. Worth showing, but not a step.
+fn is_status(detail: str) -> bool {
+    let said = ["Reviewing the latest tool result…", "Reviewing the screen capture…", "Reviewing the web page…",
+        "Reviewing the sources and information I found…", "Reviewing the information I gathered…", "Reviewing the verification results…",
+        "Reviewing the changes I made…", "Reviewing the other agent’s response…", "Deciding the next step in the app…",
+        "Working on it…", "Running a command…", "The model provider answers again.", CALL_UNNAMED]
+    for s in said {
+        if detail == s { return true }
+    }
+    // Memories found, and a provider that does not answer. The rest of these lines varies.
+    detail.starts_with("Searched its memories: ") || detail.ends_with(" gets answers from its server again.")
+        || detail.contains(" tries again") || detail.ends_with(" tried again.") || (detail.starts_with("Trying ") && detail.ends_with(" again…"))
+        || (detail.contains(". Retry ") && detail.contains(" of "))
+}
+
+/// The step a line of progress tells of. Its `detail` is empty when the line is only a status.
+/// A call that ended comes without its id, and always with one of the host's own phrases.
+fn step_of(c: std.json.Cursor) -> obt_model.Step fails { std.json.Bad } {
+    let step = obt_model.Step { call_id: text_or(c, "callId")?, detail: text_or(c, "detail")?, error: text_or(c, "error")? }
+    if step.detail == CALL_FAILED && step.error.is_empty() { step.error = "failed" }
+    let status = if !step.call_id.is_empty() {
+        step.detail == CALL_UNNAMED
+    } else {
+        step.error.is_empty() && (text_or(c, "activity")? == "reviewing" || is_status(step.detail))
+    }
+    if status { step.detail = "" }
+    step
 }
 
 /// With several calls open the host describes them together in `openCalls`.
@@ -328,7 +354,8 @@ fn decode_progress(c: std.json.Cursor) -> Change fails { std.json.Bad } {
         agent_id: agent_id_of(c)?,
         turn_id: text_or(c, "turnId")?,
         shown,
-        step: obt_model.Step { call_id: text_or(c, "callId")?, detail: if names_step(c)? { detail } else { "" }, error: text_or(c, "error")? },
+        step: step_of(c)?,
+        running: c.bool_or("running", false)?,
     }
 }
 
