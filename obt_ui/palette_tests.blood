@@ -20,6 +20,7 @@ priv fn pal_app() -> App {
     app.apply(.Online("vps-frankfurt"))
     app.apply(.Supports(pal_features()))
     app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot"), agent("a3", "Chronicler")]))
+    app.switch_to(on("a1"))
     app.apply(.Channels([pal_channel("c1", "Launch room", false), pal_channel("c2", "Old room", true)]))
     app.apply(.Folders(obt_model.FolderLayout { folders: [obt_model.Folder { id: "f1", name: "Operations", parent_id: "" }], unfiled_at: 1, placed: [obt_model.Placement { chat_id: "a3", folder_id: "f1" }], order: [] }))
     app.apply(.Threads(on("a2"), [pal_thread("t1", "Fix flaky deploy")]))

@@ -5,6 +5,8 @@ namespace obt_ui
 
 const EVERYONE: str = "everyone"
 const LIST_ROWS: u64 = 8
+/// Names shown beside a question or an approval, which needs the rows more.
+const LIST_ROWS_BY_CARD: u64 = 3
 
 /// A name chosen from the list; it decides between members called alike.
 struct Picked {
@@ -20,11 +22,13 @@ pub struct Mention {
     // The list closed with Esc: its channel and the place of its "@".
     closed: str
     closed_at: u64
+    // The last frame had no place for the list.
+    no_room: bool
     picked: Vec<Picked>
 }
 
 pub fn Mention.new() -> Mention {
-    Mention { pick: 0, query: "", closed: "", closed_at: 0, picked: [] }
+    Mention { pick: 0, query: "", closed: "", closed_at: 0, no_room: false, picked: [] }
 }
 
 pub struct Member {
@@ -467,6 +471,7 @@ pub fn App.mention_input(mut app: App, c: u64, input: Input) -> bool {
     if app.mention.closed == app.chats[c].chat.owner_key() && (app.mention.closed_at >= text.len() || text.byte(app.mention.closed_at) != '@') {
         app.mention.closed = ""
     }
+    if app.mention.no_room { return false }
     let .Some(open) = app.open_list(c) else { return false }
     let n = open.offers.len()
     let pick = app.picked_row(open)
@@ -494,18 +499,31 @@ priv fn padded(app: App, text: str, width: u64) -> str {
     out
 }
 
-/// Draws the list of names over `body`, above its last `below` rows.
-pub fn App.mention_draw(app: App, c: u64, mut body: Vec<Line>, below: u64, width: u64) {
-    if app.panel != .None || width < 16 { return }
-    let .Some(open) = app.open_list(c) else { return }
-    let chat = app.chats[c].chat.clone()
+/// Rows the list of names would like to have beside a card; 0 when there is none.
+pub fn App.mention_rows(app: App, c: u64) -> u64 {
+    let Some(open) = app.open_list(c) else { return 0 }
+    std.num.min<u64>(open.offers.len(), LIST_ROWS_BY_CARD) + 2
+}
+
+/// The row below the list of names in a conversation of `rows` rows, the box in the last `below`.
+pub fn App.mention_end(app: App, c: u64, rows: u64, below: u64) -> u64 {
     // The work bar, the queue and the notice stay readable under the list.
     let under = below + app.work.drawn + (if app.chats[c].queue.len() > 0 { 1 } else { 0 }) + (if app.notice.is_empty() { 0 } else { 1 })
-    let end = if body.len() > under { body.len() - under } else { 0 }
-    if end < 3 {
-        end = if body.len() > below { body.len() - below } else { 0 }
+    let end = rows.saturating_sub(under)
+    if end < 3 { rows.saturating_sub(below) } else { end }
+}
+
+/// Draws the list of names over `body`, its last row just above `end`.
+pub fn App.mention_draw(mut app: App, c: u64, mut body: Vec<Line>, end: u64, width: u64) {
+    app.mention.no_room = false
+    if app.panel != .None { return }
+    let .Some(open) = app.open_list(c) else { return }
+    let chat = app.chats[c].chat.clone()
+    if end < 3 || width < 16 {
+        // What is not shown takes no keys.
+        app.mention.no_room = true
+        return
     }
-    if end < 3 { return }
     let n = open.offers.len()
     let room = std.num.min<u64>(std.num.min<u64>(n, LIST_ROWS), end - 2)
     let pick = app.picked_row(open)

@@ -54,6 +54,8 @@ pub struct Menu {
     renaming: bool
     // Opened on a row that waits for the user.
     only_open: bool
+    // What was shown once the archived thread was left.
+    after: obt_model.ChatRef
     // The cell of the pointer that opened it; .None for a menu opened from the keyboard.
     at: Option<(u64, u64)>
     changes: Vec<Change>
@@ -61,7 +63,7 @@ pub struct Menu {
 }
 
 pub fn Menu.new() -> Menu {
-    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, at: .None, changes: [], undo: .None }
+    Menu { target: .None, pick: 0, view: .Actions, field: tui.TextInputState.single_line(), folder: "", renaming: false, only_open: false, after: obt_model.ChatRef.main(""), at: .None, changes: [], undo: .None }
 }
 
 struct MenuRow {
@@ -524,7 +526,7 @@ priv fn App.undo_last(mut app: App) {
         .Move { chat, to, before } => { let _ = app.place_chat(chat, to, before) },
         .Unarchive { chat, left } => {
             app.emit(.RestoreThread(chat.clone()))
-            if left && app.current == chat.root() { app.switch_to(chat) }
+            if left && app.current == app.menu.after { app.switch_to(chat) }
         },
     }
 }
@@ -541,7 +543,8 @@ fn App.archive_thread(mut app: App, chat: obt_model.ChatRef) {
     app.emit(.ArchiveThread(thread.clone()))
     let left = app.current == thread
     // Nothing can be written to an archived thread.
-    if left { app.switch_to(thread.root()) }
+    if left { app.step_back(thread.root()) }
+    app.menu.after = app.current.clone()
     app.offer_undo(.Unarchive { chat: move thread, left })
 }
 
@@ -646,10 +649,7 @@ priv fn App.run_row(mut app: App, move act: Act) -> tui.Action {
     }
     match act {
         .OpenChat(to) => app.switch_to(if to.is_unknown() { to.root() } else { to.clone() }),
-        .NewThread => {
-            app.switch_to(chat.root())
-            return app.new_thread()
-        },
+        .NewThread => return app.new_thread_in(chat.root()),
         .RenameThread => return app.open_rename(chat),
         .ArchiveThread => app.archive_thread(chat),
         .Stop => app.emit(.Interrupt(chat.clone())),

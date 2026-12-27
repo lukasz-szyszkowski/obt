@@ -164,7 +164,7 @@ priv fn App.list_follow_server(mut app: App) {
 
 /// The first time a server's folders are seen, closes those that do not fit.
 priv fn App.list_first_visit(mut app: App, height: u64) {
-    if app.folders.folders.len() == 0 || app.agents.len() == 0 || app.current.owner_id.is_empty() { return }
+    if app.folders.folders.len() == 0 || !app.listed || app.restoring { return }
     if app.side.folded.contains(app.server_id) { return }
     app.side.folded.push(app.server_id.clone())
     // Folders closed in an earlier run are the user's choice.

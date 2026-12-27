@@ -246,6 +246,15 @@ priv fn App.adopt_server(mut app: App) {
     app.saved.shown = app.server_id.clone()
 }
 
+/// The remembered conversation of the current server is no longer one to return to.
+pub fn App.forget_place(mut app: App) {
+    let kept: Vec<Place> = []
+    for p in move std.mem.replace(mut app.saved.places, []) {
+        if p.server_id != app.server_id { kept.push(move p) }
+    }
+    app.saved.places = move kept
+}
+
 /// Records what the current server looks like now. `leaving`: it is the last chance to see it.
 priv fn App.note_server(mut app: App, leaving: bool) {
     if app.server_id.is_empty() { return }
@@ -253,15 +262,18 @@ priv fn App.note_server(mut app: App, leaving: bool) {
     app.watch_secrets()
     app.saved.last_server = app.server_id.clone()
 
-    if !app.current.owner_id.is_empty() && !app.current.is_draft() {
+    // A thread not started yet cannot be returned to; what was open before it can.
+    let last = app.opened.len()
+    let here = if app.current.is_draft() && last > 0 { app.opened[last - 1].clone() } else { app.current.clone() }
+    if !here.owner_id.is_empty() && !here.is_draft() {
         let found = false
         for i in 0..app.saved.places.len() {
             if app.saved.places[i].server_id == app.server_id {
-                app.saved.places[i].chat = app.current.clone()
+                app.saved.places[i].chat = here.clone()
                 found = true
             }
         }
-        if !found { app.saved.places.push(Place { server_id: app.server_id.clone(), chat: app.current.clone() }) }
+        if !found { app.saved.places.push(Place { server_id: app.server_id.clone(), chat: here.clone() }) }
     }
 
     if app.memory_of(app.server_id).is_none() {

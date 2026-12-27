@@ -171,7 +171,14 @@ pub fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
     }
     let shown = obt_model.Prompt { request_id: request_id.clone(), chat: chat.clone(), agent_id, questions }
     let held = app.find_ask(chat, request_id)
-    if held is .Some(from) && app.chats[from].chat != chat {
+    let same = held is .Some(at) && for a in app.chats[at].cards.asks {
+        if a.request_id == request_id { break same_questions(a.query.prompt, shown) }
+    } else {
+        false
+    }
+    // Told again, e.g. after a reconnect: what was typed into it stays.
+    if same && held is .Some(at) && app.chats[at].chat == chat { return }
+    if same && held is .Some(from) {
         // The network learned which thread it is: the card moves with what was typed into it.
         let focused = app.chats[from].cards.asks[0].request_id == request_id && app.chats[from].cards.focus
         let .Some(ask) = app.take_ask(from, request_id) else { return }
@@ -181,14 +188,29 @@ pub fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
         app.chats[c].cards.asks.push(move ask)
         return
     }
+    // Another question starts over.
+    if held is .Some(at) { let _ = app.take_ask(at, request_id) }
     let c = app.chat_at(chat)
-    let _ = app.take_ask(c, request_id)
     let first = app.chats[c].cards.asks.len() == 0
     let ask = Ask.question(move shown)
     ask.since_ms = app.wall_ms
     ask.serial = app.next_serial()
     app.chats[c].cards.asks.push(move ask)
     if first { app.chats[c].cards.focus = app.composer_empty(c) }
+}
+
+/// Whether two prompts ask the same questions with the same choices.
+priv fn same_questions(a: obt_model.Prompt, b: obt_model.Prompt) -> bool {
+    if a.agent_id != b.agent_id || a.questions.len() != b.questions.len() { return false }
+    for i in 0..a.questions.len() {
+        let (p, q) = (a.questions[i].clone(), b.questions[i].clone())
+        if p.id != q.id || p.header != q.header || p.text != q.text || p.detail != q.detail { return false }
+        if p.secret != q.secret || p.multi != q.multi || p.choices.len() != q.choices.len() { return false }
+        for k in 0..p.choices.len() {
+            if p.choices[k].label != q.choices[k].label || p.choices[k].description != q.choices[k].description { return false }
+        }
+    }
+    true
 }
 
 /// Whether two requests ask for the same thing.
@@ -674,7 +696,7 @@ priv fn App.card_key(mut app: App, c: u64, k: Key) -> bool {
 
 /// Answers the approval of chat `c` if nothing speaks against it: one fresh key press once the
 /// whole of it has been on screen for ARM_MS, or a second click CONFIRM_MS after the first.
-/// Denying by click acts at once.
+/// Denying acts at once, by a click as well as by one fresh key press.
 priv fn App.decide(mut app: App, c: u64, allow: bool, by_key: bool) {
     let fresh = true
     if by_key {
@@ -687,7 +709,8 @@ priv fn App.decide(mut app: App, c: u64, allow: bool, by_key: bool) {
         return
     }
     if by_key {
-        if !fresh || app.now_ms < app.cards.since_ms + ARM_MS { return }
+        // Denying does no harm, so it needs no second on screen, only a key pressed for this card.
+        if !fresh || (allow && app.now_ms < app.cards.since_ms + ARM_MS) { return }
     } else if allow {
         let sure = app.cards.confirm_ms is .Some(at) && app.now_ms >= at + CONFIRM_MS
         if !sure {

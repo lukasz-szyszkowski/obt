@@ -82,6 +82,9 @@ test "by mouse: a channel, a mention, sending, its thread, another server and ba
     let there = draw(mut t, mut app)
     assert there.contains("◌ connecting…") && !there.contains("half a thought") && !there.contains("Launch room")
     office(mut app)
+    // Nothing opens by itself on a server seen for the first time.
+    assert app.current.owner_id.is_empty()
+    hit_on(mut t, mut app, "Office Clerk")
     assert app.current == on("o1") && draw(mut t, mut app).contains("Message Office Clerk")
 
     hit_on(mut t, mut app, "office ▾")
@@ -329,6 +332,7 @@ test "a hint is shown once, goes with the first action and is remembered" {
     app.apply(.Servers([server("s1", "home", .Online)]))
     app.apply(.Online("home"))
     app.apply(.Agents([agent("a1", "Tester")]))
+    app.switch_to(on("a1"))
     app.apply(page("a1", [], "", false))
     assert draw(mut t, mut app).contains("Ctrl+P finds everything")
     let _ = ctrl(mut app, 'p')
@@ -425,23 +429,33 @@ test "an open question in a thread of a channel is answered from its card once" 
     assert !has(sent_commands(mut app), "answer")
 }
 
-test "a command under the list of names is not read, so it cannot be allowed" {
-    let covered: u64 = 0
+test "beside the list of names a command still has to be read whole before it can be allowed" {
+    let parts: u64 = 0
     for size in [Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }] {
         let t = tui.TestApp.new<u8>(size.cols, size.rows)
         let app = mock_channel()
         app.apply(.InputResolved(crew_room(), "\"k1\""))
         type_text(mut app, "@")
         let _ = draw(mut t, mut app)
-        app.apply(request_in(crew_room(), "\"k2\"", "echo one\necho two\necho three"))
-        for _ in 0..3u64 {
+        app.apply(request_in(crew_room(), "\"k2\"", "echo one\necho two\necho three\necho four\necho five"))
+        let seen: Vec<bool> = [false, false, false, false, false]
+        let allowed = false
+        for _ in 0..12u64 {
             let s = draw(mut t, mut app)
+            let i: u64 = 0
+            for word in ["one", "two", "three", "four", "five"] {
+                if s.contains("echo $word") { seen[i] = true }
+                i += 1
+            }
+            let all = seen[0] && seen[1] && seen[2] && seen[3] && seen[4]
+            if !all { parts += 1 }
             app.set_now(app.now_ms + 1500)
-            if s.contains("echo one") && s.contains("echo two") && s.contains("echo three") { break }
-            covered += 1
             let _ = ctrl(mut app, 'y')
-            assert !has(sent_commands(mut app), "approval")
+            allowed = has(sent_commands(mut app), "approval")
+            assert !allowed || all
+            if allowed { break }
         }
+        assert allowed
     }
-    assert covered > 0
+    assert parts > 0
 }

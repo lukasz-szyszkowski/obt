@@ -33,7 +33,8 @@ On first start, enter your account email address, then the code sent to it. If t
 | Alt+Up, Alt+Down | previous, next chat |
 | Tab, Shift+Tab | next, previous area: message, question, list, conversation |
 | Esc | one step back; twice stops the turn, or asks which agent to stop |
-| Ctrl+Y, Ctrl+N | allow, deny an approval, once it has been on screen for a second |
+| Ctrl+Y | allow an approval, once all of it has been on screen for a second |
+| Ctrl+N | deny an approval, at once |
 | Enter | send |
 | Alt+Enter, Ctrl+J | new line |
 | @ in a channel | pick who gets the message |

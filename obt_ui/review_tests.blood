@@ -222,3 +222,204 @@ test "threads of one name are told apart by age, or by a number when the age is 
     s = draw(mut t, mut app)
     assert s.contains("(#1)") && s.contains("(#2)")
 }
+
+test "no conversation opens that the user did not choose: first start, one agent gone, another server" {
+    for size in sizes() {
+        let t = tui.TestApp.new<u8>(size.cols, size.rows)
+        let app = App.new("test")
+        app.apply(.StateLoaded(""))
+        app.apply(.Servers([server("s1", "home", .Online), server("s2", "office", .Online)]))
+        app.choose_server(0)
+        app.apply(.Online("home"))
+        app.apply(.Supports(tree_features()))
+        let busy = agent("a1", "Tester")
+        busy.unread = 3
+        app.apply(.Agents([busy.clone(), agent("a2", "Release Bot")]))
+        app.apply(.Channels([tree_channel("c1", "Launch")]))
+        let s = draw(mut t, mut app)
+        assert app.panel == .Agents && s.contains("Tester")
+        assert size.cols < 100 || s.contains("No chat is open")
+        // The same lists again, as after every change, open nothing either.
+        app.apply(.Agents([busy.clone(), agent("a2", "Release Bot")]))
+        app.apply(.Channels([tree_channel("c1", "Launch")]))
+        let _ = draw(mut t, mut app)
+        let sent = sent_commands(mut app)
+        assert !has(sent, "open ") && !has(sent, "read ")
+
+        // Without the list on top the empty place says what to do, and typing goes nowhere.
+        press(mut app, terminal.KEY_ESCAPE)
+        s = draw(mut t, mut app)
+        assert s.contains("No chat is open") && s.contains("Ctrl+L")
+        type_text(mut app, "abc")
+        press(mut app, terminal.KEY_ENTER)
+        assert !has(sent_commands(mut app), "send ")
+
+        let _ = app.focus_list()
+        press(mut app, terminal.KEY_DOWN)
+        press(mut app, terminal.KEY_ENTER)
+        assert app.current == on("a2") && has(sent_commands(mut app), "open a2")
+
+        // The agent on screen is deleted by someone else.
+        app.apply(.Agents([busy.clone()]))
+        assert app.current.owner_id.is_empty() && app.panel == .Agents
+        app.choose_server(1)
+        app.apply(.Online("office"))
+        app.apply(.Agents([agent("o1", "Office Clerk")]))
+        let _ = draw(mut t, mut app)
+        assert app.current.owner_id.is_empty() && !has(sent_commands(mut app), "open ")
+        // Back again: the place left here is gone, so it is not remembered.
+        app.choose_server(0)
+        app.apply(.Online("home"))
+        app.apply(.Agents([busy.clone()]))
+        assert app.current.owner_id.is_empty() && !has(sent_commands(mut app), "open ")
+    }
+}
+
+test "a remembered conversation comes back, one that is gone leaves the choice to the user" {
+    let app = two_servers()
+    app.switch_to(on("a2"))
+    app.choose_server(1)
+    app.apply(.Online("office"))
+    app.apply(.Agents([agent("o1", "Office Clerk")]))
+    let _ = app.take_commands()
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    assert app.current == on("a2") && has(sent_commands(mut app), "open a2")
+
+    app.choose_server(1)
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester")]))
+    assert app.current.owner_id.is_empty() && !has(sent_commands(mut app), "open ")
+
+    // A channel, on a host that no longer has it.
+    app.apply(.Supports(tree_features()))
+    app.apply(.Channels([tree_channel("c1", "Launch")]))
+    app.switch_to(obt_model.ChatRef.channel("c1"))
+    app.choose_server(1)
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.apply(.Supports(tree_features()))
+    app.apply(.Agents([agent("a1", "Tester")]))
+    let _ = app.take_commands()
+    app.apply(.Channels([tree_channel("c2", "Other")]))
+    assert app.current.owner_id.is_empty() && !has(sent_commands(mut app), "open ")
+}
+
+test "archiving or leaving a thread goes only to a conversation opened before" {
+    let app = online()
+    app.apply(.Supports(tree_features()))
+    app.apply(.Threads(on("a2"), [tree_thread_of("t1", "Side", .Idle, 0), tree_thread_of("t2", "Second", .Idle, 0)]))
+    app.switch_to(tree_side("a2", "t1"))
+    let _ = app.take_commands()
+    // The main conversation of a2 was never opened, that of a1 was.
+    app.archive_thread(tree_side("a2", "t1"))
+    let sent = sent_commands(mut app)
+    assert app.current == on("a1") && has(sent, "archive a2/t1") && !has(sent, "open a2")
+    let _ = ctrl(mut app, 'z')
+    assert app.current == tree_side("a2", "t1")
+
+    // A new thread from the menu of an agent, left without a word.
+    let _ = app.take_commands()
+    let _ = app.new_thread_in(on("a3"))
+    assert app.current.same_owner(on("a3")) && app.current.is_draft()
+    press(mut app, terminal.KEY_ESCAPE)
+    assert app.current == tree_side("a2", "t1") && !has(sent_commands(mut app), "open a3")
+
+    // Nothing was opened before: the list.
+    let alone = App.new("test")
+    alone.apply(.Servers([server("s1", "home", .Online)]))
+    alone.apply(.Online("home"))
+    alone.apply(.Supports(tree_features()))
+    alone.apply(.Agents([agent("a2", "Release Bot")]))
+    alone.apply(.Threads(on("a2"), [tree_thread_of("t1", "Side", .Idle, 0)]))
+    alone.switch_to(tree_side("a2", "t1"))
+    let _ = alone.take_commands()
+    alone.archive_thread(tree_side("a2", "t1"))
+    assert alone.current.owner_id.is_empty() && alone.panel == .Agents && !has(sent_commands(mut alone), "open ")
+    let _ = ctrl(mut alone, 'z')
+    assert alone.current == tree_side("a2", "t1")
+}
+
+test "the list of names leaves a card and its buttons whole" {
+    for size in [Size { cols: 160, rows: 50 }, Size { cols: 100, rows: 30 }, Size { cols: 80, rows: 24 }, Size { cols: 60, rows: 15 }, Size { cols: 40, rows: 10 }] {
+        for question_card in [false, true] {
+            let t = tui.TestApp.new<u8>(size.cols, size.rows)
+            let app = mock_channel()
+            if question_card {
+                app.apply(.InputResolved(crew_room(), "\"k1\""))
+                app.apply(asked_in(crew_room(), "\"q1\"", [question("q1", "Which one?", false, false, [choice("March", ""), choice("April", "")])]))
+                let k = app.chat_index(crew_room()) ?? 99
+                app.chats[k].cards.focus = false
+            }
+            type_text(mut app, "@")
+            let s = draw(mut t, mut app)
+            assert s.contains(if question_card { "Question" } else { "[ Deny" })
+            assert question_card || s.contains("[ Allow once") || s.contains("[ Scroll to read all")
+            let shown = s.contains("Send to")
+            assert shown || size.rows == 10
+            assert !shown || row_of(s, "Send to") < row_of(s, if question_card { "? Question" } else { "! Approval" })
+            // What cannot be seen does not take the keys.
+            press(mut app, terminal.KEY_ENTER)
+            let c = app.chat_index(crew_room()) ?? 99
+            assert app.chats[c].draft.text().starts_with("@") == shown || !shown
+        }
+    }
+}
+
+test "a question told again keeps what was typed, a changed one starts over" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    let ask: Vec<obt_model.Question> = [question("q1", "Which months?", false, true, [choice("March", ""), choice("April", "")]), question("q2", "What note?", false, false, [])]
+    app.apply(asked("a1", ask.clone()))
+    let _ = draw(mut t, mut app)
+    press(mut app, '2')
+    press(mut app, terminal.KEY_ENTER)
+    type_text(mut app, "half a no")
+    app.apply(asked("a1", ask.clone()))
+    type_text(mut app, "te")
+    assert draw(mut t, mut app).contains("half a note")
+    press(mut app, terminal.KEY_ENTER)
+    assert has(sent_commands(mut app), "q1=April q2=half a note")
+
+    app.apply(asked("a1", ask.clone()))
+    press(mut app, '1')
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(asked("a1", [question("q1", "Which months now?", false, true, [choice("March", ""), choice("April", "")]), question("q2", "What note?", false, false, [])]))
+    let s = draw(mut t, mut app)
+    assert s.contains("Which months now?") && s.contains("(1/2)") && !s.contains("[x]")
+}
+
+test "Ctrl+N denies at once with a fresh press, a held one denies nothing more" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.set_now(5000)
+    app.apply(request("a1", "1", "echo one"))
+    app.apply(request("a1", "2", "echo two"))
+    // Not on screen yet.
+    let _ = ctrl(mut app, 'n')
+    assert app.take_commands().len() == 0
+    app.set_now(8000)
+    let _ = draw(mut t, mut app)
+    app.set_now(8010)
+    let _ = ctrl(mut app, 'n')
+    assert has(sent_commands(mut app), "approval 1 false")
+    for _ in 0..100u64 {
+        let _ = draw(mut t, mut app)
+        app.set_now(app.now_ms + 30)
+        let _ = ctrl(mut app, 'n')
+    }
+    assert app.take_commands().len() == 0
+    app.set_now(app.now_ms + 1200)
+    let _ = ctrl(mut app, 'n')
+    assert has(sent_commands(mut app), "approval 2 false")
+
+    // Allowing still takes the second.
+    app.apply(request("a1", "3", "echo three"))
+    app.set_now(app.now_ms + 5000)
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 900)
+    let _ = ctrl(mut app, 'y')
+    assert app.take_commands().len() == 0
+}

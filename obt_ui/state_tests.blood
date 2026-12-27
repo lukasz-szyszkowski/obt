@@ -6,6 +6,7 @@ priv fn two_servers() -> App {
     app.choose_server(0)
     app.apply(.Online("home"))
     app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    app.switch_to(on("a1"))
     let _ = app.take_commands()
     app
 }
@@ -17,7 +18,8 @@ test "each server keeps its drafts and the conversation that was open" {
     app.choose_server(1)
     app.apply(.Online("office"))
     app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
-    assert app.current == on("a1") && app.chats[0].draft.text() == ""
+    app.switch_to(on("a1"))
+    assert app.chats[0].draft.text() == ""
     type_text(mut app, "for office")
 
     app.choose_server(0)
@@ -80,6 +82,7 @@ test "a restart brings back the server, the conversation, the drafts and the set
     app.palette.recent.push("@a2")
     app.choose_server(1)
     connected(mut app, "office")
+    app.switch_to(on("a1"))
     type_text(mut app, "for office")
     let content = written_at_quit(mut app)
     assert !content.is_empty()
@@ -282,6 +285,8 @@ test "the text of a new thread comes back with the next new thread" {
     back.choose_server(0)
     connected(mut back, "home")
     back.features.threads = true
+    // The new thread was started from the conversation remembered.
+    assert back.current == on("a1")
     let _ = back.new_thread()
     assert back.chat_index(back.current) is .Some(c) && back.chats[c].draft.text() == "half written"
 }

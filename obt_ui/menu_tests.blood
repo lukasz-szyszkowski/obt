@@ -265,6 +265,7 @@ test "archiving can be taken back, and a working thread is not archived" {
     for s in sizes() {
         let t = tui.TestApp.new<u8>(s.cols, s.rows)
         let app = menu_app()
+        app.switch_to(on("a2"))
         app.switch_to(menu_side())
         let _ = app.take_commands()
         let _ = app.open_menu(.Chat(menu_side()))

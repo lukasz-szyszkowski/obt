@@ -75,12 +75,13 @@ priv fn numbered(from: u64, to: u64) -> Vec<obt_model.Message> {
     out
 }
 
-/// A signed-in app with three agents and the first conversation loaded empty.
+/// A signed-in app with three agents, the conversation of the first one opened and empty.
 priv fn online() -> App {
     let app = App.new("test")
     app.apply(.Servers([server("s1", "home", .Online)]))
     app.apply(.Online("home"))
     app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot"), agent("a3", "Chronicler")]))
+    app.switch_to(on("a1"))
     app.apply(page("a1", [], "", false))
     let _ = app.take_commands()
     app

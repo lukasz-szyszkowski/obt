@@ -90,8 +90,22 @@ priv fn connected(i: u64) -> Run fails { std.Malformed } {
     for _ in 0..i { r.key(terminal.KEY_DOWN, 0) }
     r.key(terminal.KEY_ENTER, 0)
     // Long enough for the fourth agent of the launch room to ask.
-    r.wait(if i == 1 { 25_000 } else { 8000 })
+    let left: u64 = if i == 1 { 25_000 } else { 8000 }
+    while left > 0 && r.app.agents.len() == 0 {
+        r.wait(100)
+        left -= 100
+    }
+    r.open_first()
+    r.wait(left)
     r
+}
+
+/// The interface opens nothing by itself: the test chooses the first agent, as a user would.
+priv fn Run.open_first(mut r: Run) {
+    if r.app.agents.len() == 0 { return }
+    assert r.app.current.owner_id.is_empty()
+    r.app.switch_to(obt_model.ChatRef.main(r.app.agents[0].id))
+    r.pump()
 }
 
 priv fn Run.saw(r: Run, what: str) -> bool {
@@ -543,6 +557,7 @@ test "the slow server takes long and has no threads, channels or folders" {
     assert r.app.link == .Online && r.app.agents.len() == 0
     r.wait(2500)
     assert r.app.agents.len() == 3 && !r.app.features.threads && !r.app.features.channels && !r.app.features.folders
+    r.open_first()
     assert r.text().contains("Loading")
     r.wait(6000)
     assert !r.said().is_empty()
@@ -572,6 +587,7 @@ test "no agents, no servers, an ended session and a newer version" {
     r.wait(8000)
     assert r.app.agents.len() == 22
 
+    r.open_first()
     r.type_line("/noservers")
     r.wait(1000)
     assert r.app.screen == .Servers && r.app.servers.len() == 0
@@ -599,6 +615,9 @@ test "every screen draws at each size" {
         assert r.text().contains("vps-frankfurt")
         r.key(terminal.KEY_ENTER, 0)
         r.wait(8000)
+        assert r.text().contains("Release Pipeline")
+        r.open_first()
+        r.wait(500)
         assert r.text().contains("Demo guide") || r.text().contains("/help") || r.text().contains("/fatal")
         r.app.switch_to(obt_model.ChatRef.channel("launch"))
         r.pump()

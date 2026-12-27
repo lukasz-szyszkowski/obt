@@ -5,6 +5,8 @@ namespace obt_ui
 /// Below this width the list is not a column next to the conversation.
 pub const NARROW: u64 = 90
 const INPUT_ROWS: u64 = 6
+// Head, a line of text and the buttons, in a box where there is one.
+const CARD_LEAST: u64 = 5
 /// The smallest window anything can be done in.
 const LEAST_COLS: u64 = 40
 const LEAST_ROWS: u64 = 10
@@ -429,6 +431,9 @@ priv fn App.nothing_rows(mut app: App, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     if app.link != .Online {
         app.link_rows(mut out, width, app.connect_ms)
+    } else if app.listed && (app.agents.len() > 0 || app.channels.len() > 0) {
+        app.wrapped(mut out, "No chat is open.", St { bold: true }, width, "  ")
+        app.wrapped(mut out, "Choose one in the list with ↑↓ and Enter, or click it. Ctrl+L goes to the list, Ctrl+P finds a chat by name.", dim(), width, "  ")
     } else if app.listed {
         app.wrapped(mut out, "No agents on this server yet. Create one in the OpenBot app.", dim(), width, "  ")
     } else {
@@ -476,6 +481,8 @@ priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line
     let used = below.len() + composer.len() + 1
     if card is .Some(k) {
         let room = if height > used + 2 { height - used - 1 } else { 3 }
+        // The names offered after "@" stand above the card, which gives them room but stays whole.
+        if app.panel == .None { room -= std.num.min<u64>(app.mention_rows(c), room.saturating_sub(CARD_LEAST)) }
         // The card sits above the status and the box, next to the conversation.
         let panel = app.card_rows(k, width, room)
         panel.append_move(move below)
@@ -498,7 +505,10 @@ priv fn App.conversation_rows(mut app: App, width: u64, height: u64) -> Vec<Line
     app.mouse.region(.Composer, Rect { x: app.layout.body_x, y: app.composer.y, w: width, h: composer.len() }, .None)
     out.append_move(move composer)
     // The names offered after "@" lie over what is above the box.
-    if app.panel == .None { app.mention_draw(c, mut out, box_rows, width) }
+    if app.panel == .None {
+        let end = if card is .Some(_) { h } else { app.mention_end(c, out.len(), box_rows) }
+        app.mention_draw(c, mut out, end, width)
+    }
     out
 }
 

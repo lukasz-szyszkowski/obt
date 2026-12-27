@@ -47,6 +47,9 @@ pub struct App {
     pub connect_ms: u64
     // Whether the selected server has sent its agents.
     pub listed: bool
+    // Conversations opened on this server, the latest last. Showing one marks it as read, so the
+    // program goes back only to one of these by itself.
+    opened: Vec<obt_model.ChatRef>
     // The conversation on screen is the remembered one and was not asked for yet.
     pub restoring: bool
     pub agents: Vec<obt_model.Agent>
@@ -135,6 +138,7 @@ pub fn App.new(prefix: str) -> App {
         offline_ms: 0,
         connect_ms: 0,
         listed: false,
+        opened: [],
         restoring: false,
         agents: [],
         channels: [],
@@ -330,14 +334,19 @@ pub fn App.stop(mut app: App) -> tui.Action {
 
 /// Opens an empty thread of the current agent. The host learns about it with the first message.
 pub fn App.new_thread(mut app: App) -> tui.Action {
-    if !app.permitted(.NewThread) || app.current.owner_id.is_empty() { return .Redraw }
+    app.new_thread_in(app.current.root())
+}
+
+/// The same for any agent or channel; its main conversation is not opened on the way.
+pub fn App.new_thread_in(mut app: App, owner: obt_model.ChatRef) -> tui.Action {
+    if owner.owner_id.is_empty() || !app.features.threads || !(owner.is_agent() || app.features.channel_threads) { return .Redraw }
     // An unsent first message is still there: it is that thread the user means.
-    if app.unsent_thread(app.current) is .Some(kept) {
+    if app.unsent_thread(owner) is .Some(kept) {
         app.switch_to(kept)
         return .Redraw
     }
     app.seq += 1
-    let chat = obt_model.ChatRef { kind: app.current.kind, owner_id: app.current.owner_id.clone(), thread_id: "${obt_model.DRAFT_THREAD}${app.seq}" }
+    let chat = obt_model.ChatRef { kind: owner.kind, owner_id: owner.owner_id.clone(), thread_id: "${obt_model.DRAFT_THREAD}${app.seq}" }
     app.switch_to(chat)
     .Redraw
 }
@@ -360,13 +369,60 @@ fn App.drop_empty_thread(mut app: App) -> bool {
     let c = app.chat_at(app.current)
     if !app.chats[c].draft.is_empty() || app.chats[c].entries.len() > 0 { return false }
     let empty = app.current.clone()
-    app.switch_to(empty.root())
+    app.step_back(empty.root())
     let kept: Vec<Chat> = []
     for chat in move std.mem.replace(mut app.chats, []) {
         if chat.chat != empty { kept.push(move chat) }
     }
     app.chats = move kept
     true
+}
+
+/// Leaves the conversation on screen for the main one of its agent or channel, or for the one seen
+/// before. A conversation the user has not opened here stays closed.
+pub fn App.step_back(mut app: App, root: obt_model.ChatRef) {
+    if app.opened.contains(root) {
+        app.switch_to(root)
+        return
+    }
+    let i = app.opened.len()
+    while i > 0 {
+        i -= 1
+        let before = app.opened[i].clone()
+        if before != app.current && app.still_there(before) {
+            app.switch_to(before)
+            return
+        }
+    }
+    app.no_chat()
+}
+
+priv fn App.still_there(app: App, chat: obt_model.ChatRef) -> bool {
+    if chat.is_agent() && app.agent_index(chat.owner_id).is_none() { return false }
+    if !chat.is_agent() && app.listed_channel(chat.owner_id).is_none() { return false }
+    chat.is_main() || (app.listed_thread(chat) is .Some(t) && t.state != .Archived)
+}
+
+/// Shows no conversation: the list has the keys, so that the user can choose one.
+priv fn App.no_chat(mut app: App) {
+    app.current = obt_model.ChatRef.main("")
+    app.restoring = false
+    app.armed_esc = false
+    app.card_disarm()
+    // An empty list may be a passing state of the host.
+    if app.agents.len() > 0 { app.forget_place() }
+    if app.panel == .None { let _ = app.focus_list() }
+}
+
+/// Notes that the user has this conversation open.
+priv fn App.note_opened(mut app: App, chat: obt_model.ChatRef) {
+    if chat.is_draft() { return }
+    let kept: Vec<obt_model.ChatRef> = []
+    for c in app.opened {
+        if c != chat { kept.push(c.clone()) }
+    }
+    kept.push(chat.clone())
+    app.opened = move kept
 }
 
 pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
@@ -382,6 +438,7 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
         if app.chats[old].entries.len() > 200 { app.reset_history(old) }
     }
     app.current = chat.clone()
+    app.note_opened(chat)
     app.restoring = false
     let c = app.chat_at(chat)
     // The host knows nothing of a new thread, so there is nothing to wait for.
@@ -424,6 +481,7 @@ priv fn App.drop_server(mut app: App) {
     app.current = obt_model.ChatRef.main("")
     app.panel = .None
     app.listed = false
+    app.opened = []
     app.restoring = false
     app.notice = ""
     app.armed_esc = false
@@ -745,6 +803,7 @@ priv fn App.agents_listed(mut app: App, move list: Vec<obt_model.Agent>) {
             thread_unread: a.thread_unread,
         })
     }
+    let first = !app.listed
     app.listed = true
     if app.restoring {
         // Whether a channel is still there only the list of channels tells.
@@ -757,7 +816,7 @@ priv fn App.agents_listed(mut app: App, move list: Vec<obt_model.Agent>) {
         return
     }
     // A channel on screen stays: the list of agents says nothing about it.
-    if app.current.is_agent() && app.current_agent().is_none() { app.open_first() }
+    if app.current.is_agent() && app.current_agent().is_none() && (first || !app.current.owner_id.is_empty()) { app.no_chat() }
 }
 
 /// Asks for the remembered conversation; what the user opened meanwhile stays open.
@@ -767,30 +826,15 @@ priv fn App.restore_chat(mut app: App) {
     app.panel = panel
 }
 
-/// The remembered conversation is gone.
+/// The remembered conversation is gone. No other one takes its place by itself.
 priv fn App.restore_failed(mut app: App) {
     app.restoring = false
-    if app.listed { app.open_first() } else { app.current = obt_model.ChatRef.main("") }
-}
-
-/// Opens the first agent, or the first channel of a server without agents.
-priv fn App.open_first(mut app: App) {
-    let panel = app.panel
-    app.open_first_chat()
-    app.panel = panel
-}
-
-priv fn App.open_first_chat(mut app: App) {
-    if app.agents.len() > 0 {
-        app.switch_to(obt_model.ChatRef.main(app.agents[0].id))
-        return
+    if app.listed {
+        app.no_chat()
+    } else {
+        app.current = obt_model.ChatRef.main("")
+        app.forget_place()
     }
-    for c in app.channels {
-        if c.archived || !c.parent_id.is_empty() { continue }
-        app.switch_to(obt_model.ChatRef.channel(c.id))
-        return
-    }
-    app.current = obt_model.ChatRef.main("")
 }
 
 /// The channels arrived: a remembered one is opened, or given up when it is no longer there.
@@ -803,8 +847,6 @@ priv fn App.channels_known(mut app: App) {
             }
         }
         app.restore_failed()
-    } else if app.listed && app.current.owner_id.is_empty() {
-        app.open_first()
     }
 }
 
@@ -839,6 +881,7 @@ priv fn App.thread_started(mut app: App, client_id: str, chat: obt_model.ChatRef
         app.chats[c].loaded = false
         if was_open {
             app.current = chat.clone()
+            app.note_opened(chat)
             app.emit(.OpenChat(chat.clone()))
         }
     }

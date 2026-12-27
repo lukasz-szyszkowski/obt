@@ -251,7 +251,7 @@ test "events of a server that was left are dropped" {
     app.receive(obt_model.Incoming { server_id: "s1", epoch: old, event: .Agents([agent("a1", "Stale")]) })
     assert app.agents.len() == 0 && app.chats.len() == 0
     app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: .Agents([agent("b1", "Fresh")]) })
-    assert app.agents.len() == 1 && app.current == on("b1")
+    assert app.agents.len() == 1 && app.current.owner_id.is_empty()
 }
 
 test "a message that failed on a server that was left waits there" {
@@ -261,12 +261,14 @@ test "a message that failed on a server that was left waits there" {
     app.choose_server(0)
     app.apply(.Online("home"))
     app.apply(.Agents([agent("a1", "Tester")]))
+    app.switch_to(on("a1"))
     type_text(mut app, "do not lose me")
     press(mut app, terminal.KEY_ENTER)
     let left = app.epoch
     app.choose_server(1)
     app.apply(.Online("office"))
     app.apply(.Agents([agent("a1", "Tester")]))
+    app.switch_to(on("a1"))
     app.receive(obt_model.Incoming { server_id: "s1", epoch: left, event: .SendFailed("test-1", "it is unknown whether the message arrived") })
     let screen = draw(mut t, mut app)
     assert screen.contains("Not sent to home") && !screen.contains("do not lose me")
