@@ -1217,7 +1217,7 @@ test "commands of threads, channels and folders keep the network loop going" {
         let channel = obt_model.ChatRef.channel("c1")
         let orders: Vec<obt_model.Command> = [
             obt_model.Command.LoadThreads(main_chat("a1")), obt_model.Command.OpenChat(side),
-            obt_model.Command.OpenChat(channel), obt_model.Command.Send(channel, "hello", "client-7"),
+            obt_model.Command.OpenChat(channel.clone()), obt_model.Command.Send(channel.clone(), "hello", "client-7"),
             obt_model.Command.MarkAllRead([channel]), obt_model.Command.CreateFolder("Work", ""),
             obt_model.Command.PlaceChat(main_chat("a1"), "", ""), obt_model.Command.SetPins(obt_model.PinSet { top: [], in_folder: [] }),
         ]
