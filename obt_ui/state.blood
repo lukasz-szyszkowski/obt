@@ -119,7 +119,7 @@ priv fn theme_word(mode: ThemeMode) -> str {
     }
 }
 
-priv fn App.place_on(app: App, server_id: str) -> Option<FileChat> {
+priv fn App.saved_place(app: App, server_id: str) -> Option<FileChat> {
     for p in app.saved.places {
         if p.server_id == server_id { return .Some(file_chat(p.chat)) }
     }
@@ -140,7 +140,7 @@ priv fn App.encode_state(app: App) -> str {
     for m in app.saved.servers {
         file.servers.push(FileServer {
             id: m.server_id.clone(),
-            chat: app.place_on(m.server_id),
+            chat: app.saved_place(m.server_id),
             collapsed: m.collapsed.clone(),
             expanded: m.expanded.clone(),
             unread: m.unread,

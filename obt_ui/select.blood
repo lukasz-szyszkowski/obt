@@ -230,8 +230,8 @@ priv fn App.unit_of(app: App, c: u64, at: TextAt) -> (TextAt, TextAt) {
     let lo = hit
     let hi = hit
     if glyphs[hit].letter {
-        while lo > 0 && same_word(glyphs[lo - 1], glyphs[lo]) { lo -= 1 }
-        while hi + 1 < glyphs.len() && same_word(glyphs[hi], glyphs[hi + 1]) { hi += 1 }
+        while lo > 0 && same_glyph_word(glyphs[lo - 1], glyphs[lo]) { lo -= 1 }
+        while hi + 1 < glyphs.len() && same_glyph_word(glyphs[hi], glyphs[hi + 1]) { hi += 1 }
     }
     (
         TextAt { entry: at.entry, line: glyphs[lo].line, col: glyphs[lo].from },
@@ -239,7 +239,7 @@ priv fn App.unit_of(app: App, c: u64, at: TextAt) -> (TextAt, TextAt) {
     )
 }
 
-priv fn same_word(a: Glyph, b: Glyph) -> bool {
+priv fn same_glyph_word(a: Glyph, b: Glyph) -> bool {
     a.letter && b.letter && a.cell == b.cell && !b.apart && (a.line != b.line || a.to == b.from)
 }
 

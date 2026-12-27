@@ -6,9 +6,7 @@ const WHEEL_LINES: i64 = 3
 // The click that brings the terminal window forward must not press anything.
 const FOCUS_CLICK_MS: u64 = 300
 const DOUBLE_CLICK_MS: u64 = 500
-// The list is 24 to 48 columns wide and leaves 60 for the conversation and one for the rule.
-const LIST_MIN: u64 = 24
-const LIST_MAX: u64 = 48
+// The list leaves 60 columns for the conversation and one for the rule.
 const LIST_REST: u64 = 61
 
 /// A mouse report of the terminal; `kind` is one of the `terminal.MOUSE_*` values.

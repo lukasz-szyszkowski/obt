@@ -255,7 +255,7 @@ priv fn deco(text: str, st: St) -> Span {
     Span { text: text.clone(), st, deco: true }
 }
 
-priv fn clickable(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.tokens.WidthMethod, move act: Act) {
+priv fn click_row(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.tokens.WidthMethod, move act: Act) {
     let s = span(ui.tokens.fit_with(text, if width > 2 { width - 2 } else { 1 }, .Right, wm), st)
     s.hit = .Some(move act)
     out.push(Line { spans: [deco("  ", St {}), move s] })
@@ -313,7 +313,7 @@ priv fn steps_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.Width
             }
         }
     }
-    clickable(mut out, head, St { ink: .Dim }, width, wm, .Expand("steps:${e.decor.steps_key}"))
+    click_row(mut out, head, St { ink: .Dim }, width, wm, .Expand("steps:${e.decor.steps_key}"))
     if !e.decor.steps_open { return }
     for i in 0..n {
         let bad = !e.decor.steps[i].error.is_empty()
@@ -330,7 +330,7 @@ priv fn steps_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.Width
 priv fn update_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.WidthMethod) {
     let n = e.decor.updates
     let head = "${if e.decor.updates_open { "▾" } else { "▸" }} $n ${if n == 1 { "update" } else { "updates" }}"
-    clickable(mut out, head, St { ink: .Dim }, width, wm, .Expand("updates:${e.decor.updates_key}"))
+    click_row(mut out, head, St { ink: .Dim }, width, wm, .Expand("updates:${e.decor.updates_key}"))
     for t in e.decor.update_texts {
         wrap(mut out, Flow.of(clean(t), St { ink: .Dim }), width, wm, [deco("    ", St {})], [deco("    ", St {})])
     }
@@ -505,13 +505,6 @@ priv fn Chat.relayout(mut c: Chat, held: Vec<Held>) {
 
 // ---- what belongs to which entry ----
 
-priv fn has_key(keys: Vec<str>, key: str) -> bool {
-    for k in keys {
-        if k == key { return true }
-    }
-    false
-}
-
 priv fn Chat.day_of(c: Chat, i: u64) -> i64 {
     if c.entries[i].at_s <= 0 { return 0 }
     (c.entries[i].at_s + c.zone_s) / 86400
@@ -544,7 +537,7 @@ priv fn Chat.arrange(mut c: Chat) {
             let list = groups.get(key) ?? []
             if list.len() == 0 { continue }
             let holder = answered.get(key) ?? list[list.len() - 1]
-            let open = has_key(c.opened, "updates:$key")
+            let open = c.opened.contains("updates:$key")
             for i in list {
                 if i != holder { next[i].folded = true }
             }
@@ -571,7 +564,7 @@ priv fn Chat.arrange(mut c: Chat) {
         next[at].steps_key = c.done[k].turn_id.clone()
         next[at].steps = c.done[k].steps.clone()
         next[at].seconds = c.done[k].seconds
-        next[at].steps_open = has_key(c.opened, "steps:${c.done[k].turn_id}")
+        next[at].steps_open = c.opened.contains("steps:${c.done[k].turn_id}")
     }
     if !c.turn_id.is_empty() && c.steps.len() > 0 && n > 0 {
         // Before the answer starts the steps stand under the message that asked.
@@ -580,7 +573,7 @@ priv fn Chat.arrange(mut c: Chat) {
         next[at].steps = c.steps.clone()
         next[at].seconds = 0
         next[at].running = true
-        next[at].steps_open = has_key(c.opened, "steps:${c.turn_id}")
+        next[at].steps_open = c.opened.contains("steps:${c.turn_id}")
     }
     c.arranged_turn = c.turn_id.clone()
     c.arranged_steps = c.steps_mark()
@@ -1065,7 +1058,7 @@ pub fn Chat.toggle(mut c: Chat, id: str, open: Option<bool>) {
     let keys: Vec<str> = []
     for i in 0..c.entries.len() {
         let here = block_keys(c.entries[i])
-        if has_key(here, id) {
+        if here.contains(id) {
             found = i
             keys.push(id.clone())
             break
@@ -1083,10 +1076,10 @@ pub fn Chat.toggle(mut c: Chat, id: str, open: Option<bool>) {
     // A row above the view comes to its top line.
     let screen = std.num.max<i64>(c.list.top(found) + head_line(c.entries[found], keys[0]) - c.view_offset(vh), 0)
 
-    let want = open ?? !has_key(c.opened, keys[0])
+    let want = open ?? !c.opened.contains(keys[0])
     let kept: Vec<str> = []
     for k in move std.mem.replace(mut c.opened, []) {
-        if !has_key(keys, k) { kept.push(move k) }
+        if !keys.contains(k) { kept.push(move k) }
     }
     if want {
         for k in keys { kept.push(k.clone()) }
