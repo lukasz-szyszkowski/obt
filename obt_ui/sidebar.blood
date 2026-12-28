@@ -56,6 +56,10 @@ pub struct Sidebar {
     priv hover: Option<(u64, u64)>
     // Threads of the conversation on screen that the user closed.
     priv shut: Vec<str>
+    // "owner/thread" of what the open list has shown, "owner/" for the unfolded threads of an
+    // owner, and of what was the current conversation. Both stay listed until folded.
+    priv shown: Vec<str>
+    priv visited: Vec<str>
     priv archive_open: Vec<str>
     // Owners whose threads were asked for.
     priv asked: Vec<str>
@@ -67,13 +71,25 @@ pub fn Sidebar.new() -> Sidebar {
     Sidebar {
         width: 0, hidden: false, expanded: [], all_threads: [], collapsed: [], filter: tui.TextInputState.single_line(), pick: 0, folded: [],
         server_id: "", picked: .None, top: .None, from: 0, page: 0, overflows: false, follow: true, current: "", waiting: .None, moved_ms: 0, hover: .None,
-        shut: [], archive_open: [], asked: [], cut: "",
+        shut: [], shown: [], visited: [], archive_open: [], asked: [], cut: "",
     }
 }
 
 fn Sidebar.is_shut(s: Sidebar, key: str) -> bool { s.shut.contains(key) }
 
 fn Sidebar.is_archive_open(s: Sidebar, key: str) -> bool { s.archive_open.contains(key) }
+
+fn Sidebar.was_shown(s: Sidebar, key: str, thread: str) -> bool { s.shown.contains("$key/$thread") }
+
+fn Sidebar.was_current(s: Sidebar, key: str, thread: str) -> bool { s.visited.contains("$key/$thread") }
+
+fn Sidebar.was_visited(s: Sidebar, key: str) -> bool {
+    let start = "$key/"
+    for x in s.visited {
+        if x.starts_with(start) { return true }
+    }
+    false
+}
 
 /// Columns of the list next to the conversation; 0 when it is not there.
 pub fn App.sidebar_width(app: App, cols: u64) -> u64 {
@@ -105,6 +121,7 @@ pub fn App.sidebar_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
     app.list_first_visit(height)
     let rows = app.tree_rows()
     app.list_ask_threads(rows)
+    app.list_remember(rows)
 
     let focused = app.panel == .Agents
     let current = "${app.current.owner_key()}/${app.current.thread_id}"
@@ -158,8 +175,39 @@ priv fn App.list_follow_server(mut app: App) {
     app.side.follow = true
     app.side.waiting = .None
     app.side.shut.clear()
+    app.side.shown.clear()
+    app.side.visited.clear()
     app.side.archive_open.clear()
     app.side.asked.clear()
+}
+
+/// Notes what is on screen, so that choosing or reading a conversation takes no row away.
+priv fn App.list_remember(mut app: App, rows: Vec<ListRow>) {
+    // What a filter shows is shown only while it is there.
+    if !app.side.filter.is_empty() { return }
+    if !app.current.owner_id.is_empty() { list_add(mut app.side.visited, "${app.current.owner_key()}/${app.current.thread_id}") }
+    let owner = ""
+    for r in rows {
+        let .OpenChat(chat) = r.act else { continue }
+        if r.kind == .Chat {
+            owner = if r.open { chat.owner_key() } else { "" }
+            if !owner.is_empty() { list_add(mut app.side.shown, "$owner/") }
+        } else if r.kind == .Thread && !owner.is_empty() && chat.owner_key() == owner {
+            list_add(mut app.side.shown, "$owner/${chat.thread_id}")
+        }
+    }
+}
+
+priv fn list_add(mut set: Vec<str>, value: str) {
+    if !set.contains(value) { set.push(value.clone()) }
+}
+
+priv fn list_drop_under(mut set: Vec<str>, start: str) {
+    let kept: Vec<str> = []
+    for x in set {
+        if !x.starts_with(start) { kept.push(x.clone()) }
+    }
+    set = move kept
 }
 
 /// The first time a server's folders are seen, closes those that do not fit.
@@ -747,12 +795,23 @@ priv fn App.list_fold_row(mut app: App, rows: Vec<ListRow>, open: bool) -> tui.A
 pub fn App.sidebar_act(mut app: App, act: Act) -> tui.Action {
     match act {
         .ToggleThreads(owner) => app.list_toggle_threads(owner),
-        .MoreThreads(owner) => { let _ = list_flip(mut app.side.all_threads, owner.owner_key()) },
-        .ToggleFolder(id) => { let _ = list_flip(mut app.side.collapsed, id) },
+        .MoreThreads(owner) => {
+            let key = owner.owner_key()
+            // "Show fewer" means it, also for the threads shown before.
+            if !list_flip(mut app.side.all_threads, key) {
+                list_drop_under(mut app.side.shown, "$key/")
+                if !app.side.is_shut(key) { app.side.shown.push("$key/") }
+            }
+        },
+        .ToggleFolder(id) => {
+            let _ = list_flip(mut app.side.collapsed, id)
+            app.side.visited.clear()
+        },
         .ToggleSidebar => { app.side.hidden = !app.side.hidden },
         .WiderSidebar => app.list_resize(2),
         .NarrowerSidebar => app.list_resize(-2),
-        .ShowArchived => app.list_archive(),
+        .ShowArchived => app.list_archive(app.current),
+        .ArchiveOf(owner) => app.list_archive(owner),
         .ListPage(down) => {
             let page = std.num.max<u64>(app.side.page, 2) - 1
             app.side.from = if down { app.side.from + page } else { app.side.from.saturating_sub(page) }
@@ -771,6 +830,8 @@ priv fn App.list_toggle_threads(mut app: App, owner: obt_model.ChatRef) {
     list_drop(mut app.side.expanded, key)
     list_drop(mut app.side.shut, key)
     if was_open {
+        list_drop_under(mut app.side.shown, "$key/")
+        list_drop_under(mut app.side.visited, "$key/")
         list_drop(mut app.side.archive_open, key)
         if app.current.same_owner(owner) { app.side.shut.push(move key) }
     } else {
@@ -787,10 +848,10 @@ priv fn App.list_resize(mut app: App, by: i64) {
     app.side.width = std.num.clamp<u64>(if to < 0 { 0 } else { to.to_u64() }, LIST_MIN, LIST_MAX)
 }
 
-/// Opens the archive of the chat on screen, then loads its older part, then closes it.
-priv fn App.list_archive(mut app: App) {
-    if !app.features.archived || app.current.owner_id.is_empty() { return }
-    let owner = app.current.root()
+/// Opens the archive of an agent or channel, then loads its older part, then closes it.
+priv fn App.list_archive(mut app: App, chat: obt_model.ChatRef) {
+    if !app.features.archived || chat.owner_id.is_empty() { return }
+    let owner = chat.root()
     let key = owner.owner_key()
     if !app.side.archive_open.contains(key) {
         app.side.archive_open.push(key.clone())

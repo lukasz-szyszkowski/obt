@@ -1,0 +1,233 @@
+namespace obt_ui
+
+// Choosing, opening and reading a conversation move no row and take none away. Only new activity
+// does.
+
+priv fn order_thread(id: str, minute: u64, unread: u64) -> obt_model.Thread {
+    let t = tree_thread_of(id, "Thread $id", .Idle, unread)
+    t.updated_at = "2026-12-27T13:${if minute < 10 { "0" } else { "" }}$minute:00Z"
+    t
+}
+
+/// Five threads of the log watcher, listed in no particular order; "a" is the newest.
+priv fn order_logs(mut app: App, unread: Vec<str>) {
+    let list: Vec<obt_model.Thread> = []
+    for (id, minute) in [("c", 30u64), ("e", 10), ("a", 50), ("d", 20), ("b", 40)] {
+        list.push(order_thread(id, minute, if unread.contains(id) { 2 } else { 0 }))
+    }
+    app.apply(.Threads(on("logs"), list))
+}
+
+/// The list is on screen; what it shows counts from now on.
+priv fn drawn(mut app: App) {
+    let _ = app.sidebar_rows(32, 80)
+}
+
+/// The rows under `name`.
+priv fn order_under(app: App, name: str) -> Vec<str> {
+    let rows = app.tree_rows()
+    let out: Vec<str> = []
+    let at = tree_find(app, name) + 1
+    while at < rows.len() && rows[at].depth > 0 {
+        out.push(rows[at].label.clone())
+        at += 1
+    }
+    out
+}
+
+/// What the user does and what the host then says: open, load, and the list with what is still
+/// unread.
+priv fn order_open(mut app: App, thread: str, unread: Vec<str>) {
+    let chat = tree_side("logs", thread)
+    let _ = app.perform(.OpenChat(chat.clone()))
+    drawn(mut app)
+    app.apply(.PageLoaded(obt_model.Page {
+        chat: chat.clone(), active_turn_id: "", revision: 1,
+        messages: [msg("m-$thread", .Assistant, "Done.")], older_cursor: "", older: false, turn_age_ms: 0,
+    }))
+    order_logs(mut app, unread)
+    drawn(mut app)
+}
+
+test "threads go by their last change, not by what waits or is unread" {
+    let app = tree_demo()
+    order_logs(mut app, ["c"])
+    app.switch_to(on("logs"))
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "… 2 more threads"]
+}
+
+test "reading unread threads one after another moves nothing" {
+    let app = tree_demo()
+    order_logs(mut app, ["c", "d", "e"])
+    app.switch_to(on("logs"))
+    drawn(mut app)
+    let before = tree_labels(app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "Thread d", "Thread e"]
+    let steps: Vec<(str, Vec<str>)> = [("c", ["d", "e"]), ("d", ["e"]), ("e", []), ("a", [])]
+    for step in steps {
+        let (id, left) = step
+        order_open(mut app, id, left)
+        assert tree_labels(app) == before
+        assert app.unread_of(tree_side("logs", id)) == 0
+    }
+}
+
+test "the current thread from outside the newest three takes no other row" {
+    let app = tree_demo()
+    order_logs(mut app, [])
+    app.switch_to(on("logs"))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "… 2 more threads"]
+    // As from the palette.
+    order_open(mut app, "e", [])
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "Thread e", "… 1 more thread"]
+    order_open(mut app, "b", [])
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "Thread e", "… 1 more thread"]
+}
+
+test "new activity moves a thread up and hides none that was shown" {
+    let app = tree_demo()
+    order_logs(mut app, [])
+    app.switch_to(on("logs"))
+    drawn(mut app)
+    app.apply(.Threads(on("logs"), [
+        order_thread("a", 50, 0), order_thread("b", 40, 0), order_thread("c", 30, 0), order_thread("d", 55, 1), order_thread("e", 10, 0),
+    ]))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread d", "Thread a", "Thread b", "Thread c", "… 1 more thread"]
+}
+
+test "folding an agent, showing fewer and another server forget what was shown" {
+    let app = tree_demo()
+    order_logs(mut app, ["e"])
+    app.switch_to(on("logs"))
+    drawn(mut app)
+    order_open(mut app, "e", [])
+    app.switch_to(on("logs"))
+    assert order_under(app, "Log Watcher Flash").contains("Thread e")
+
+    let _ = app.perform(.MoreThreads(on("logs")))
+    drawn(mut app)
+    let _ = app.perform(.MoreThreads(on("logs")))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "… 2 more threads"]
+
+    let _ = app.perform(.ToggleThreads(on("logs")))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash").len() == 0
+    let _ = app.perform(.ToggleThreads(on("logs")))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "… 2 more threads", "Archived…"]
+
+    app.apply(.Servers([server("s1", "vps-frankfurt", .Online), server("s2", "home", .Online)]))
+    app.choose_server(1)
+    drawn(mut app)
+    assert app.side.shown.len() == 0 && app.side.visited.len() == 0
+}
+
+test "choosing another agent or channel folds nothing that was on screen" {
+    let app = tree_demo()
+    order_logs(mut app, [])
+    app.switch_to(on("logs"))
+    drawn(mut app)
+    let before = tree_labels(app)
+    // A chat below, one above and a channel: the rows up to the chosen one stay where they were.
+    for chat in [on("meet"), on("specws"), obt_model.ChatRef.channel("c-pricing")] {
+        let _ = app.perform(.OpenChat(chat.clone()))
+        drawn(mut app)
+        assert tree_labels(app) == before
+    }
+    assert order_under(app, "Log Watcher Flash") == ["Thread a", "Thread b", "Thread c", "… 2 more threads"]
+}
+
+test "a chat of a closed folder keeps its rows when another is chosen" {
+    let app = tree_demo()
+    order_logs(mut app, [])
+    app.switch_to(tree_side("logs", "b"))
+    app.side.collapsed.push("ops")
+    drawn(mut app)
+    let before = tree_labels(app)
+    assert order_under(app, "Log Watcher Flash") == ["Thread b"]
+    let _ = app.perform(.OpenChat(on("meet")))
+    drawn(mut app)
+    assert tree_labels(app) == before
+    // Opening and closing the folder again leaves only the current conversation in it.
+    let _ = app.perform(.ToggleFolder("ops"))
+    drawn(mut app)
+    let _ = app.perform(.ToggleFolder("ops"))
+    drawn(mut app)
+    assert !tree_labels(app).contains("Log Watcher Flash")
+}
+
+test "the archive row of an agent folded open stays when another chat is chosen" {
+    let app = tree_demo()
+    order_logs(mut app, [])
+    app.switch_to(on("daily"))
+    let _ = app.perform(.ToggleThreads(on("logs")))
+    drawn(mut app)
+    let before = order_under(app, "Log Watcher Flash")
+    assert before.contains("Archived…")
+    let _ = app.perform(.OpenChat(on("logs")))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == before
+    let _ = app.perform(.OpenChat(on("meet")))
+    drawn(mut app)
+    assert order_under(app, "Log Watcher Flash") == before
+    // Its row opens its own archive, not the one of the conversation on screen.
+    let _ = app.take_commands()
+    let rows = app.tree_rows()
+    let at = tree_find(app, "Log Watcher Flash")
+    for i in at..rows.len() {
+        if rows[i].label == "Archived…" {
+            let _ = app.perform(rows[i].act.clone())
+            break
+        }
+    }
+    assert has(sent_commands(mut app), "archived logs") && app.current == on("meet")
+}
+
+test "threads of a channel go by their last change and stay when read" {
+    let app = tree_demo()
+    let launch = obt_model.ChatRef.channel("c-launch")
+    app.apply(.Threads(launch.clone(), [order_thread("old", 10, 1), order_thread("new", 50, 0)]))
+    app.switch_to(launch)
+    drawn(mut app)
+    assert order_under(app, "Launch room") == ["Thread new", "Thread old"]
+    let old = obt_model.ChatRef { kind: .Channel, owner_id: "c-launch", thread_id: "old" }
+    let _ = app.perform(.OpenChat(old))
+    app.apply(.Threads(launch.clone(), [order_thread("old", 10, 0), order_thread("new", 50, 0)]))
+    drawn(mut app)
+    assert order_under(app, "Launch room") == ["Thread new", "Thread old"]
+}
+
+test "Enter and a click take the thread that was on screen, though the list changed since" {
+    let t = tui.TestApp.new<u8>(100, 40)
+    let app = tree_demo()
+    app.side.collapsed = ["product", "backups", "research"]
+    order_logs(mut app, [])
+    app.switch_to(on("logs"))
+    let at = cell_of(draw(mut t, mut app), "Thread b")
+    // "c" moves above "b" before anything is drawn again.
+    app.apply(.Threads(on("logs"), [order_thread("a", 50, 0), order_thread("b", 40, 0), order_thread("c", 55, 0)]))
+    click(mut app, at)
+    assert app.current == tree_side("logs", "b")
+
+    let _ = app.focus_list()
+    drawn(mut app)
+    app.apply(.Threads(on("logs"), [order_thread("a", 59, 0), order_thread("b", 40, 0), order_thread("c", 55, 0)]))
+    press(mut app, terminal.KEY_ENTER)
+    assert app.current == tree_side("logs", "b")
+}
+
+test "the thread switcher lists threads by their last change" {
+    let app = tree_demo()
+    order_logs(mut app, ["d"])
+    app.switch_to(on("logs"))
+    let _ = app.open_palette(.Threads)
+    let titles: Vec<str> = []
+    for it in app.matches() {
+        if titles.len() == 6 { break }
+        titles.push(it.title.clone())
+    }
+    assert titles == ["Main", "Thread a", "Thread b", "Thread c", "Thread d", "Thread e"]
+}

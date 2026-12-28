@@ -230,7 +230,7 @@ priv fn by_keyboard(app: App, act: Act) -> bool {
         // Enter on their row of the list, or the palette.
         .OpenChat(chat) => in_list(app, act) || app.owner_label(chat) != "agent",
         .SelectServer(_) => in_registry(app, .Palette(.Servers)),
-        .ToggleThreads(_) | .MoreThreads(_) | .ToggleFolder(_) | .RestoreThread(_) => in_list(app, act),
+        .ToggleThreads(_) | .MoreThreads(_) | .ToggleFolder(_) | .RestoreThread(_) | .ArchiveOf(_) => in_list(app, act),
         // Alt+Enter on the row, F2 on a folder, entries of the menu.
         .Menu(_) | .RenameFolder(_) | .NewFolder(_) => true,
         // Enter in the list of names, in a window, on a message; digits on a question.

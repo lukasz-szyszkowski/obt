@@ -460,6 +460,7 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
         .StopAll => app.work_act(act),
         .PickMention(_) => app.mention_act(act),
         .ShowArchived => app.sidebar_act(act),
+        .ArchiveOf(_) => app.sidebar_act(act),
         .ToggleSidebar => app.sidebar_act(act),
         .WiderSidebar => app.sidebar_act(act),
         .NarrowerSidebar => app.sidebar_act(act),

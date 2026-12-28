@@ -232,14 +232,19 @@ priv fn App.thread_items(app: App, own: bool, mut out: Vec<PaletteItem>) {
         let owner = obt_model.ChatRef.main(a.id)
         if !own || !owner.same_owner(app.current) { app.threads_of(owner, mut out) }
     }
+    let loose: Vec<obt_model.Channel> = []
     for c in app.channels {
         if c.archived { continue }
         if c.parent_id.is_empty() {
             let owner = obt_model.ChatRef.channel(c.id)
             if !own || !owner.same_owner(app.current) { app.threads_of(owner, mut out) }
-            continue
+        } else {
+            loose.push(c.clone())
         }
-        // A thread of a channel that only the list of channels knows about.
+    }
+    // Threads of channels that only the list of channels knows about, in the order of the list.
+    loose.sort_by({ a, b => b.updated_at.cmp(a.updated_at) })
+    for c in loose {
         let chat = obt_model.ChatRef { kind: .Channel, owner_id: c.parent_id.clone(), thread_id: c.id.clone() }
         if app.listed_thread(chat).is_none() { app.thread_item(chat, c.name, c.updated_at, mut out) }
     }

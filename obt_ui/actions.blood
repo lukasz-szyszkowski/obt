@@ -37,6 +37,8 @@ pub enum Act {
     ArchiveThread
     RestoreThread(obt_model.ChatRef)
     ShowArchived
+    // The same from a row of the list, which names its agent or channel.
+    ArchiveOf(obt_model.ChatRef)
     NextWaiting
     PrevChat
     NextChat
@@ -337,6 +339,7 @@ fn App.permitted(app: App, act: Act) -> bool {
         .ArchiveThread => f.threads,
         .RestoreThread(_) => f.threads,
         .ShowArchived => f.archived,
+        .ArchiveOf(_) => f.archived,
         .ToggleThreads(owner) => if owner.is_agent() { f.threads } else { f.channel_threads },
         .MoreThreads(owner) => if owner.is_agent() { f.threads } else { f.channel_threads },
         .Pin(_) => f.pins,
@@ -416,6 +419,7 @@ fn needs_host(act: Act) -> bool {
         .Unpin(_) => true,
         .MoveToFolder(_) => true,
         .ShowArchived => true,
+        .ArchiveOf(_) => true,
         .RenameThread => true,
         .ArchiveThread => true,
         .Stop => true,
@@ -445,8 +449,7 @@ fn App.spec_of(app: App, move act: Act) -> Spec {
         },
         .OpenChat(chat) => ("open", app.chat_label(chat), "Open", "open", ""),
         .ToggleThreads(owner) => {
-            let open = app.side.expanded.contains(owner.owner_key())
-            let word = if open { "Collapse threads" } else { "Expand threads" }
+            let word = if app.threads_open(owner) { "Collapse threads" } else { "Expand threads" }
             ("threads", "$word of ${app.owner_label(owner)}", word, "threads", "")
         },
         .MoreThreads(_) => ("more-threads", "Show all threads", "Show all threads", "threads", ""),
@@ -484,6 +487,7 @@ fn App.spec_of(app: App, move act: Act) -> Spec {
         .ArchiveThread => ("archive", "Archive this thread", "Archive", "archive", "close hide"),
         .RestoreThread(_) => ("restore", "Restore thread", "Restore", "restore", "reopen"),
         .ShowArchived => ("archived", "Show archived threads", "Show archived", "archived", "closed old"),
+        .ArchiveOf(_) => ("archived", "Show archived threads", "Show archived", "archived", ""),
         .NextWaiting => ("next-waiting", "Go to next waiting chat", "Next waiting chat", "next waiting", "approval question attention"),
         .PrevChat => ("previous", "Previous chat", "Previous chat", "previous", "up agent"),
         .NextChat => ("next", "Next chat", "Next chat", "next", "down agent"),

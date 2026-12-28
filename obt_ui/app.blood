@@ -594,6 +594,8 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
         .Threads(owner, list) => {
             let safe: Vec<obt_model.Thread> = []
             for t in move list { safe.push(clean_thread(t)) }
+            // By the last change, which reading and renaming leave alone; ties stay as listed.
+            safe.sort_by({ a, b => b.updated_at.cmp(a.updated_at) })
             app.threads.insert(owner.owner_key(), move safe)
         },
         .ArchivedThreads(page) => app.archive_listed(move page),

@@ -123,8 +123,8 @@ priv fn tree_demo() -> App {
     app.apply(.Pins(obt_model.PinSet { top: [obt_model.ChatRef.channel("c-launch"), on("daily")], in_folder: [] }))
     app.apply(.Threads(obt_model.ChatRef.channel("c-launch"), [tree_thread_of("banner-sizes", "Banner sizes", .Idle, 0)]))
     app.apply(.Threads(on("release"), [
-        tree_thread_of("changelog", "Changelog 0.4", .Running, 0),
         tree_thread_of("flaky", "Fix flaky deploy", .Running, 0),
+        tree_thread_of("changelog", "Changelog 0.4", .Running, 0),
         tree_thread_of("rollback", "Rollback plan", .Idle, 3),
         tree_thread_of("old1", "Rotate the keys", .Idle, 0),
         tree_thread_of("old2", "Disk space", .Idle, 0),
@@ -251,29 +251,28 @@ test "a closed folder keeps the current conversation and hides the folders insid
     assert !ops.open && ops.marks.permit && ops.marks.unread == 2
 }
 
-test "a chat shows three threads: waiting, working and unread first" {
+test "a chat shows its newest three threads and each that waits, works or is unread" {
     let app = tree_demo()
     app.apply(.Threads(on("release"), [
         tree_thread_of("a", "Idle one", .Idle, 0),
-        tree_thread_of("b", "Unread one", .Idle, 1),
-        tree_thread_of("c", "Working one", .Running, 0),
+        tree_thread_of("b", "Idle two", .Idle, 0),
+        tree_thread_of("c", "Idle three", .Idle, 0),
+        tree_thread_of("d", "Idle four", .Idle, 0),
+        tree_thread_of("e", "Unread one", .Idle, 1),
+        tree_thread_of("f", "Working one", .Running, 0),
         tree_thread_of("flaky", "Fix flaky deploy", .Idle, 0),
-        tree_thread_of("d", "Idle two", .Idle, 0),
         tree_thread_of("gone", "Archived one", .Archived, 4),
     ]))
     let at = tree_find(app, "Release Helper Sonnet")
     let labels = tree_labels(app)
-    assert labels[at + 1] == "> Fix flaky deploy" && labels[at + 2] == "> Working one" && labels[at + 3] == "> Unread one"
-    assert labels[at + 4] == "> … 2 more threads" && !labels.contains("> Archived one")
-
-    // The current thread is always among the three.
-    app.switch_to(tree_side("release", "d"))
-    let with_current = tree_labels(app)
-    assert with_current[at + 1] == "> Fix flaky deploy" && with_current[at + 2] == "> Working one" && with_current[at + 3] == "> Idle two"
+    assert labels[at + 1] == "> Idle one" && labels[at + 2] == "> Idle two" && labels[at + 3] == "> Idle three"
+    // "Fix flaky deploy" waits and is on screen.
+    assert labels[at + 4] == "> Unread one" && labels[at + 5] == "> Working one" && labels[at + 6] == "> Fix flaky deploy"
+    assert labels[at + 7] == "> … 1 more thread" && !labels.contains("> Idle four") && !labels.contains("> Archived one")
 
     let _ = app.perform(.MoreThreads(on("release")))
     let all = tree_labels(app)
-    assert all[at + 6] == "> … show fewer" && all.contains("> Idle one")
+    assert all[at + 4] == "> Idle four" && all[at + 8] == "> … show fewer"
 }
 
 test "nine or more unread, unknown folder, a loop of parents and three levels" {
