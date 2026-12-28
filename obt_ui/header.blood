@@ -109,11 +109,7 @@ priv fn App.header_parts(app: App, p: Path, narrow: bool, permit: bool) -> (Line
 /// of the connection and the number of those who wait never go.
 pub fn App.header_row(mut app: App, cols: u64) -> Line {
     let narrow = app.sidebar_width(cols) == 0
-    let waiting = app.waiting()
-    let permit = false
-    for w in waiting {
-        if w.kind == .Approval { permit = true }
-    }
+    let (waiting, permit) = app.waiting_sum()
     let members = app.member_count()
     let left_s = app.retry_left()
     let state = match app.link {
@@ -126,7 +122,7 @@ pub fn App.header_row(mut app: App, cols: u64) -> Line {
         owner: app.header_owner(),
         thread: if app.current.owner_id.is_empty() { "" } else { app.thread_step() },
         members: if members > 0 { "$members ${if members == 1 { "member" } else { "members" }}" } else { "" },
-        waiting: if waiting.len() == 0 { "" } else if narrow { "${waiting.len()}" } else { "${waiting.len()} waiting" },
+        waiting: if waiting == 0 { "" } else if narrow { "$waiting" } else { "$waiting waiting" },
         state: move state,
         signs: true,
     }
@@ -144,7 +140,7 @@ pub fn App.header_row(mut app: App, cols: u64) -> Line {
             0 => p.thread = app.shorter(thread, app.over_of(thread, p.thread, over), 14),
             1 => p.server = app.shorter(server, app.over_of(server, p.server, over), 8),
             2 => { if app.link == .Online { p.state = "" } else if app.link == .Offline { p.state = "offline" } },
-            3 => { if waiting.len() > 0 { p.waiting = "${waiting.len()}" } },
+            3 => { if waiting > 0 { p.waiting = "$waiting" } },
             4 => p.members = "",
             5 => p.owner = app.shorter(owner, app.over_of(owner, p.owner, over), 12),
             6 => p.thread = app.shorter(thread, app.over_of(thread, p.thread, over), 6),
@@ -232,12 +228,8 @@ pub fn App.footer_row(app: App, cols: u64) -> Line {
 pub fn App.title(app: App) -> str {
     let out = "obt"
     if app.screen != .Chats { return out }
-    let waiting = app.waiting()
-    let permit = false
-    for w in waiting {
-        if w.kind == .Approval { permit = true }
-    }
-    if waiting.len() > 0 { out.push(" · ${if permit { "!" } else { "?" }} ${waiting.len()}") }
+    let (waiting, permit) = app.waiting_sum()
+    if waiting > 0 { out.push(" · ${if permit { "!" } else { "?" }} $waiting") }
     if !app.current.owner_id.is_empty() { out.push(" · ${app.chat_label(app.current)}") }
     out
 }

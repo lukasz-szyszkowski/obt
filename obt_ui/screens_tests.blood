@@ -228,6 +228,7 @@ priv fn by_keyboard(app: App, act: Act) -> bool {
         | .MarkRead(_) | .Pin(_) | .Unpin(_) | .MoveToFolder(_) => in_registry(app, act),
         .List | .Undo | .Help | .Quit | .Close | .Allow | .Deny => !keys_of(act).is_empty(),
         // Enter on their row of the list, or the palette.
+        .OpenElsewhere(_, _) => in_list(app, act),
         .OpenChat(chat) => in_list(app, act) || app.owner_label(chat) != "agent",
         .SelectServer(_) => in_registry(app, .Palette(.Servers)),
         .ToggleThreads(_) | .MoreThreads(_) | .ToggleFolder(_) | .RestoreThread(_) | .ArchiveOf(_) => in_list(app, act),

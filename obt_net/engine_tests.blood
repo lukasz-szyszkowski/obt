@@ -47,6 +47,14 @@ priv struct FakeHost {
     refused: Map<str, u64>
     /// The events themselves, for what `events` leaves out.
     raw: Vec<obt_model.Event>
+    /// The account the engine borrows from.
+    desk: Desk
+    /// In hub_tests the hub stands between: events and jobs are left here for it.
+    between: bool
+    passed: Vec<obt_model.Incoming>
+    jobs: Vec<Job>
+    /// Nothing answers at the address of the server.
+    dead: bool
 }
 
 priv fn fake_host() -> FakeHost {
@@ -67,6 +75,11 @@ priv fn fake_host() -> FakeHost {
         answers: Map.new(),
         refused: Map.new(),
         raw: [],
+        desk: Desk.new(TEST_DIR),
+        between: false,
+        passed: [],
+        jobs: [],
+        dead: false,
     }
 }
 
@@ -224,6 +237,7 @@ priv fn elsewhere(chat: obt_model.ChatRef) -> str {
 }
 
 priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
+    if h.between { h.passed.push(incoming.clone()) }
     h.sources.push("${incoming.server_id} ${incoming.epoch}")
     h.raw.push(incoming.event.clone())
     let line = match incoming.event {
@@ -273,9 +287,37 @@ priv fn note(mut h: FakeHost, incoming: obt_model.Incoming) {
     h.events.push(line)
 }
 
+/// Gives the desk a job and the engine what comes of it, the way the hub does for a single server.
+priv fn desk_job(mut e: Engine, mut h: FakeHost, move job: Job)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if h.between {
+        h.jobs.push(move job)
+        return
+    }
+    h.desk.work(job)
+    for said in h.desk.take_said() {
+        match said {
+            .Tell(event) => {
+                note(mut h, obt_model.Incoming { server_id: "", epoch: 0, event: event.clone() })
+                if event is .SessionExpired { e.leave() }
+            },
+            .Lent(_, lent) => e.leased(lent),
+            .ListFailed(why, _) => note(mut h, obt_model.Incoming { server_id: "", epoch: 0, event: .Offline(why.clone(), 1) }),
+            .SignedOut => (),
+        }
+    }
+}
+
+/// Reads the saved session and lists the servers.
+priv fn signed_in(mut e: Engine, mut h: FakeHost)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    desk_job(mut e, mut h, .Open)
+    pump(mut e, mut h)?
+}
+
 /// Carries out engine actions the way the network loop would, with the fake servers answering,
 /// until nothing is left to do.
-priv fn pump(mut e: Engine, mut h: FakeHost) needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+priv fn pump(mut e: Engine, mut h: FakeHost) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
     loop {
         flush_host(mut e, mut h)
         let ready = e.take_events()
@@ -284,8 +326,16 @@ priv fn pump(mut e: Engine, mut h: FakeHost) needs { std.sys.Clock, std.sys.Rand
         if actions.len() == 0 { break }
         for i in 0..actions.len() {
             match actions[i] {
+                .Borrow => desk_job(mut e, mut h, .Lend(0, e.server.clone())),
+                .Spent(access) => desk_job(mut e, mut h, .Spent(access.clone())),
+                .Doubt(session) => desk_job(mut e, mut h, .Doubt(session.clone())),
                 .Drop => h.link = .None,
-                .DialSignal(_) => (),
+                .DialSignal(_) => {
+                    if h.dead {
+                        e.socket_failed("no answer", 0)
+                        break
+                    }
+                },
                 .DialRelay(_) => (),
                 .Signal(text) => {
                     if json_text(text, "type") == "hello" {
@@ -319,14 +369,15 @@ priv fn pump(mut e: Engine, mut h: FakeHost) needs { std.sys.Clock, std.sys.Rand
 }
 
 priv fn host_event(mut e: Engine, mut h: FakeHost, payload: str)
-    needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
     queue_event(mut h, payload)?
     pump(mut e, mut h)?
 }
 
 priv fn command(mut e: Engine, mut h: FakeHost, move order: obt_model.Command)
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
-    let _ = e.command(order)
+    // Which server is on screen is decided by the hub, which gives the engine the server to open.
+    if order is .SelectServer(id, epoch) { e.open(id, id, epoch, false) } else { e.command(order) }
     pump(mut e, mut h)?
 }
 
@@ -357,8 +408,8 @@ priv fn retry(mut e: Engine, mut h: FakeHost) -> u64
 priv fn connected(mut h: FakeHost) -> Engine
     needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
     saved_session()?
-    let e = Engine.new(TEST_DIR)
-    e.start()
+    let e = Engine.new()
+    signed_in(mut e, mut h)?
     command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
     pass(mut e, mut h, 0)?
     assert e.phase == Phase.Online
@@ -577,22 +628,6 @@ test "an expired account session signs out and stops retrying" {
     }
 }
 
-test "a session that has expired before start signs out" {
-    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, REJECTED)
-        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, REJECTED)
-        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
-        saved_session()?
-        let h = fake_host()
-        let e = Engine.new(TEST_DIR)
-        e.start()
-        pump(mut e, mut h)?
-        assert count(h.events, "SessionExpired") == 1 && count_containing(h.events, "Offline") == 0
-        assert load(TEST_DIR, "session") is .None && e.next_deadline() == NEVER
-    }
-}
-
 test "waiting questions and approvals are restored on connect and cleared once resolved" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
@@ -719,8 +754,8 @@ test "an event before the version check does not make the loop spin" {
         saved_session()?
         let h = fake_host()
         h.muted = "/v1/compatibility"
-        let e = Engine.new(TEST_DIR)
-        e.start()
+        let e = Engine.new()
+        signed_in(mut e, mut h)?
         command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         assert e.phase == Phase.Auth
@@ -736,7 +771,7 @@ test "an answer to a question is sent with the raw request id" {
         let e = connected(mut h)?
         forget_seen(mut h)
         let answers: Vec<obt_model.Answer> = [obt_model.Answer { question_id: "q1", values: ["Yes", "No"] }]
-        command(mut e, mut h, obt_model.Command.AnswerPrompt("41", answers))?
+        command(mut e, mut h, obt_model.Command.AnswerPrompt(TEST_HOST, "41", answers))?
         assert body_of(h, "POST /v1/prompts/respond") == r#"{"requestId":41,"answers":{"q1":["Yes","No"]}}"#
         host_event(mut e, mut h, r#"{"type":"agent-input-resolved","agentId":"a1","requestId":41}"#)?
         assert count(h.events, "InputResolved 41") == 1 && count_containing(h.events, "Failure") == 0
@@ -748,10 +783,10 @@ test "an approval is accepted or declined" {
         let h = fake_host()
         let e = connected(mut h)?
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.AnswerApproval("\"p-7\"", true))?
+        command(mut e, mut h, obt_model.Command.AnswerApproval(TEST_HOST, "\"p-7\"", true))?
         assert body_of(h, "POST /v1/approvals/respond") == r#"{"requestId":"p-7","decision":"accept"}"#
         forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.AnswerApproval("7", false))?
+        command(mut e, mut h, obt_model.Command.AnswerApproval(TEST_HOST, "7", false))?
         assert body_of(h, "POST /v1/approvals/respond") == r#"{"requestId":7,"decision":"decline"}"#
     }
 }
@@ -817,22 +852,6 @@ test "a failed older page is reported for its agent and asked for again only on 
     }
 }
 
-test "logout ends the relay session, signs out and forgets the server" {
-    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
-        let h = fake_host()
-        let e = connected(mut h)?
-        http.ClientStubCtrl.clear_requests()
-        forget_seen(mut h)
-        command(mut e, mut h, obt_model.Command.Logout)?
-        let calls = account_calls()
-        assert count_containing(calls, "/v2/remote/sessions/session-1/end") == 1
-        assert count_containing(calls, "/v1/auth/logout") == 1
-        assert count(h.events, "LoggedOut") == 1
-        assert load(TEST_DIR, "session") is .None
-        assert e.phase == Phase.Idle && e.next_deadline() == NEVER
-    }
-}
-
 test "go-away reconnects before the server leaves, without an error" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
@@ -869,46 +888,6 @@ test "after sessions-ended a new relay session is created" {
     }
 }
 
-/// Replies to the host list and to the session check; status 0 means no answer at all.
-priv struct Outage {
-    hosts_status: u16
-    hosts_body: str
-    me_status: u16
-    me_body: str
-}
-
-test "trouble with the service never drops the saved session" {
-    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
-        let cases: Vec<Outage> = [
-            Outage { hosts_status: 0u16, hosts_body: "", me_status: 0u16, me_body: "" },
-            Outage { hosts_status: 500u16, hosts_body: BROKEN, me_status: 401u16, me_body: REJECTED },
-            Outage { hosts_status: 429u16, hosts_body: LIMITED, me_status: 401u16, me_body: REJECTED },
-            Outage { hosts_status: 403u16, hosts_body: REJECTED, me_status: 401u16, me_body: REJECTED },
-            Outage { hosts_status: 200u16, hosts_body: PORTAL, me_status: 401u16, me_body: REJECTED },
-            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 0u16, me_body: "" },
-            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 500u16, me_body: BROKEN },
-            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 429u16, me_body: LIMITED },
-            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 401u16, me_body: PORTAL },
-            Outage { hosts_status: 401u16, hosts_body: PORTAL, me_status: 200u16, me_body: "{}" },
-        ]
-        for i in 0..cases.len() {
-            http.ClientStubCtrl.clear_routes()
-            if cases[i].hosts_status > 0u16 {
-                http.ClientStubCtrl.on_get("/v2/remote/hosts/", cases[i].hosts_status, cases[i].hosts_body)
-            }
-            if cases[i].me_status > 0u16 { http.ClientStubCtrl.on_get("/v1/me", cases[i].me_status, cases[i].me_body) }
-            saved_session()?
-            let h = fake_host()
-            let e = Engine.new(TEST_DIR)
-            e.start()
-            pump(mut e, mut h)?
-            assert count(h.events, "SessionExpired") == 0 && count_containing(h.events, "Offline") == 1
-            assert load(TEST_DIR, "session") is .Some(_)
-            assert e.next_deadline() != NEVER
-        }
-    }
-}
-
 test "a refusal for a new relay session alone does not sign out" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         http.ClientStubCtrl.clear_routes()
@@ -917,8 +896,8 @@ test "a refusal for a new relay session alone does not sign out" {
         http.ClientStubCtrl.on_get("/v1/me", 200u16, "{}")
         saved_session()?
         let h = fake_host()
-        let e = Engine.new(TEST_DIR)
-        e.start()
+        let e = Engine.new()
+        signed_in(mut e, mut h)?
         command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         assert count(h.events, "SessionExpired") == 0 && count_containing(h.events, "Offline") == 1
@@ -941,8 +920,8 @@ test "a rejected session leaves a pending code and a newer sign-in alone" {
         saved_session()?
         save(TEST_DIR, "challenge", r#"{"email":"user@example.com","challengeId":"c1"}"#)?
         let h = fake_host()
-        let e = Engine.new(TEST_DIR)
-        e.start()
+        let e = Engine.new()
+        signed_in(mut e, mut h)?
         pump(mut e, mut h)?
         assert count(h.events, "SessionExpired") == 1
         assert load(TEST_DIR, "session") is .None && load(TEST_DIR, "challenge") is .Some(_)
@@ -1083,8 +1062,8 @@ test "switching servers in the middle of connecting drops the first attempt" {
         saved_session()?
         let h = fake_host()
         h.muted = "/v1/compatibility"
-        let e = Engine.new(TEST_DIR)
-        e.start()
+        let e = Engine.new()
+        signed_in(mut e, mut h)?
         command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         assert e.phase == Phase.Auth
@@ -1099,8 +1078,8 @@ test "switching servers in the middle of connecting drops the first attempt" {
 
         // Two choices in a row, before anything was dialled.
         forget_seen(mut h)
-        let _ = e.command(obt_model.Command.SelectServer(TEST_HOST, 3))
-        let _ = e.command(obt_model.Command.SelectServer(OTHER_HOST, 4))
+        e.open(TEST_HOST, "Server", 3, false)
+        e.open(OTHER_HOST, "Other", 4, false)
         pump(mut e, mut h)?
         pass(mut e, mut h, 0)?
         assert e.phase == Phase.Online && count(h.events, "Online") == 1
@@ -1134,8 +1113,8 @@ test "a request that came before the agent list moves to the main chat" {
         let h = fake_host()
         h.agents = r#"[{"id":"a1","name":"Alpha","threadId":"th-main"}]"#
         h.muted = "/v1/compatibility"
-        let e = Engine.new(TEST_DIR)
-        e.start()
+        let e = Engine.new()
+        signed_in(mut e, mut h)?
         command(mut e, mut h, obt_model.Command.SelectServer(TEST_HOST, 1))?
         pass(mut e, mut h, 0)?
         let compatibility = h.ids[h.ids.len() - 1].clone()
@@ -1196,25 +1175,6 @@ test "thread commands are answered while threads are not supported" {
     }
 }
 
-test "the state file is read at start, written on request and erased at sign-out" {
-    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
-        saved_session()?
-        save_state(TEST_DIR, r#"{"v":1}"#)?
-        let h = fake_host()
-        let e = Engine.new(TEST_DIR)
-        e.start()
-        pump(mut e, mut h)?
-        assert h.events[0] == "StateLoaded {\"v\":1}"
-        command(mut e, mut h, obt_model.Command.SaveState(r#"{"v":2}"#))?
-        assert load_state(TEST_DIR) == r#"{"v":2}"#
-        command(mut e, mut h, obt_model.Command.Logout)?
-        assert load_state(TEST_DIR) == ""
-        // A save that was already on its way does not bring the file back.
-        command(mut e, mut h, obt_model.Command.SaveState(r#"{"v":3}"#))?
-        assert load_state(TEST_DIR) == ""
-    }
-}
-
 test "commands of threads, channels and folders keep the network loop going" {
     provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
         let h = fake_host()
@@ -1229,9 +1189,10 @@ test "commands of threads, channels and folders keep the network loop going" {
         ]
         for i in 0..orders.len() {
             assert !(route_of(orders[i]) is .Engine)
-            assert e.command(orders[i])
+            e.command(orders[i])
         }
-        assert !e.command(obt_model.Command.Quit)
+        pump(mut e, mut h)?
+        assert e.phase == Phase.Online
     }
 }
 

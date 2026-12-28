@@ -32,18 +32,20 @@ pub struct Ask {
     pub since_ms: u64
     // A new number for every card: a click or key meant for one never reaches another.
     pub serial: u64
+    // The server that asks. Ids repeat between servers, so the answer names it.
+    pub server_id: str
 }
 
 pub fn Ask.approval(move permit: obt_model.Approval) -> Ask {
     let id = permit.request_id.clone()
     let none = obt_model.Prompt { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", questions: [] }
-    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none), since_ms: 0, serial: 0 }
+    Ask { request_id: id, is_permit: true, permit, query: PromptState.new(move none), since_ms: 0, serial: 0, server_id: "" }
 }
 
 pub fn Ask.question(move prompt: obt_model.Prompt) -> Ask {
     let id = prompt.request_id.clone()
     let none = obt_model.Approval { request_id: "", chat: obt_model.ChatRef.main(""), agent_id: "", kind: "", command: "", cwd: "", reason: "", detail: "" }
-    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt), since_ms: 0, serial: 0 }
+    Ask { request_id: id, is_permit: false, permit: move none, query: PromptState.new(move prompt), since_ms: 0, serial: 0, server_id: "" }
 }
 
 /// Id of the agent that asks.
@@ -193,8 +195,9 @@ pub fn App.prompt_asked(mut app: App, move prompt: obt_model.Prompt) {
     let c = app.chat_at(chat)
     let first = app.chats[c].cards.asks.len() == 0
     let ask = Ask.question(move shown)
-    ask.since_ms = app.wall_ms
+    ask.since_ms = app.first_seen(request_id)
     ask.serial = app.next_serial()
+    ask.server_id = app.server_id.clone()
     app.chats[c].cards.asks.push(move ask)
     if first { app.chats[c].cards.focus = app.composer_empty(c) }
 }
@@ -222,7 +225,7 @@ pub fn App.approval_asked(mut app: App, move approval: obt_model.Approval) {
     let chat = approval.chat.clone()
     let id = approval.request_id.clone()
     let held = app.find_ask(chat, id)
-    let since = app.wall_ms
+    let since = app.first_seen(id)
     let serial: u64 = 0
     if held is .Some(from) {
         for i in 0..app.chats[from].cards.asks.len() {
@@ -240,6 +243,7 @@ pub fn App.approval_asked(mut app: App, move approval: obt_model.Approval) {
     let c = app.chat_at(chat)
     let ask = Ask.approval(move approval)
     ask.since_ms = since
+    ask.server_id = app.server_id.clone()
     ask.serial = if serial == 0 { app.next_serial() } else { serial }
     app.chats[c].cards.asks.push(move ask)
 }
@@ -719,7 +723,7 @@ priv fn App.decide(mut app: App, c: u64, allow: bool, by_key: bool) {
         }
     }
     let id = app.chats[c].cards.asks[0].request_id.clone()
-    app.emit(.AnswerApproval(id.clone(), allow))
+    app.emit(.AnswerApproval(app.chats[c].cards.asks[0].server_id.clone(), id.clone(), allow))
     let _ = app.take_ask(c, id)
 }
 
@@ -891,7 +895,7 @@ priv fn App.query_key(mut app: App, c: u64, k: Key) -> bool {
         .Used => true,
         .Finished => {
             let id = app.chats[c].cards.asks[0].request_id.clone()
-            app.emit(.AnswerPrompt(id.clone(), app.chats[c].cards.asks[0].query.answers.clone()))
+            app.emit(.AnswerPrompt(app.chats[c].cards.asks[0].server_id.clone(), id.clone(), app.chats[c].cards.asks[0].query.answers.clone()))
             let _ = app.take_ask(c, id)
             true
         },

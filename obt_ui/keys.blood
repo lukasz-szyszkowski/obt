@@ -443,6 +443,10 @@ pub fn App.perform(mut app: App, move act: Act) -> tui.Action {
             app.switch_to(chat)
             .Redraw
         },
+        .OpenElsewhere(server, chat) => {
+            app.go_elsewhere(server, chat)
+            .Redraw
+        },
         .ToggleThreads(_) => app.sidebar_act(act),
         .MoreThreads(_) => app.sidebar_act(act),
         .ToggleFolder(_) => app.sidebar_act(act),

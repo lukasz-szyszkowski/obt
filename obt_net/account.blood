@@ -3,6 +3,8 @@ namespace obt_net
 // HTTPS to the account service and the directory. Requests carry the short-lived access token;
 // the session token goes to the sign-in and relay session routes, and wherever the access token
 // is refused or cannot be had. The saved session is only dropped when `/v1/me` rejects it.
+//
+// `Account` is owned by desk.blood alone. A connection gets a `Pass` (pass.blood) for its own calls.
 
 const API: str = "https://api.openbot.run"
 const SESSION_FILE: str = "session"
@@ -31,12 +33,6 @@ pub struct Account {
     session: str
     access: str
     access_until_ms: u64
-}
-
-pub struct Ticket {
-    pub session_id: str
-    pub ticket: str
-    pub signal_url: str
 }
 
 fn network_error() -> ApiError {
@@ -185,7 +181,7 @@ pub fn Account.forget_rejected(a: Account) needs { std.sys.Fs } {
     let _ = erase(a.dir, SESSION_FILE)
 }
 
-/// Removes the session from disk; revoking it on the server is best effort.
+/// Revokes the session, as far as the service can be reached, and removes it from disk.
 pub fn Account.sign_out(a: Account) needs { http.Client, std.sys.Fs } {
     // Best effort: the local session goes away even when the service cannot be reached.
     let _ = try { let _ = http_call(Verb.Post, "/v1/auth/logout", bearer_header(a.session), "")?; true } catch {
@@ -336,61 +332,4 @@ fn save_pins(dir: str, pins: Map<str, str>) needs { std.sys.Fs } fails { LinkErr
     for (id, key) in pins.entries() { w.field_str(id, key) }
     w.end_object()
     save(dir, HOSTS_FILE, w.finish())?
-}
-
-fn client_key_body(host_id: str, client_pem: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    if host_id.len() > 0 { w.field_str("hostId", host_id) }
-    w.field_str("clientPublicKey", client_pem)
-    w.end_object()
-    w.finish()
-}
-
-fn ticket_of(session_id: str, c: std.json.Cursor) -> Ticket fails { std.json.Bad } {
-    Ticket { session_id: session_id.clone(), ticket: c.str_or("ticket", "")?, signal_url: c.str_or("signalUrl", "")? }
-}
-
-/// Ticket for the existing relay session, or for a new one when there is none.
-pub fn Account.ticket(mut a: Account, host_id: str, client_pem: str, session_id: str) -> Ticket
-    needs { http.Client, std.sys.Clock } fails { ApiError } {
-    if session_id.len() > 0 {
-        let path = "/v2/remote/sessions/${path_part(session_id)}/ticket"
-        let renewed: Result<str, ApiError> = try { .Ok(a.authorized(Verb.Post, path, client_key_body("", client_pem))?) } catch {
-            error => .Err(error),
-        }
-        match renewed {
-            .Ok(reply) => return try { ticket_of(session_id, std.json.Cursor.new(reply))? } catch {
-                std.json.Bad { .. } => fail bad_reply(),
-            },
-            .Err(error) => {
-                if error.status != 403 && error.status != 404 {
-                    fail ApiError { status: error.status, code: error.code.clone(), message: error.message.clone() }
-                }
-            },
-        }
-    }
-    // The service accepts only the session token on this route.
-    let reply = a.with_session(Verb.Post, "/v2/remote/sessions/", client_key_body(host_id, client_pem))?
-    try {
-        let json = std.json.Cursor.new(reply)
-        let id = json.str_or("sessionId", "")?
-        if json.opt_field("sessionTicket")? is .Some(inner) {
-            if inner.kind()? is .Object { return ticket_of(id, inner)? }
-        }
-        let path = "/v2/remote/sessions/${path_part(id)}/ticket"
-        let extra = a.authorized(Verb.Post, path, client_key_body("", client_pem))?
-        ticket_of(id, std.json.Cursor.new(extra))?
-    } catch {
-        std.json.Bad { .. } => fail bad_reply(),
-        ApiError { status, code, message } => fail ApiError { status, code, message },
-    }
-}
-
-/// Tells the service the relay session is over. `false` when it could not; it then expires on its own.
-pub fn Account.end_session(mut a: Account, session_id: str) -> bool needs { http.Client, std.sys.Clock } {
-    try {
-        let _ = a.authorized(Verb.Post, "/v2/remote/sessions/${path_part(session_id)}/end", "")?
-        true
-    } catch { ApiError { .. } => false }
 }

@@ -1,0 +1,254 @@
+namespace obt_net
+
+// A server the user is not on. Its connection is a whole one, but the engine keeps only agents,
+// counts and requests, and tells only `ServerChanged`. It opens no conversation, marks nothing as
+// read and answers nothing: `Engine.command` takes no command while it watches. When the server is
+// selected the same connection goes on with everything, and back again when it is left.
+
+/// Lists are read at most this often after changes; requests come by themselves, at once.
+const WATCH_GAP_MS: u64 = 5000
+const WATCH_PAUSE_MS: u64 = 5000
+const WATCH_PAUSE_MAX_MS: u64 = 300000
+
+/// What the client says it can do for a watched server. The host picks the events by this list:
+/// without the capabilities of steps, progress, side threads, folders and pages it does not send
+/// them. The text of main conversations has no capability of its own, so it comes and is dropped.
+const WATCH_CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-unread prompt-multi-select-v1 pending-prompts-v1 pending-approval-v1 large-agent-lists-v1 agent-thread-reads-v1 agent-thread-reads-events-v1 agent-thread-unread-v1 channel-chats-v1 agent-hidden-v1 channel-threads-v1"
+
+pub struct Watching {
+    on: bool
+    /// Something was held back that may show in the summary.
+    changed: bool
+    state: obt_model.ServerState
+    /// The last summary sent; None before the first one.
+    told: Option<obt_model.Server>
+    /// Unread counts arrived, or the host has none.
+    counted: bool
+    /// The prompt list arrived, or the host has none.
+    asked: bool
+    /// When each request was first seen, by request id.
+    since: Map<str, u64>
+}
+
+fn Watching.new() -> Watching {
+    Watching { on: false, changed: false, state: .Unknown, told: .None, counted: false, asked: false, since: Map.new() }
+}
+
+/// The longest pause before the next attempt: 5 s, doubling up to 5 minutes. `lost` takes between a
+/// half and the whole of it at random.
+fn watch_pause(attempt: u32) -> u64 {
+    std.num.min<u64>(WATCH_PAUSE_MAX_MS, WATCH_PAUSE_MS << std.num.min<u64>(attempt.to_u64(), 6))
+}
+
+fn watch_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.time.wall_ns() / 1000000
+    if ms > 0 { ms.to_u64() } else { 0 }
+}
+
+/// The server is not on screen any more. The connection stays; what was sent before still ends as
+/// it ends, and is not sent a second time.
+pub fn Engine.demote(mut e: Engine) needs { std.sys.Clock, std.sys.Random } {
+    if e.watch.on { return }
+    e.threads_left()
+    e.channels_command(.OpenChat(obt_model.ChatRef.main("")))
+    e.open_agent = ""
+    e.page_loading = ""
+    e.page_dirty = false
+    e.steps = Map.new()
+    e.calls = Map.new()
+    e.threads_rest()
+    let state = e.watch.state
+    e.watch = Watching.new()
+    e.watch.on = true
+    e.watch.state = state
+    e.watch.counted = e.have_agents
+    e.watch.asked = e.have_agents
+    e.watch.changed = true
+    // The host learns with the next request that it can send less.
+    if e.phase == Phase.Online {
+        try {
+            e.fetch_agents()?
+            e.flush_team()?
+        } catch { LinkError { why } => e.lost(why) }
+    } else {
+        e.fail_unsent()
+    }
+}
+
+/// The server is selected: everything is told, on the connection there is.
+pub fn Engine.promote(mut e: Engine, epoch: u64) needs { std.sys.Clock, std.sys.Random } {
+    let watched = e.watch.on
+    e.epoch = epoch
+    e.watch.on = false
+    if e.phase != Phase.Online {
+        if e.phase == Phase.Idle || !watched {
+            e.start_over()
+        } else {
+            // An attempt under way goes on.
+            e.attempt = 0u32
+            e.watch.state = .Connecting
+            e.emit(obt_model.Event.Connecting(e.name.clone()))
+        }
+        return
+    }
+    e.emit(obt_model.Event.Connecting(e.name.clone()))
+    e.channels.told_channels = ""
+    e.channels.told_threads = Map.new()
+    e.layout.loaded = false
+    try {
+        e.introduce()?
+        // What is known shows at once; the lists that were just asked for follow.
+        e.emit_agents()
+        for (_, prompt) in e.prompts.entries() { e.emit(obt_model.Event.PromptAsked(prompt.clone())) }
+        for (_, approval) in e.approvals.entries() { e.emit(obt_model.Event.ApprovalAsked(approval.clone())) }
+        e.flush_team()?
+    } catch { LinkError { why } => e.lost(why) }
+}
+
+/// The connection of a watched server is ready: only what the summary needs is asked for.
+fn Engine.watch_online(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    e.refresh_all()?
+    if e.layout.hides { e.layout_request("hidden", HIDDEN_PATH, "{}")? }
+    e.channels_online()?
+    e.flush_team()?
+}
+
+/// Unread messages of side threads, all agents at once.
+fn Engine.watch_threads(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    if !e.features.thread_reads || e.threads.no_unread_route { return }
+    e.request(Want.Threads { op: "unread", key: "" }, Verb.Post, "/v1/agent-threads/unread", "{}")?
+}
+
+/// Whether an event of a watched server is put away unread. Most of the traffic is text, so it is
+/// told by its start, before anything is decoded.
+fn watch_skips(payload: str) -> bool {
+    payload.starts_with("{\"type\":\"conversation-delta\"") || payload.starts_with("{\"type\":\"turn-progress\"")
+}
+
+fn Engine.watch_event(mut e: Engine, change: Change) needs { std.sys.Clock } fails { LinkError } {
+    match change {
+        .Asked(prompt) => e.asked(prompt.clone()),
+        .Approve(approval) => {
+            let id = approval.request_id.clone()
+            e.approval_asked(id, approval.clone())
+        },
+        .Resolved(done) => e.resolved(done),
+        .Runtime(snapshot) => e.runtime(snapshot)?,
+        .AgentsChanged | .Completed { .. } | .Invalidated { .. } => e.schedule_agents(),
+        .Other { kind, payload } => {
+            if kind == "agent-thread-reads-changed" {
+                e.schedule_agents()
+            } else if kind == "channels-changed" {
+                e.channels_event(kind, payload)?
+            } else if kind == "hidden-agents-changed" {
+                e.layout_event(kind, payload)?
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The connection of a watched server is gone. The summary keeps what was last seen.
+fn Engine.watch_lost(mut e: Engine) {
+    e.fail_unsent()
+    e.watch.counted = false
+    e.watch.asked = false
+    e.watch.changed = true
+}
+
+/// Messages without an answer when the connection ends are given back: nothing is sent in the
+/// background.
+fn Engine.fail_unsent(mut e: Engine) {
+    e.fail_outbox()
+    e.threads_give_back()
+    e.channels_give_back()
+}
+
+/// Whether the summary says how things are now.
+fn Engine.watch_live(e: Engine) -> bool {
+    e.phase == Phase.Online && e.have_agents && e.watch.counted && e.watch.asked
+}
+
+fn Engine.watch_waiting(e: Engine, request_id: str, chat: obt_model.ChatRef, agent_id: str, kind: obt_model.WaitKind) -> obt_model.Waiting {
+    let agent_name = ""
+    for a in e.agents {
+        if a.id == agent_id { agent_name = a.name.clone() }
+    }
+    let channel_name = ""
+    if !chat.is_agent() {
+        for c in e.channels.channels {
+            if c.id == chat.owner_id { channel_name = c.name.clone() }
+        }
+    }
+    obt_model.Waiting {
+        request_id: request_id.clone(),
+        chat: chat.clone(),
+        agent_id: agent_id.clone(),
+        agent_name,
+        channel_name,
+        thread_title: "",
+        kind,
+        since_ms: e.watch.since.lookup(request_id) ?? 0,
+    }
+}
+
+/// Requests on the server, the oldest first.
+fn Engine.watch_asks(mut e: Engine) -> Vec<obt_model.Waiting> needs { std.sys.Clock } {
+    let now = watch_wall_ms()
+    let known: Map<str, u64> = Map.new()
+    let found: Vec<obt_model.Waiting> = []
+    for (id, _) in e.prompts.entries() { known.insert(id.clone(), e.watch.since.lookup(id) ?? now) }
+    for (id, _) in e.approvals.entries() { known.insert(id.clone(), e.watch.since.lookup(id) ?? now) }
+    e.watch.since = known
+    for (id, prompt) in e.prompts.entries() { found.push(e.watch_waiting(id, prompt.chat, prompt.agent_id, .Question)) }
+    for (id, approval) in e.approvals.entries() { found.push(e.watch_waiting(id, approval.chat, approval.agent_id, .Approval)) }
+    found.sort_by({ a, b => if a.since_ms == b.since_ms { a.request_id.cmp(b.request_id) } else { a.since_ms.cmp(b.since_ms) } })
+    found
+}
+
+/// Unread messages the way the interface counts them for the server on screen.
+fn Engine.watch_unread(e: Engine) -> u64 {
+    let sum: u64 = 0
+    for a in e.agents {
+        if !e.layout_hidden(a.id) { sum += (e.reads.get(a.id) ?? 0u64) + e.thread_unread(a.id) }
+    }
+    for c in e.channels.channels {
+        if !c.archived { sum += c.unread }
+    }
+    for c in e.channels.threads {
+        if !c.archived { sum += c.unread }
+    }
+    sum
+}
+
+priv fn same_summary(a: obt_model.Server, b: obt_model.Server) -> bool {
+    if a.name != b.name || a.state != b.state || a.live != b.live || a.unread != b.unread || a.waiting.len() != b.waiting.len() { return false }
+    for i in 0..a.waiting.len() {
+        let x = a.waiting[i].clone()
+        let y = b.waiting[i].clone()
+        if x.request_id != y.request_id || x.chat != y.chat || x.kind != y.kind || x.agent_name != y.agent_name || x.channel_name != y.channel_name { return false }
+    }
+    true
+}
+
+/// Puts a new summary among the events when it differs from the last one.
+pub fn Engine.watch_tell(mut e: Engine) needs { std.sys.Clock } {
+    if !e.watch.on || !std.mem.replace(mut e.watch.changed, false) { return }
+    let live = e.watch_live()
+    let old = e.watch.told.clone()
+    let state: obt_model.ServerState = if live { .Online } else if e.watch.state == .Online { .Connecting } else { e.watch.state }
+    let next = obt_model.Server { id: e.server.clone(), name: e.name.clone(), state, live, unread: 0, waiting: [], seen_ms: 0 }
+    if live {
+        next.unread = e.watch_unread()
+        next.waiting = e.watch_asks()
+        next.seen_ms = watch_wall_ms()
+    } else if old is .Some(last) {
+        next.unread = last.unread
+        next.waiting = last.waiting.clone()
+        // It was current until the connection ended.
+        next.seen_ms = if last.live { watch_wall_ms() } else { last.seen_ms }
+    }
+    if old is .Some(last) && same_summary(last, next) { return }
+    e.watch.told = .Some(next.clone())
+    e.events.push(obt_model.Incoming { server_id: e.server.clone(), epoch: 0, event: .ServerChanged(next) })
+}

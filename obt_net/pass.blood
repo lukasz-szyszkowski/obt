@@ -1,0 +1,107 @@
+namespace obt_net
+
+// What one connection may do in the name of the account: get a ticket for its host and end its
+// relay session. A pass is lent by desk.blood. It knows no files and never renews a token, so
+// several connections cannot do that at once; what it finds out about its tokens it only reports.
+
+/// `ApiError.code` when the service refused the session token. Only the desk can tell whether the
+/// sign-in is over.
+pub const SESSION_DOUBT: str = "client_session_doubt"
+
+pub struct Pass {
+    /// The session token, for the routes that take nothing else.
+    session: str
+    /// The access token, or the session token again when there is none.
+    access: str
+    /// The service refused `access`; the desk has to hear of it.
+    refused: bool
+}
+
+pub struct Ticket {
+    pub session_id: str
+    pub ticket: str
+    pub signal_url: str
+}
+
+pub fn Pass.new(session: str, access: str) -> Pass {
+    Pass { session: session.clone(), access: access.clone(), refused: false }
+}
+
+fn Pass.authorized(mut p: Pass, path: str, body: str) -> str needs { http.Client } fails { ApiError } {
+    if p.access != p.session && !p.refused {
+        try { return http_call(Verb.Post, path, bearer_header(p.access), body)? } catch {
+            ApiError { status, code, message } => {
+                if status != 401 { fail ApiError { status, code, message } }
+                // A refused access token says nothing about the session.
+                p.refused = true
+            },
+        }
+    }
+    p.with_session(path, body)?
+}
+
+fn Pass.with_session(p: Pass, path: str, body: str) -> str needs { http.Client } fails { ApiError } {
+    try { http_call(Verb.Post, path, bearer_header(p.session), body)? } catch {
+        ApiError { status, code, message } => {
+            let known = if status == 401 { SESSION_DOUBT.clone() } else { code }
+            fail ApiError { status, code: known, message }
+        },
+    }
+}
+
+fn client_key_body(host_id: str, client_pem: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if host_id.len() > 0 { w.field_str("hostId", host_id) }
+    w.field_str("clientPublicKey", client_pem)
+    w.end_object()
+    w.finish()
+}
+
+fn ticket_of(session_id: str, c: std.json.Cursor) -> Ticket fails { std.json.Bad } {
+    Ticket { session_id: session_id.clone(), ticket: c.str_or("ticket", "")?, signal_url: c.str_or("signalUrl", "")? }
+}
+
+/// Ticket for the existing relay session, or for a new one when there is none.
+pub fn Pass.ticket(mut p: Pass, host_id: str, client_pem: str, session_id: str) -> Ticket
+    needs { http.Client } fails { ApiError } {
+    if session_id.len() > 0 {
+        let path = "/v2/remote/sessions/${path_part(session_id)}/ticket"
+        let renewed: Result<str, ApiError> = try { .Ok(p.authorized(path, client_key_body("", client_pem))?) } catch {
+            error => .Err(error),
+        }
+        match renewed {
+            .Ok(reply) => return try { ticket_of(session_id, std.json.Cursor.new(reply))? } catch {
+                std.json.Bad { .. } => fail bad_reply(),
+            },
+            .Err(error) => {
+                if error.status != 403 && error.status != 404 {
+                    fail ApiError { status: error.status, code: error.code.clone(), message: error.message.clone() }
+                }
+            },
+        }
+    }
+    // The service accepts only the session token on this route.
+    let reply = p.with_session("/v2/remote/sessions/", client_key_body(host_id, client_pem))?
+    try {
+        let json = std.json.Cursor.new(reply)
+        let id = json.str_or("sessionId", "")?
+        if json.opt_field("sessionTicket")? is .Some(inner) {
+            if inner.kind()? is .Object { return ticket_of(id, inner)? }
+        }
+        let path = "/v2/remote/sessions/${path_part(id)}/ticket"
+        let extra = p.authorized(path, client_key_body("", client_pem))?
+        ticket_of(id, std.json.Cursor.new(extra))?
+    } catch {
+        std.json.Bad { .. } => fail bad_reply(),
+        ApiError { status, code, message } => fail ApiError { status, code, message },
+    }
+}
+
+/// Tells the service the relay session is over. `false` when it could not; it then expires on its own.
+pub fn Pass.end_session(mut p: Pass, session_id: str) -> bool needs { http.Client } {
+    try {
+        let _ = p.authorized("/v2/remote/sessions/${path_part(session_id)}/end", "")?
+        true
+    } catch { ApiError { .. } => false }
+}

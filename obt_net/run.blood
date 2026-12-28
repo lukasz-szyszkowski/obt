@@ -74,6 +74,8 @@ fn Wires.send(mut w: Wires, action: Action)
                 .None => fail LinkError { why: "no relay socket" },
             }
         },
+        // `perform` passes these to the desk.
+        .Borrow | .Spent(_) | .Doubt(_) => (),
     }
 }
 
@@ -105,27 +107,28 @@ fn read_socket(mut held: Option<Socket>, mut frames: Vec<http.WsMessage>) -> Opt
     trouble
 }
 
-fn publish(mut engine: Engine, events: std.sync.Channel<obt_model.Incoming>, waker: terminal.Waker)
-    needs { terminal.TermWakeSys } {
-    let ready = engine.take_events()
-    for i in 0..ready.len() {
-        // A closed channel means the interface is gone.
-        let _ = events.send(ready[i].clone())
-        let _ = waker.wake()
-    }
+/// Leaves a message for the hub. A closed channel means the program is ending.
+fn post(notes: std.sync.Channel<Note>, move note: Note) {
+    let _ = notes.send(move note)
 }
 
 /// Carries out engine actions until there are no new ones.
-fn perform(mut engine: Engine, mut wires: Wires, events: std.sync.Channel<obt_model.Incoming>, waker: terminal.Waker)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys } {
+fn perform(mut engine: Engine, mut wires: Wires, line: LineId, notes: std.sync.Channel<Note>, jobs: std.sync.Channel<Job>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop {
         // "Connecting" and other events must leave before the blocking socket dial.
-        publish(mut engine, events, waker)
+        let events = engine.take_events()
+        if events.len() > 0 { post(notes, .Told { slot: line.slot, turn: line.turn, events }) }
         let actions = engine.take_actions()
         if actions.len() == 0 { return }
         for i in 0..actions.len() {
             let failed: Option<str> = try {
-                wires.send(actions[i])?
+                match actions[i] {
+                    .Borrow => { let _ = jobs.send(.Lend(line.slot, engine.server.clone())) },
+                    .Spent(access) => { let _ = jobs.send(.Spent(access.clone())) },
+                    .Doubt(session) => { let _ = jobs.send(.Doubt(session.clone())) },
+                    _ => wires.send(actions[i])?,
+                }
                 Option.None
             } catch { LinkError { why } => Option.Some(why) }
             if failed is .Some(why) {
@@ -162,47 +165,75 @@ fn wait(mut slot: std.sync.IoSlot, wires: Wires, commands: std.sync.WaitSource, 
     ok
 }
 
-/// Network entry point: reads commands, writes events and wakes the interface after each one.
-/// Returns after `Command.Quit` or when the command channel closes.
-pub fn run(
-    commands: std.sync.Channel<obt_model.Command>,
-    events: std.sync.Channel<obt_model.Incoming>,
-    waker: terminal.Waker,
-    config_dir: str,
-)
-    needs {
-        http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Fs, terminal.TermWakeSys,
-    } {
+/// Which line a task is, and the turn of its last `Open`: the hub tells old messages by it.
+struct LineId {
+    slot: u64
+    turn: u64
+}
+
+/// What came of one message to a line.
+@derive(Copy, Eq)
+enum After { Go, Stop }
+
+fn line_message(mut engine: Engine, mut line: LineId, message: ToLine) -> After
+    needs { http.Client, std.sys.Clock, std.sys.Random } {
+    match message {
+        .Open { turn, server, name, epoch, watching } => {
+            line.turn = turn
+            engine.open(server, name, epoch, watching)
+        },
+        .Promote(epoch) => engine.promote(epoch),
+        .Demote => engine.demote(),
+        .Order(command) => engine.command(command),
+        .Answer(lent) => engine.leased(lent),
+        .Close | .Quit => {
+            engine.leave()
+            return .Stop
+        },
+    }
+    .Go
+}
+
+/// One connection at a time, in a task of its own: whatever blocks here blocks nothing else. An idle
+/// line only waits for the next order.
+fn run_line(number: u64, inbox: std.sync.Channel<ToLine>, notes: std.sync.Channel<Note>, jobs: std.sync.Channel<Job>)
+    needs { http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // One receiver for the whole life of the line: the channel closes with the last one.
     let slot = std.sync.IoSlot.new()
-    let inbox = commands.with_receiver(|receiver| slot.chan(receiver))
-    let engine = Engine.new(config_dir)
+    let orders = inbox.with_receiver(|receiver| slot.chan(receiver))
+    let line = LineId { slot: number, turn: 0 }
+    let engine = Engine.new()
     let wires = Wires { signal: Option.None, relay: Option.None }
-    engine.start()
-    let running = true
-    while running {
-        perform(mut engine, mut wires, events, waker)
-        if !wait(mut slot, wires, inbox.source(), engine.next_deadline()) { break }
+    let going = true
+    while going {
+        perform(mut engine, mut wires, line, notes, jobs)
+        if !wait(mut slot, wires, orders.source(), engine.next_deadline()) { break }
         loop {
-            match slot.chan_recv(inbox) {
-                .Ok(command) => {
-                    running = engine.command(command)
-                    perform(mut engine, mut wires, events, waker)
+            match slot.chan_recv(orders) {
+                .Ok(message) => {
+                    let after = line_message(mut engine, mut line, message)
+                    perform(mut engine, mut wires, line, notes, jobs)
+                    if message is .Quit { going = false }
+                    if after == After.Stop {
+                        wires.drop_all()
+                        engine = Engine.new()
+                        post(notes, .Closed { slot: line.slot, turn: line.turn })
+                    }
                 },
                 .Err(reason) => {
-                    if reason == std.sync.TryRecvError.Closed { running = false }
+                    if reason == std.sync.TryRecvError.Closed { going = false }
                     break
                 },
             }
-            if !running { break }
+            if !going { break }
         }
-        if !running { break }
+        if !going { break }
         let frames: Vec<http.WsMessage> = []
         let signal_trouble = read_socket(mut wires.signal, mut frames)
         for i in 0..frames.len() {
             if frames[i] is .Text(text) { engine.signal_text(text) }
         }
-        perform(mut engine, mut wires, events, waker)
+        perform(mut engine, mut wires, line, notes, jobs)
         frames.clear()
         let relay_trouble = read_socket(mut wires.relay, mut frames)
         for i in 0..frames.len() {
@@ -216,9 +247,157 @@ pub fn run(
         if signal_trouble is .Some(trouble) { engine.socket_failed(trouble.why, trouble.wait_ms) }
         engine.tick()
     }
-    perform(mut engine, mut wires, events, waker)
     wires.close()
-    let _ = slot.remove_chan(move inbox)
-    // Nothing left to do if the queue refuses to close: the process is leaving.
+    let _ = slot.remove_chan(move orders)
+    // Nothing left to do if the queue refuses to close.
     let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+    post(notes, .LineEnded)
+}
+
+/// Takes the jobs of the account one after another.
+fn run_desk(jobs: std.sync.Channel<Job>, notes: std.sync.Channel<Note>, dir: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let desk = Desk.new(dir)
+    loop {
+        let job = try { jobs.recv()? } catch { _ => break }
+        desk.work(job)
+        for said in move desk.take_said() { post(notes, .Desk(move said)) }
+    }
+    post(notes, .DeskEnded)
+}
+
+/// Passes on what the hub decided.
+fn deliver(
+    mut hub: Hub,
+    lines: Vec<std.sync.Channel<ToLine>>,
+    jobs: std.sync.Channel<Job>,
+    events: std.sync.Channel<obt_model.Incoming>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    for (slot, message) in move std.mem.replace(mut hub.to_lines, []) { let _ = lines[slot].send(move message) }
+    for job in move std.mem.replace(mut hub.jobs, []) { let _ = jobs.send(move job) }
+    let ready = std.mem.replace(mut hub.events, [])
+    if ready.len() == 0 { return }
+    // A closed channel means the interface is gone.
+    for event in move ready { let _ = events.send(move event) }
+    let _ = waker.wake()
+}
+
+/// How long the end of the program waits for the relay sessions to be ended, and for a sign-out.
+const QUIT_WAIT_MS: u64 = 1000
+const QUIT_SIGN_OUT_WAIT_MS: u64 = 4000
+
+/// How the network ended: `Clean` when every task is done, `Stuck` when one still waits for
+/// something that does not answer. Then the process has to be left without joining it.
+@derive(Copy, Eq)
+pub enum Ending { Clean, Stuck }
+
+/// Network entry point: reads commands, writes events and wakes the interface. Ends after
+/// `Command.Quit` or when the command channel closes, and says so in `ended` before it returns,
+/// because it returns only when the last task does.
+pub fn run(
+    commands: std.sync.Channel<obt_model.Command>,
+    events: std.sync.Channel<obt_model.Incoming>,
+    waker: terminal.Waker,
+    config_dir: str,
+    ended: std.sync.Channel<Ending>,
+)
+    needs {
+        http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, terminal.TermWakeSys, std.tasks.Tasks,
+    } {
+    let notes = std.sync.Channel.unbounded<Note>()
+    defer std.sync.Channel.release(notes)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(jobs)
+    let lines: Vec<std.sync.Channel<ToLine>> = []
+    for _ in 0..LINES { lines.push(std.sync.Channel.unbounded<ToLine>()) }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..LINES { tasks.push(fork { run_line(i, lines[i], notes, jobs) }) }
+        tasks.push(fork { run_desk(jobs, notes, config_dir) })
+        let _ = ended.send(run_hub(commands, events, waker, config_dir, notes, jobs, lines))
+        for t in move tasks { let _ = t.join_ok() }
+    }
+    for l in move lines { std.sync.Channel.release(move l) }
+}
+
+/// Waits for the tasks to end, but not for one that hangs.
+fn wind_up(mut slot: std.sync.IoSlot, told: std.sync.ChanSource<Note>, wait_ms: u64) -> Ending needs { std.sys.Poll, std.sys.Clock } {
+    let deadline = now_ms() + wait_ms
+    let left = LINES + 1
+    while left > 0 {
+        if slot.chan_recv(told) is .Ok(note) {
+            if note is .LineEnded || note is .DeskEnded { left -= 1 }
+            continue
+        }
+        if now_ms() >= deadline { return .Stuck }
+        let sources: Vec<std.sync.WaitSource> = [told.source()]
+        let waited = try { let _ = std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline * 1000000))?; true } catch {
+            std.sys.IoError { .. } => false,
+            std.tasks.Cancelled {} => false,
+        }
+        if !waited { return .Stuck }
+    }
+    .Clean
+}
+
+fn run_hub(
+    commands: std.sync.Channel<obt_model.Command>,
+    events: std.sync.Channel<obt_model.Incoming>,
+    waker: terminal.Waker,
+    config_dir: str,
+    notes: std.sync.Channel<Note>,
+    jobs: std.sync.Channel<Job>,
+    lines: Vec<std.sync.Channel<ToLine>>,
+) -> Ending needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, terminal.TermWakeSys } {
+    let slot = std.sync.IoSlot.new()
+    let orders = commands.with_receiver(|receiver| slot.chan(receiver))
+    let told = notes.with_receiver(|receiver| slot.chan(receiver))
+    let hub = Hub.new(config_dir)
+    hub.start()
+    let running = true
+    while running {
+        deliver(mut hub, lines, jobs, events, waker)
+        let sources: Vec<std.sync.WaitSource> = [orders.source(), told.source()]
+        let deadline = std.num.min<u64>(hub.next_deadline(), std.u64.MAX / 1000000) * 1000000
+        let waited = try { let _ = std.sync.wait_any(mut slot, sources.view_of(), .Some(deadline))?; true } catch {
+            std.sys.IoError { .. } => false,
+            std.tasks.Cancelled {} => false,
+        }
+        if !waited { break }
+        loop {
+            match slot.chan_recv(orders) {
+                .Ok(command) => {
+                    running = hub.command(command)
+                },
+                .Err(reason) => {
+                    if reason == std.sync.TryRecvError.Closed { running = false }
+                    break
+                },
+            }
+            if !running { break }
+        }
+        loop {
+            if slot.chan_recv(told) is .Ok(note) { hub.note(move note) } else { break }
+        }
+        hub.tick()
+    }
+    // Also when the interface went away without a word.
+    let _ = hub.command(.Quit)
+    deliver(mut hub, lines, jobs, events, waker)
+    std.sync.Channel.close(jobs)
+    let ending = wind_up(mut slot, told, if hub.signing_out { QUIT_SIGN_OUT_WAIT_MS } else { QUIT_WAIT_MS })
+    let _ = slot.remove_chan(move orders)
+    let _ = slot.remove_chan(move told)
+    let _ = try { std.sync.IoSlot.close(move slot)?; true } catch { std.sys.IoError { .. } => false }
+    ending
+}
+
+/// Waits, but not for long, until `run` says how it ended. `false`: the process has to be left
+/// without joining it.
+pub fn has_ended(ended: std.sync.Channel<Ending>) -> bool {
+    // The hub itself never blocks, so this limit is only for a machine that stands still.
+    let limit = (QUIT_SIGN_OUT_WAIT_MS + 1000) * 1000000
+    ended.recv_timeout(limit) is .Ok(ending) && ending == Ending.Clean
 }

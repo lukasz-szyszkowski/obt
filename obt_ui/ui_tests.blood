@@ -337,7 +337,7 @@ test "channels and folders are kept cleaned and go away with their server" {
 
     app.choose_server(0)
     assert app.channels.len() == 1
-    app.servers.push(obt_model.Server { id: "other", name: "Other", state: .Unknown, unread: 0, waiting: [], seen_ms: 0 })
+    app.servers.push(obt_model.Server { id: "other", name: "Other", state: .Unknown, live: false, unread: 0, waiting: [], seen_ms: 0 })
     app.choose_server(app.servers.len() - 1)
     assert app.channels.len() == 0 && app.folders.folders.len() == 0 && app.pins.top.len() == 0
 }

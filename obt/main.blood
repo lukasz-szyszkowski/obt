@@ -14,14 +14,18 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(events)
         let commands = std.sync.Channel.unbounded<obt_model.Command>()
         defer std.sync.Channel.release(commands)
+        let ended = std.sync.Channel.unbounded<obt_net.Ending>()
+        defer std.sync.Channel.release(ended)
         let waker = wake.waker()
         scope {
-            let network = fork { obt_net.run(commands, events, waker, config_dir) }
-            let status = obt_ui.run(wake, events, commands)
+            let network = fork { obt_net.run(commands, events, waker, config_dir, ended) }
+            let status: u8 = if obt_ui.run(wake, events, commands) == 0 { 0 } else { 1 }
             std.sync.Channel.close(commands)
             std.sync.Channel.close(events)
+            // The terminal is restored. A server that does not answer must not keep the program.
+            if !obt_net.has_ended(ended) { std.os.exit(status) }
             let _ = network.join_ok()
-            if status == 0 { 0 } else { 1 }
+            status
         }
     }
 }

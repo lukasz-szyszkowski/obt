@@ -1,0 +1,263 @@
+namespace obt_ui
+
+const CLOCK: u64 = 10_000_000_000
+
+priv fn waits(request_id: str, chat: obt_model.ChatRef, who: str, kind: obt_model.WaitKind, since_ms: u64) -> obt_model.Waiting {
+    obt_model.Waiting { request_id: request_id.clone(), chat: chat.clone(), agent_id: chat.owner_id.clone(), agent_name: who.clone(), channel_name: "", thread_title: "", kind, since_ms }
+}
+
+/// What a connection in the background tells of its server.
+priv fn told(id: str, name: str, move waiting: Vec<obt_model.Waiting>, unread: u64) -> obt_model.Event {
+    .ServerChanged(obt_model.Server { id: id.clone(), name: name.clone(), state: .Online, live: true, unread, waiting, seen_ms: CLOCK })
+}
+
+/// On "home" with agent a1 open; "vps" and "office" are other servers.
+priv fn on_home() -> App {
+    let app = App.new("test")
+    app.set_now(50_000)
+    app.set_wall(CLOCK)
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "vps", .Unknown), server("s3", "office", .Unknown)]))
+    app.choose_server(0)
+    app.apply(.Online("home"))
+    app.apply(.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]))
+    app.switch_to(on("a1"))
+    app.apply(page("a1", [], "", false))
+    let _ = app.take_commands()
+    app
+}
+
+/// The connection of the selected server is ready.
+priv fn arrives(mut app: App, name: str) {
+    for event in [
+        obt_model.Event.Connecting(name.clone()), obt_model.Event.Online(name.clone()),
+        obt_model.Event.Agents([agent("a1", "Tester"), agent("a2", "Release Bot")]),
+    ] { app.receive(obt_model.Incoming { server_id: app.server_id.clone(), epoch: app.epoch, event: event.clone() }) }
+}
+
+test "a request on another server is on the list, in the header and one Enter away" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK - 120_000)], 3))
+    let screen = draw(mut t, mut app)
+    assert screen.contains("WAITING FOR YOU") && screen.contains("! 1 waiting") && app.title().contains("! 1")
+    let row = ""
+    for l in screen.lines() { if l.contains("· vps") && row.is_empty() { row = l.clone() } }
+    assert row.contains("! ") && row.contains("Release Bot") && row.contains("2m")
+    // There is no card for it here, and no key answers it.
+    assert !screen.contains("Allow")
+    read_it(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert sent_commands(mut app).len() == 0
+
+    let _ = app.focus_list()
+    press(mut app, terminal.KEY_HOME)
+    press(mut app, terminal.KEY_ENTER)
+    let sent = sent_commands(mut app)
+    assert has(sent, "server s2 ${app.epoch}") && !has(sent, "approval") && !has(sent, "open ")
+    assert app.server_id == "s2" && app.current == on("a2") && app.panel == .None
+    arrives(mut app, "vps")
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request("a2", "7", "rm -rf build") })
+    assert has(sent_commands(mut app), "open a2")
+
+    // The card counts its time from the moment it is drawn here.
+    assert draw(mut t, mut app).contains("rm -rf build")
+    let _ = ctrl(mut app, 'y')
+    assert !has(sent_commands(mut app), "approval")
+    app.set_now(app.now_ms + 1500)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval s2 7 true")
+}
+
+test "with the same request id on both servers each answer names the server of its card" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.apply(request("a1", "7", "ls"))
+    app.apply(told("s2", "vps", [waits("7", on("a1"), "Tester", .Approval, CLOCK)], 0))
+    read_it(mut t, mut app)
+    // The user goes over just before pressing the key: the time of the card here is not counted there.
+    app.go_elsewhere("s2", on("a1"))
+    let _ = sent_commands(mut app)
+    let _ = ctrl(mut app, 'y')
+    assert !has(sent_commands(mut app), "approval")
+    arrives(mut app, "vps")
+    // A request of the server that was left, told late, makes no card here.
+    app.receive(obt_model.Incoming { server_id: "s1", epoch: app.epoch - 1, event: request("a1", "7", "ls") })
+    app.receive(obt_model.Incoming { server_id: "s1", epoch: app.epoch, event: request("a1", "7", "ls") })
+    assert app.waiting().len() == 0
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request("a1", "7", "reboot") })
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 200)
+    let _ = ctrl(mut app, 'y')
+    assert !has(sent_commands(mut app), "approval")
+    app.set_now(app.now_ms + 2000)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    let sent = sent_commands(mut app)
+    assert has(sent, "approval s2 7 true") && !has(sent, "s1 7")
+}
+
+test "a request of a thread that is not known yet is followed to it" {
+    let app = on_home()
+    let unknown = obt_model.ChatRef.unknown(on("a1"), "th-9")
+    app.apply(told("s2", "vps", [waits("7", unknown, "Tester", .Approval, CLOCK)], 0))
+    assert ctrl(mut app, 'o') == .Redraw
+    assert app.server_id == "s2" && app.current == on("a1")
+    arrives(mut app, "vps")
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request_in(unknown, "7", "ls") })
+    assert app.current == on("a1") && app.card_chat().is_some()
+    let thread = obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: "task-9" }
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request_in(thread, "7", "ls") })
+    assert app.current == thread && has(sent_commands(mut app), "open a1/task-9")
+    // Only once: what comes later does not move the user.
+    app.switch_to(on("a2"))
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request_in(thread, "7", "ls") })
+    assert app.current == on("a2")
+}
+
+test "going somewhere else ends the search for the request" {
+    let app = on_home()
+    let unknown = obt_model.ChatRef.unknown(on("a1"), "th-9")
+    app.apply(told("s2", "vps", [waits("7", unknown, "Tester", .Approval, CLOCK)], 0))
+    let _ = ctrl(mut app, 'o')
+    arrives(mut app, "vps")
+    app.switch_to(on("a2"))
+    let thread = obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: "task-9" }
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request_in(thread, "7", "ls") })
+    assert app.current == on("a2")
+}
+
+test "requests stand by age over all servers, a new one comes last" {
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK - 5000)], 0))
+    app.apply(request("a1", "1", "ls"))
+    app.apply(told("s3", "office", [waits("7", on("a2"), "Release Bot", .Question, CLOCK + 5000)], 0))
+    let rows = app.tree_rows()
+    assert rows[0].act == Act.OpenElsewhere("s2", on("a2")) && rows[1].act == Act.OpenChat(on("a1")) && rows[2].act == Act.OpenElsewhere("s3", on("a2"))
+    // The menu acts on the selected server, so the others have none.
+    assert rows[0].target.is_none() && rows[1].target.is_some()
+    // Settled elsewhere: gone.
+    app.apply(told("s2", "vps", [], 0))
+    assert app.waiting_elsewhere().len() == 1 && app.waiting_sum().0 == 2
+    // Ctrl+O takes this server first.
+    app.switch_to(on("a2"))
+    let _ = ctrl(mut app, 'o')
+    assert app.server_id == "s1" && app.current == on("a1")
+    let _ = ctrl(mut app, 'o')
+    assert app.server_id == "s3" && app.current == on("a2")
+}
+
+test "a click opens the row that was drawn, also when a new request came in between" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK - 5000)], 0))
+    let screen = draw(mut t, mut app)
+    let y = row_of(screen, "· vps").to_u32()
+    let _ = mouse(mut app, terminal.MOUSE_MOVE, 8, y)
+    let _ = mouse(mut app, terminal.MOUSE_PRESS, 8, y)
+    // An older request of another server would stand above it in the next frame.
+    app.apply(told("s3", "office", [waits("9", on("a1"), "Tester", .Approval, CLOCK - 90_000)], 0))
+    let _ = mouse(mut app, terminal.MOUSE_RELEASE, 8, y)
+    assert app.server_id == "s2" && app.current == on("a2")
+}
+
+test "under a resting pointer the rows below keep their place when something new waits" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK - 5000)], 0))
+    let before = draw(mut t, mut app)
+    let y = 20u32
+    let _ = mouse(mut app, terminal.MOUSE_MOVE, 8, y)
+    let _ = draw(mut t, mut app)
+    app.apply(told("s3", "office", [waits("9", on("a1"), "Tester", .Approval, CLOCK)], 0))
+    let after = draw(mut t, mut app)
+    assert row_of(before, "Filter…") == row_of(after, "Filter…")
+    let last = ""
+    for l in before.lines() { if l.contains("Tester") { last = l.clone() } }
+    assert after.contains(last)
+}
+
+test "numbers of the others are current ones, or old ones with their age, or none" {
+    let app = on_home()
+    app.layout = Layout { cols: 160, rows: 50, body_x: 42, body_w: 117, body_h: 49 }
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 4))
+    let rows = app.sidebar_rows(40, 49)
+    assert rows[2].plain().contains("● vps") && rows[2].plain().ends_with("!1 ")
+    // Never seen: no number, not a zero.
+    assert rows[3].plain().contains("· office") && !rows[3].plain().contains("0")
+    app.set_wall(CLOCK + 5 * 60_000)
+    let gone = obt_model.Server { id: "s2", name: "vps", state: .Offline, live: false, unread: 4, waiting: [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], seen_ms: CLOCK }
+    app.apply(.ServerChanged(gone))
+    let rows = app.sidebar_rows(40, 49)
+    assert rows[2].plain().contains("○ vps") && rows[2].plain().ends_with("!1 5m ")
+    // What may be long answered is not offered as waiting, and nothing is said in the conversation.
+    assert app.waiting_elsewhere().len() == 0 && app.notice.is_empty() && app.link == .Online
+    let _ = app.open_palette(.Servers)
+    let t = tui.TestApp.new<u8>(120, 32)
+    let screen = draw(mut t, mut app)
+    assert screen.contains("offline · 1 waiting · 4 unread · 5m ago") && screen.contains("unknown")
+}
+
+test "servers are watched by last use, and asked for again only when that changes" {
+    let app = App.new("test")
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "vps", .Unknown), server("s3", "office", .Unknown)]))
+    app.choose_server(2)
+    assert has(sent_commands(mut app), "watch s1 s2")
+    app.choose_server(1)
+    assert has(sent_commands(mut app), "watch s3 s1")
+    app.choose_server(0)
+    assert has(sent_commands(mut app), "watch s2 s3")
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "vps", .Unknown), server("s3", "office", .Unknown)]))
+    assert !has(sent_commands(mut app), "watch")
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s3", "office", .Unknown), server("s4", "new", .Unknown)]))
+    assert has(sent_commands(mut app), "watch s3 s4")
+
+    // The order is remembered.
+    app.apply(.Online("home"))
+    app.flush_state(true)
+    let content = ""
+    for c in app.take_commands() { if c is .SaveState(text) { content = text.clone() } }
+    let next = App.new("test")
+    next.apply(.StateLoaded(content))
+    next.apply(.Servers([server("s1", "home", .Unknown), server("s3", "office", .Unknown), server("s2", "vps", .Unknown)]))
+    let sent = sent_commands(mut next)
+    assert has(sent, "server s1 1") && has(sent, "watch s2 s3")
+}
+
+test "the list of servers arriving again keeps what connections told" {
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 4))
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "vps", .Unknown), server("s3", "office", .Unknown)]))
+    assert app.waiting_elsewhere().len() == 1 && app.servers[1].unread == 4 && app.servers[1].live
+}
+
+test "going to a waiting request keeps the draft and the unsent message of the server that is left" {
+    let app = on_home()
+    type_text(mut app, "sent just now")
+    press(mut app, terminal.KEY_ENTER)
+    type_text(mut app, "half a thought")
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 0))
+    let _ = ctrl(mut app, 'o')
+    arrives(mut app, "vps")
+    app.receive(obt_model.Incoming { server_id: "s1", epoch: app.epoch - 1, event: .SendFailed("test-1", "no answer") })
+    // The server that was left is told of by its own connection now.
+    app.apply(told("s1", "home", [], 0))
+    app.choose_server(0)
+    arrives(mut app, "home")
+    let c = app.chat_at(on("a1"))
+    let text = app.chats[c].draft.text()
+    assert text.contains("sent just now") && text.contains("half a thought")
+}
+
+test "a message without an answer is kept when the sign-in ends" {
+    let app = on_home()
+    type_text(mut app, "do not lose me")
+    press(mut app, terminal.KEY_ENTER)
+    app.apply(.SessionExpired)
+    app.receive(obt_model.Incoming { server_id: "s1", epoch: app.epoch, event: .SendFailed("test-1", "it is unknown whether the message arrived") })
+    app.apply(.LoggedIn("user@example.com"))
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "vps", .Unknown)]))
+    arrives(mut app, "home")
+    let c = app.chat_at(on("a1"))
+    assert app.chats[c].draft.text() == "do not lose me"
+}

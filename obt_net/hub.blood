@@ -1,0 +1,433 @@
+namespace obt_net
+
+// Which connection does what. The hub knows the selected server and the ones to keep an eye on,
+// gives each a line (a task with one connection), and passes commands and events between the lines,
+// the account desk and the interface. It has no sockets and makes no calls, so nothing a server or
+// the account service does can hold it up. It also looks after the state file.
+
+/// Connections at most: one selected server and `WATCHED` others. The rest of the lines is spare,
+/// for those still busy letting go of a server that does not answer.
+pub const LINES: u64 = 8
+const WATCHED: u64 = 3
+/// The first server to watch is connected to this long after the selected one is online.
+const WATCH_AFTER_MS: u64 = 3000
+/// The next one waits for the one before it to come up or to fail, but no longer than this.
+const WATCH_TURN_MS: u64 = 15000
+/// Signing out waits this long for the relay sessions to be ended.
+const SIGN_OUT_WAIT_MS: u64 = 3000
+
+/// What a line is told.
+pub enum ToLine {
+    Open { turn: u64, server: str, name: str, epoch: u64, watching: bool }
+    // The epoch of `SelectServer`.
+    Promote(u64)
+    Demote
+    Order(obt_model.Command)
+    Answer(Lent)
+    // Ends the session on the server; answered with `Closed`.
+    Close
+    Quit
+}
+
+/// What the hub hears from the other tasks.
+pub enum Note {
+    Told { slot: u64, turn: u64, events: Vec<obt_model.Incoming> }
+    Closed { slot: u64, turn: u64 }
+    Desk(Said)
+    // The task is over: see `wind_up`.
+    LineEnded
+    DeskEnded
+}
+
+struct Line {
+    /// "" while the line is free.
+    server: str
+    /// Counts the servers the line was opened for: what is told of an earlier one is dropped.
+    turn: u64
+    watching: bool
+    closing: bool
+}
+
+pub struct Hub {
+    dir: str
+    /// From sign-out until the next sign-in the state file stays erased.
+    state_erased: bool
+    /// Between `Logout` and the desk's `SignedOut` nothing the desk says counts any more.
+    signing_out: bool
+    sign_out_ms: u64
+    servers: Vec<(str, str)>
+    lines: Vec<Line>
+    selected: str
+    epoch: u64
+    /// The selected server is online.
+    online: bool
+    wanted: Vec<str>
+    /// The interface asked for servers to be watched at all.
+    watches: bool
+    /// When to open the next line for a watched server, and the server waited for before that.
+    next_start_ms: u64
+    starting: str
+    /// The last summary of each watched server.
+    known: Map<str, obt_model.Server>
+    list_attempt: u32
+    list_at_ms: u64
+    // What the tasks around the hub have to pass on.
+    pub to_lines: Vec<(u64, ToLine)>
+    pub jobs: Vec<Job>
+    pub events: Vec<obt_model.Incoming>
+}
+
+pub fn Hub.new(dir: str) -> Hub {
+    let lines: Vec<Line> = []
+    for _ in 0..LINES { lines.push(Line { server: "", turn: 0, watching: false, closing: false }) }
+    Hub {
+        dir: dir.clone(),
+        state_erased: false,
+        signing_out: false,
+        sign_out_ms: NEVER,
+        servers: [],
+        lines,
+        selected: "",
+        epoch: 0,
+        online: false,
+        wanted: [],
+        watches: false,
+        next_start_ms: NEVER,
+        starting: "",
+        known: Map.new(),
+        list_attempt: 0u32,
+        list_at_ms: NEVER,
+        to_lines: [],
+        jobs: [],
+        events: [],
+    }
+}
+
+fn Hub.tell(mut h: Hub, move event: obt_model.Event) {
+    h.events.push(obt_model.Incoming { server_id: h.selected.clone(), epoch: h.epoch, event })
+}
+
+fn Hub.to_line(mut h: Hub, slot: u64, move message: ToLine) {
+    h.to_lines.push((slot, move message))
+}
+
+pub fn Hub.start(mut h: Hub) needs { std.sys.Fs } {
+    h.tell(.StateLoaded(load_state(h.dir)))
+    h.jobs.push(.Open)
+}
+
+// ---- lines ----
+
+/// The line of a server that has not been told to close.
+fn Hub.line_of(h: Hub, server: str) -> Option<u64> {
+    if server.is_empty() { return .None }
+    for i in 0..h.lines.len() {
+        if h.lines[i].server == server && !h.lines[i].closing { return .Some(i) }
+    }
+    .None
+}
+
+fn Hub.name_of(h: Hub, server: str) -> str {
+    for (id, name) in h.servers {
+        if id == server { return name.clone() }
+    }
+    server.clone()
+}
+
+fn Hub.is_known(h: Hub, server: str) -> bool {
+    for (id, _) in h.servers {
+        if id == server { return true }
+    }
+    false
+}
+
+/// The line for a new connection: the one that is just leaving this server, a free one, one that is
+/// watching, and at worst one that is closing: its queue takes the order.
+fn Hub.pick_line(h: Hub, server: str) -> u64 {
+    for i in 0..h.lines.len() {
+        if h.lines[i].server == server { return i }
+    }
+    for i in 0..h.lines.len() {
+        if h.lines[i].server.is_empty() { return i }
+    }
+    for i in 0..h.lines.len() {
+        if h.lines[i].closing { return i }
+    }
+    for i in 0..h.lines.len() {
+        if h.lines[i].watching { return i }
+    }
+    0
+}
+
+fn Hub.open_line(mut h: Hub, server: str, watching: bool) {
+    let i = h.pick_line(server)
+    if !h.lines[i].server.is_empty() && !h.lines[i].closing { h.close_line(i) }
+    let turn = h.lines[i].turn + 1
+    h.lines[i] = Line { server: server.clone(), turn, watching, closing: false }
+    h.to_line(i, .Open { turn, server: server.clone(), name: h.name_of(server), epoch: h.epoch, watching })
+}
+
+fn Hub.close_line(mut h: Hub, slot: u64) {
+    if h.lines[slot].server.is_empty() || h.lines[slot].closing { return }
+    h.lines[slot].closing = true
+    h.to_line(slot, .Close)
+    // Nobody keeps the summary up to date from here on.
+    let server = h.lines[slot].server.clone()
+    if h.known.lookup(server) is .Some(last) && last.live {
+        let old = last.clone()
+        old.live = false
+        old.state = .Unknown
+        h.known.insert(server.clone(), old.clone())
+        h.events.push(obt_model.Incoming { server_id: server, epoch: 0, event: .ServerChanged(old) })
+    }
+}
+
+fn Hub.close_all(mut h: Hub) {
+    for i in 0..h.lines.len() { h.close_line(i) }
+    h.selected = ""
+    h.online = false
+    h.wanted = []
+    h.servers = []
+    h.known = Map.new()
+    h.next_start_ms = NEVER
+    h.starting = ""
+    h.list_at_ms = NEVER
+}
+
+/// Closes what is not to be watched any more. What is still missing is opened by `tick`.
+fn Hub.settle_wanted(mut h: Hub, ids: Vec<str>, now: u64) {
+    h.wanted = []
+    for id in ids {
+        if id != h.selected && h.is_known(id) && !h.wanted.contains(id) && h.wanted.len() < WATCHED { h.wanted.push(id.clone()) }
+    }
+    for i in 0..h.lines.len() {
+        if h.lines[i].watching && !h.wanted.contains(h.lines[i].server) { h.close_line(i) }
+    }
+    if h.starting.len() > 0 && !h.wanted.contains(h.starting) { h.started(now) }
+}
+
+/// The server that was being connected to is up, or failed: the next one may begin.
+fn Hub.started(mut h: Hub, now: u64) {
+    h.starting = ""
+    if h.next_start_ms != NEVER { h.next_start_ms = std.num.min<u64>(h.next_start_ms, now) }
+}
+
+fn Hub.start_next(mut h: Hub, now: u64) {
+    h.next_start_ms = NEVER
+    for id in h.wanted.clone() {
+        if h.line_of(id) is .Some(_) { continue }
+        h.starting = id.clone()
+        h.next_start_ms = now + WATCH_TURN_MS
+        h.open_line(id, true)
+        return
+    }
+    h.starting = ""
+}
+
+fn Hub.select(mut h: Hub, id: str, epoch: u64, now: u64) {
+    h.epoch = epoch
+    h.online = false
+    if id == h.selected && h.line_of(id) is .Some(i) {
+        // The same server once more is a new connection.
+        h.to_line(i, .Open { turn: h.lines[i].turn, server: id.clone(), name: h.name_of(id), epoch, watching: false })
+        return
+    }
+    let left = h.selected.clone()
+    h.selected = id.clone()
+    h.next_start_ms = NEVER
+    h.starting = ""
+    if h.line_of(left) is .Some(i) {
+        h.lines[i].watching = true
+        h.to_line(i, .Demote)
+    }
+    if h.line_of(id) is .Some(i) {
+        h.lines[i].watching = false
+        h.to_line(i, .Promote(epoch))
+    } else {
+        // Before anything else is closed: the new connection must not wait for an old one.
+        h.open_line(id, false)
+    }
+    let _ = h.known.remove(id)
+    let ids: Vec<str> = []
+    if h.watches {
+        if !left.is_empty() { ids.push(left) }
+        for w in h.wanted { ids.push(w.clone()) }
+    }
+    h.settle_wanted(ids, now)
+}
+
+// ---- the interface ----
+
+/// Whether the event tells how a sent message ended. That is never dropped.
+fn is_fate(event: obt_model.Event) -> bool { event is .Sent(_) || event is .SendFailed(_, _) }
+
+/// Returns `false` when the work should end.
+pub fn Hub.command(mut h: Hub, command: obt_model.Command) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let now = now_ms()
+    match command {
+        .RequestCode(email) => {
+            h.sign_out_now()
+            h.jobs.push(.RequestCode(email.clone()))
+        },
+        .VerifyCode(email, code) => {
+            h.sign_out_now()
+            h.jobs.push(.VerifyCode(email.clone(), code.clone()))
+        },
+        .Logout => h.sign_out(now),
+        .SelectServer(id, epoch) => h.select(id, epoch, now),
+        .Watch(ids) => {
+            h.watches = true
+            h.settle_wanted(ids, now)
+            if h.next_start_ms == NEVER && h.online && h.wanted.len() > 0 { h.next_start_ms = now + WATCH_AFTER_MS }
+        },
+        .RefreshAgents | .Reconnect => {
+            if h.selected.is_empty() {
+                h.list_attempt = 0u32
+                h.list_at_ms = NEVER
+                if !h.signing_out { h.jobs.push(.ListServers) }
+            } else {
+                h.order(command)
+            }
+        },
+        .SaveState(content) => {
+            // A save asked for before the interface heard of the sign-out must not bring the file back.
+            if h.state_erased { return true }
+            try { save_state(h.dir, content)? } catch { LinkError { why } => h.tell(.Failure(why.clone())) }
+        },
+        .AnswerPrompt(server, _, _) => { if server == h.selected { h.order(command) } },
+        .AnswerApproval(server, _, _) => { if server == h.selected { h.order(command) } },
+        .Send(_, _, client_id) => { if !h.order(command) { h.tell(.SendFailed(client_id.clone(), "not connected to the server")) } },
+        .StartThread(_, _, client_id) => { if !h.order(command) { h.tell(.SendFailed(client_id.clone(), "not connected to the server")) } },
+        .Quit => {
+            h.sign_out_now()
+            for i in 0..h.lines.len() { h.to_line(i, .Quit) }
+            return false
+        },
+        _ => { let _ = h.order(command) },
+    }
+    true
+}
+
+/// Passes a command to the selected server; false when there is none.
+fn Hub.order(mut h: Hub, command: obt_model.Command) -> bool {
+    if h.line_of(h.selected) is .Some(i) && !h.lines[i].watching {
+        h.to_line(i, .Order(command.clone()))
+        return true
+    }
+    false
+}
+
+/// What is on this computer goes at once, whatever the services do. The service is told by the desk
+/// when the relay sessions are ended, which takes a session that is still good.
+fn Hub.sign_out(mut h: Hub, now: u64) needs { std.sys.Fs } {
+    h.close_all()
+    h.signing_out = true
+    h.sign_out_ms = now + SIGN_OUT_WAIT_MS
+    h.state_erased = true
+    erase_state(h.dir)
+    Account.forget(h.dir)
+    h.tell(.LoggedOut)
+    h.sign_out_when_closed()
+}
+
+fn Hub.sign_out_now(mut h: Hub) {
+    if h.sign_out_ms == NEVER { return }
+    h.sign_out_ms = NEVER
+    h.jobs.push(.SignOut)
+}
+
+fn Hub.sign_out_when_closed(mut h: Hub) {
+    for l in h.lines {
+        if l.closing { return }
+    }
+    h.sign_out_now()
+}
+
+// ---- the other tasks ----
+
+pub fn Hub.note(mut h: Hub, move note: Note) needs { std.sys.Clock, std.sys.Random } {
+    match move note {
+        .Told { slot, turn, events } => {
+            for e in events { h.told(slot, turn, e) }
+        },
+        .Closed { slot, turn } => {
+            if h.lines[slot].turn != turn || !h.lines[slot].closing { return }
+            h.lines[slot] = Line { server: "", turn, watching: false, closing: false }
+            if h.signing_out { h.sign_out_when_closed() }
+        },
+        .Desk(said) => h.said(move said),
+        .LineEnded | .DeskEnded => (),
+    }
+}
+
+fn Hub.told(mut h: Hub, slot: u64, turn: u64, incoming: obt_model.Incoming) needs { std.sys.Clock } {
+    if is_fate(incoming.event) {
+        if !h.signing_out { h.events.push(incoming.clone()) }
+        return
+    }
+    if h.lines[slot].turn != turn || h.lines[slot].closing { return }
+    if h.lines[slot].watching {
+        // A line that was just demoted may still tell more; only summaries count.
+        let .ServerChanged(server) = incoming.event else { return }
+        h.known.insert(server.id.clone(), server.clone())
+        h.events.push(incoming.clone())
+        if server.id == h.starting && server.state != .Connecting { h.started(now_ms()) }
+        return
+    }
+    if incoming.event is .ServerChanged(_) || incoming.epoch != h.epoch { return }
+    if incoming.event is .Offline(_, _) || incoming.event is .Connecting(_) { h.online = false }
+    if incoming.event is .Online(_) {
+        h.online = true
+        if h.next_start_ms == NEVER && h.wanted.len() > 0 { h.next_start_ms = now_ms() + WATCH_AFTER_MS }
+    }
+    h.events.push(incoming.clone())
+    if incoming.event is .Fatal(_) {
+        // Nothing more comes of this connection. The account list may tell of other servers.
+        h.close_line(slot)
+        h.selected = ""
+        h.online = false
+    }
+}
+
+fn Hub.said(mut h: Hub, move said: Said) needs { std.sys.Clock, std.sys.Random } {
+    match move said {
+        .SignedOut => { h.signing_out = false },
+        .Lent(slot, lent) => h.to_line(slot, .Answer(move lent)),
+        .ListFailed(why, pause_ms) => {
+            if h.signing_out { return }
+            let delay = std.num.max<u64>(retry_delay(usual_pause(h.list_attempt)), pause_ms)
+            h.list_attempt = std.num.min<u32>(h.list_attempt + 1u32, 100u32)
+            h.list_at_ms = now_ms() + delay
+            // With a server on screen the list is not what the user waits for.
+            if h.selected.is_empty() { h.tell(.Offline(why, (delay + 999) / 1000)) }
+        },
+        .Tell(event) => {
+            if h.signing_out { return }
+            if event is .LoggedIn(_) { h.state_erased = false }
+            if event is .SessionExpired { h.close_all() }
+            if event is .Servers(list) {
+                h.servers = []
+                for s in list { h.servers.push((s.id.clone(), s.name.clone())) }
+                h.list_attempt = 0u32
+                h.list_at_ms = NEVER
+            }
+            h.tell(move event)
+        },
+    }
+}
+
+// ---- clock ----
+
+pub fn Hub.next_deadline(h: Hub) -> u64 {
+    std.num.min<u64>(h.next_start_ms, std.num.min<u64>(h.list_at_ms, h.sign_out_ms))
+}
+
+pub fn Hub.tick(mut h: Hub) needs { std.sys.Clock } {
+    let now = now_ms()
+    if now >= h.sign_out_ms { h.sign_out_now() }
+    if now >= h.list_at_ms {
+        h.list_at_ms = NEVER
+        h.jobs.push(.ListServers)
+    }
+    if now >= h.next_start_ms { h.start_next(now) }
+}

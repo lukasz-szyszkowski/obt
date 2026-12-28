@@ -1,0 +1,784 @@
+namespace obt_net
+
+// The hub, the account desk and one engine per line, wired the way run.blood wires its tasks, but
+// step by step on a test clock. The account service is stubbed; each server is a `FakeHost`.
+
+const FARM: [str; 5] = ["host-1", "host-2", "host-3", "host-4", "host-5"]
+
+priv struct World {
+    hub: Hub
+    desk: Desk
+    engines: Vec<Engine>
+    turns: Vec<u64>
+    /// By line; which server it plays is known by the engine.
+    hosts: Map<str, FakeHost>
+    /// Lines that are stuck in a blocking call: what they are told waits.
+    stuck: Set<u64>
+    held: Vec<(u64, ToLine)>
+    /// The desk is waiting for the account service.
+    desk_stuck: bool
+    desk_held: Vec<Job>
+    seen: Vec<obt_model.Incoming>
+    log: FakeHost
+}
+
+priv fn farm_body() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hosts")
+    w.begin_array()
+    for id in FARM {
+        w.begin_object()
+        w.field_str("hostId", id)
+        w.field_str("name", "Server ${id}")
+        w.field_str("devicePublicKey", pem_of_key(std.crypto.ed25519_public([TEST_HOST_SEED; 32])))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn farm_service() -> http.ClientStubConfig {
+    let config = service()
+    // The first match answers.
+    let routes: Vec<http.StubRoute> = [route(http.Method.Get, "/v2/remote/hosts/", 200u16, farm_body())]
+    for r in config.routes { routes.push(r.clone()) }
+    http.ClientStubConfig { routes }
+}
+
+priv fn world() -> World {
+    let w = World {
+        hub: Hub.new(TEST_DIR), desk: Desk.new(TEST_DIR), engines: [], turns: [], hosts: Map.new(),
+        stuck: Set.new(), held: [], desk_stuck: false, desk_held: [], seen: [], log: fake_host(),
+    }
+    for _ in 0..LINES {
+        w.engines.push(Engine.new())
+        w.turns.push(0)
+    }
+    for id in FARM {
+        let h = fake_host()
+        h.between = true
+        w.hosts.insert(id.clone(), h)
+    }
+    w
+}
+
+priv fn World.host(w: World, id: str) -> FakeHost { w.hosts.lookup(id) ?? fake_host() }
+
+priv fn World.set_host(mut w: World, id: str, h: FakeHost) { w.hosts.insert(id.clone(), h.clone()) }
+
+priv fn World.to_engine(mut w: World, slot: u64, message: ToLine)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let id = LineId { slot, turn: w.turns[slot] }
+    let e = w.engines[slot].clone()
+    let went = line_message(mut e, mut id, message)
+    w.turns[slot] = id.turn
+    w.engines[slot] = e
+    w.run_engine(slot)?
+    if went == After.Stop && message is .Close {
+        w.hub.note(.Closed { slot, turn: id.turn })
+        w.engines[slot] = Engine.new()
+    }
+}
+
+/// Lets the engine and its server talk until both are quiet.
+priv fn World.run_engine(mut w: World, slot: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let e = w.engines[slot].clone()
+    let server = e.server.clone()
+    let h = w.hosts.lookup(server) ?? w.log.clone()
+    h.between = true
+    h.passed = []
+    h.jobs = []
+    pump(mut e, mut h)?
+    let events = std.mem.replace(mut h.passed, [])
+    for job in std.mem.replace(mut h.jobs, []) {
+        w.hub.jobs.push(if job is .Lend(_, id) { Job.Lend(slot, id.clone()) } else { job.clone() })
+    }
+    if !server.is_empty() { w.hosts.insert(server, h) }
+    w.engines[slot] = e
+    if events.len() > 0 { w.hub.note(.Told { slot, turn: w.turns[slot], events }) }
+}
+
+priv fn World.settle(mut w: World)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    loop {
+        for event in std.mem.replace(mut w.hub.events, []) {
+            w.seen.push(event.clone())
+            note(mut w.log, event)
+        }
+        if w.hub.to_lines.len() > 0 {
+            let (slot, message) = w.hub.to_lines.remove(0) ?? return
+            if w.stuck.contains(slot) { w.held.push((slot, message.clone())) } else { w.to_engine(slot, message)? }
+            continue
+        }
+        if w.hub.jobs.len() > 0 {
+            let job = w.hub.jobs.remove(0) ?? return
+            if w.desk_stuck {
+                w.desk_held.push(job.clone())
+            } else {
+                w.desk.work(job)
+                for said in w.desk.take_said() { w.hub.note(.Desk(said.clone())) }
+            }
+            continue
+        }
+        break
+    }
+}
+
+/// A line comes back from its blocking call.
+priv fn World.unstick(mut w: World, slot: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let _ = w.stuck.remove(slot)
+    for (at, message) in std.mem.replace(mut w.held, []) {
+        if at == slot { w.to_engine(at, message)? } else { w.held.push((at, message.clone())) }
+    }
+    w.settle()?
+}
+
+priv fn World.order(mut w: World, move command: obt_model.Command) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let going = w.hub.command(command)
+    w.settle()?
+    going
+}
+
+/// Moves the clock in steps short enough for pings, with a tick of everything after each.
+priv fn World.wait(mut w: World, ms: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let left = ms
+    loop {
+        let step = std.num.min<u64>(left, 500)
+        std.sys.Clock.Test.advance(std.time.millis(step.to_i64()))
+        w.hub.tick()
+        w.settle()?
+        for slot in 0..LINES {
+            if w.stuck.contains(slot) || w.engines[slot].server.is_empty() { continue }
+            let e = w.engines[slot].clone()
+            e.tick()
+            w.engines[slot] = e
+            w.run_engine(slot)?
+            w.settle()?
+        }
+        left -= step
+        if left == 0 { break }
+    }
+}
+
+priv fn World.start(mut w: World)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    saved_session()?
+    w.hub.start()
+    w.settle()?
+}
+
+/// Signed in, on `host-1`, which is online; the given servers are to be watched.
+priv fn World.on_first(mut w: World, watched: Vec<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    w.start()?
+    let _ = w.order(.SelectServer("host-1", 1))?
+    let _ = w.order(.Watch(watched.clone()))?
+    w.wait(0)?
+    assert count(w.log.events, "Online") == 1
+}
+
+/// The line that has this server, or LINES.
+priv fn World.slot(w: World, server: str) -> u64 { w.hub.line_of(server) ?? LINES }
+
+priv fn World.phase(w: World, server: str) -> Phase {
+    let i = w.slot(server)
+    if i == LINES { Phase.Idle } else { w.engines[i].phase }
+}
+
+/// The last summary of a server the interface was given.
+priv fn World.summary(w: World, server: str) -> obt_model.Server {
+    let out = obt_model.Server { id: "", name: "", state: .Unknown, live: false, unread: 0, waiting: [], seen_ms: 0 }
+    for s in w.seen {
+        if s.event is .ServerChanged(told) && told.id == server { out = told.clone() }
+    }
+    out
+}
+
+priv fn World.sent_to(w: World, server: str, part: str) -> u64 { count_containing(w.host(server).requests, part) }
+
+/// An event of the host to the client.
+priv fn World.says(mut w: World, server: str, payload: str)
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let h = w.host(server)
+    queue_event(mut h, payload)?
+    w.set_host(server, h)
+    w.run_engine(w.slot(server))?
+    w.settle()?
+}
+
+priv fn World.calls_to(w: World, part: str) -> u64 needs { http.ClientStubCtrl } { count_containing(account_calls(), part) }
+
+const ASKING: str = r#"{"prompts":[{"requestId":"p1","agentId":"a1","questions":[]}]}"#
+
+// ---- the account ----
+
+/// Replies to the host list and to the session check; status 0 means no answer at all.
+priv struct Outage {
+    hosts_status: u16
+    hosts_body: str
+    me_status: u16
+    me_body: str
+}
+
+test "logout ends the relay session, signs out and forgets the server" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first([])?
+        http.ClientStubCtrl.clear_requests()
+        forget_seen(mut w.log)
+        let _ = w.order(.Logout)?
+        let calls = account_calls()
+        assert count_containing(calls, "/v2/remote/sessions/session-1/end") == 1
+        assert count_containing(calls, "/v1/auth/logout") == 1
+        assert count(w.log.events, "LoggedOut") == 1
+        assert load(TEST_DIR, "session") is .None
+        assert w.phase("host-1") == Phase.Idle && w.hub.next_deadline() == NEVER
+        for e in w.engines { assert e.server.is_empty() && e.next_deadline() == NEVER }
+    }
+}
+
+test "a session that has expired before start signs out" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/auth/access-token", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
+        let w = world()
+        w.start()?
+        assert count(w.log.events, "SessionExpired") == 1 && count_containing(w.log.events, "Offline") == 0
+        assert load(TEST_DIR, "session") is .None && w.hub.next_deadline() == NEVER
+    }
+}
+
+test "trouble with the service never drops the saved session" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let cases: Vec<Outage> = [
+            Outage { hosts_status: 0u16, hosts_body: "", me_status: 0u16, me_body: "" },
+            Outage { hosts_status: 500u16, hosts_body: BROKEN, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 429u16, hosts_body: LIMITED, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 403u16, hosts_body: REJECTED, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 200u16, hosts_body: PORTAL, me_status: 401u16, me_body: REJECTED },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 0u16, me_body: "" },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 500u16, me_body: BROKEN },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 429u16, me_body: LIMITED },
+            Outage { hosts_status: 401u16, hosts_body: REJECTED, me_status: 401u16, me_body: PORTAL },
+            Outage { hosts_status: 401u16, hosts_body: PORTAL, me_status: 200u16, me_body: "{}" },
+        ]
+        for i in 0..cases.len() {
+            http.ClientStubCtrl.clear_routes()
+            if cases[i].hosts_status > 0u16 {
+                http.ClientStubCtrl.on_get("/v2/remote/hosts/", cases[i].hosts_status, cases[i].hosts_body)
+            }
+            if cases[i].me_status > 0u16 { http.ClientStubCtrl.on_get("/v1/me", cases[i].me_status, cases[i].me_body) }
+            let w = world()
+            w.start()?
+            assert count(w.log.events, "SessionExpired") == 0 && count_containing(w.log.events, "Offline") == 1
+            assert load(TEST_DIR, "session") is .Some(_)
+            assert w.hub.next_deadline() != NEVER
+        }
+    }
+}
+
+test "the state file is read at start, written on request and erased at sign-out" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        save_state(TEST_DIR, r#"{"v":1}"#)?
+        let w = world()
+        w.start()?
+        assert w.log.events[0] == "StateLoaded {\"v\":1}"
+        let _ = w.order(.SaveState(r#"{"v":2}"#))?
+        assert load_state(TEST_DIR) == r#"{"v":2}"#
+        let _ = w.order(.Logout)?
+        assert load_state(TEST_DIR) == ""
+        // A save that was already on its way does not bring the file back.
+        let _ = w.order(.SaveState(r#"{"v":3}"#))?
+        assert load_state(TEST_DIR) == ""
+    }
+}
+
+test "a list of servers that does not come is asked for again, less and less often" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        http.ClientStubCtrl.clear_routes()
+        let w = world()
+        w.start()?
+        w.wait(600000)?
+        let calls = w.calls_to("/v2/remote/hosts/")
+        assert calls > 20 && calls < 60
+        for r in farm_service().routes { http.ClientStubCtrl.add_route(r.clone()) }
+        w.wait(30000)?
+        assert count(w.log.events, "Servers") == 1 && w.hub.next_deadline() == NEVER
+    }
+}
+
+/// How many times the access token was asked for.
+priv fn renewals() -> u64 needs { http.ClientStubCtrl } {
+    count_containing(account_calls(), "/v1/auth/access-token")
+}
+
+test "four connections that find the token expired at once renew it a single time" {
+    let token = r#"{"accessToken":"access-token","expiresAt":1800000}"#
+    let ticket = r#"{"ticket":"ticket-1","signalUrl":"wss://signal.example/v1/signal"}"#
+    let routes: Vec<http.StubRoute> = [
+        text_route("/v1/auth/access-token-session", 200u16, token),
+        text_route("/v2/remote/hosts/", 200u16, farm_body()),
+        text_route("/v2/remote/sessions/-session", 200u16, "{\"sessionId\":\"session-1\",\"sessionTicket\":${ticket}}"),
+        text_route("/v2/remote/sessions/session-1/ticket", 200u16, ticket),
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig { routes }), BySessionToken, std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2", "host-3", "host-4"])?
+        w.wait(20000)?
+        for id in ["host-1", "host-2", "host-3", "host-4"] { assert w.phase(id) == Phase.Online }
+        assert renewals() == 1
+
+        // The token is refused from now on, and all four connections come back at the same moment.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(text_route("/v1/auth/access-token-session", 200u16, r#"{"accessToken":"access-token","expiresAt":7200000}"#))
+        http.ClientStubCtrl.add_route(text_route("/v2/remote/hosts/", 200u16, farm_body()))
+        http.ClientStubCtrl.add_route(text_route("/v2/remote/sessions/session-1/ticket", 401u16, EXPIRED))
+        http.ClientStubCtrl.add_route(text_route("/v2/remote/sessions/session-1/ticket-session", 200u16, ticket))
+        http.ClientStubCtrl.clear_requests()
+        let saved = load(TEST_DIR, "session")
+        for slot in 0..4u64 {
+            let e = w.engines[slot].clone()
+            e.start_over()
+            w.engines[slot] = e
+        }
+        // All of them borrow before the desk answers any.
+        w.desk_stuck = true
+        w.wait(0)?
+        assert w.desk_held.len() == 4 && renewals() == 0
+        w.desk_stuck = false
+        for job in std.mem.replace(mut w.desk_held, []) { w.hub.jobs.push(job.clone()) }
+        w.settle()?
+        for id in ["host-1", "host-2", "host-3", "host-4"] { assert w.phase(id) == Phase.Online }
+        // Every connection reports the same old token; the next one to borrow gets a new one.
+        assert renewals() <= 1
+        assert count(w.log.events, "SessionExpired") == 0 && load(TEST_DIR, "session") == saved
+        // A late report of the old token does not throw the new one away.
+        w.desk.work(.Lend(0, "host-1"))
+        let now = renewals()
+        w.desk.work(.Spent("some older token"))
+        w.desk.work(.Lend(0, "host-1"))
+        assert renewals() == now
+    }
+}
+
+test "a service that refuses one server signs nobody out" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2", "host-3"])?
+        w.wait(20000)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 200u16, farm_body())
+        http.ClientStubCtrl.on_post("/v2/remote/sessions/session-1/ticket", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 200u16, "{}")
+        let slot = w.slot("host-2")
+        w.engines[slot].socket_failed("the connection broke", 0)
+        w.run_engine(slot)?
+        w.wait(600000)?
+        assert count(w.log.events, "SessionExpired") == 0 && load(TEST_DIR, "session") is .Some(_)
+        // The others are untouched, and nothing of it is said in the conversation.
+        assert w.phase("host-1") == Phase.Online && w.phase("host-3") == Phase.Online && w.phase("host-2") != Phase.Online
+        assert count_containing(w.log.events, "Offline") == 0 && count_containing(w.log.events, "Failure") == 0
+        assert !w.summary("host-2").live && w.summary("host-2").state == .Offline
+    }
+}
+
+test "a confirmed end of the sign-in, found by a watched server, closes everything once" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2", "host-3"])?
+        w.wait(20000)?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v2/remote/hosts/", 401u16, REJECTED)
+        http.ClientStubCtrl.on_get("/v1/me", 401u16, REJECTED)
+        for id in ["host-2", "host-3"] {
+            let slot = w.slot(id)
+            w.engines[slot].socket_failed("the connection broke", 0)
+            w.run_engine(slot)?
+        }
+        w.wait(10000)?
+        assert count(w.log.events, "SessionExpired") == 1 && load(TEST_DIR, "session") is .None
+        for e in w.engines { assert e.server.is_empty() }
+        http.ClientStubCtrl.clear_requests()
+        w.wait(600000)?
+        assert account_calls().len() == 0
+    }
+}
+
+test "signing out while a server hangs forgets the session at once and it does not come back" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2", "host-3"])?
+        w.wait(20000)?
+        let hung = w.slot("host-2")
+        w.stuck.insert(hung)
+        // A renewal is under way at the desk.
+        w.desk_stuck = true
+        w.hub.jobs.push(.Lend(w.slot("host-3"), "host-3"))
+        w.settle()?
+        http.ClientStubCtrl.clear_requests()
+        let _ = w.order(.Logout)?
+        assert count(w.log.events, "LoggedOut") == 1 && load(TEST_DIR, "session") is .None
+        assert load_state(TEST_DIR) == ""
+        // The service is told when the relay sessions are ended, or after a while without that.
+        assert w.calls_to("/v1/auth/logout") == 0
+        w.wait(3000)?
+        w.desk_stuck = false
+        let seen = w.log.events.len()
+        for job in std.mem.replace(mut w.desk_held, []) { w.hub.jobs.push(job.clone()) }
+        w.settle()?
+        w.unstick(hung)?
+        assert w.calls_to("/v1/auth/logout") == 1
+        assert load(TEST_DIR, "session") is .None
+        for i in seen..w.log.events.len() { assert w.log.events[i] == "ServerChanged" }
+        for e in w.engines { assert e.server.is_empty() }
+        // A new sign-in is not touched by anything old.
+        saved_session()?
+        w.hub.jobs.push(.Open)
+        w.settle()?
+        w.wait(10000)?
+        assert load(TEST_DIR, "session") is .Some(_) && count(w.log.events, "Servers") == 2
+    }
+}
+
+// ---- which servers ----
+
+test "servers are watched one after another, 3 s after the selected one is online" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        let slow = w.host("host-2")
+        slow.muted = "/v1/compatibility"
+        w.set_host("host-2", slow)
+        w.on_first(["host-2", "host-3", "host-4", "host-5"])?
+        w.wait(2500)?
+        assert w.slot("host-2") == LINES
+        w.wait(1000)?
+        assert w.phase("host-2") == Phase.Auth && w.slot("host-3") == LINES
+        // A server that does not answer holds the next one up for 15 s only.
+        w.wait(13000)?
+        assert w.slot("host-3") == LINES
+        w.wait(4000)?
+        assert w.phase("host-3") == Phase.Online && w.phase("host-4") == Phase.Online
+        // Three at most.
+        w.wait(60000)?
+        assert w.slot("host-5") == LINES
+        assert w.summary("host-3").live && w.summary("host-3").state == .Online
+        // The last known state of a server that is left out, not a live one.
+        let _ = w.order(.Watch(["host-5", "host-4"]))?
+        assert w.slot("host-3") == LINES && !w.summary("host-3").live && w.summary("host-3").seen_ms > 0
+        w.wait(10000)?
+        assert w.phase("host-5") == Phase.Online && w.phase("host-4") == Phase.Online
+        assert w.hub.next_deadline() == NEVER
+    }
+}
+
+test "nothing is watched before the selected server is online" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        let dead = w.host("host-1")
+        dead.dead = true
+        w.set_host("host-1", dead)
+        w.start()?
+        let _ = w.order(.SelectServer("host-1", 1))?
+        let _ = w.order(.Watch(["host-2"]))?
+        w.wait(60000)?
+        assert w.slot("host-2") == LINES && count_containing(w.log.events, "Offline") > 1
+    }
+}
+
+test "a watched server that is gone is tried less and less often, without a word" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(10000)?
+        let gone = w.host("host-2")
+        gone.dead = true
+        gone.link = .None
+        w.set_host("host-2", gone)
+        forget_seen(mut w.log)
+        let slot = w.slot("host-2")
+        w.engines[slot].socket_failed("the connection broke", 0)
+        w.run_engine(slot)?
+        w.settle()?
+        let pauses: Vec<u64> = []
+        for _ in 0..12 {
+            let pause = w.engines[slot].retry_at_ms - now_ms()
+            pauses.push(pause)
+            w.wait(pause)?
+            w.wait(500)?
+        }
+        assert pauses[0] >= 2500 && pauses[0] <= 5000
+        for i in 0..pauses.len() {
+            let full = watch_pause(i.to_u32())
+            assert pauses[i] <= full && pauses[i] + 500 >= full / 2
+        }
+        assert watch_pause(40u32) == 300000
+        for line in w.log.events { assert line == "ServerChanged" }
+        // It is told once that the server is gone, not at every attempt.
+        assert w.log.events.len() <= 3
+        let last = w.summary("host-2")
+        assert !last.live && last.state == .Offline && last.seen_ms > 0
+    }
+}
+
+test "the pause before the next attempt is random" {
+    provide { std.sys.Random.Live } {
+        let different = false
+        let first = retry_delay(300000)
+        for _ in 0..20 {
+            let next = retry_delay(300000)
+            assert next >= 150000 && next <= 300000
+            if next != first { different = true }
+        }
+        assert different
+    }
+}
+
+test "a server that hangs delays neither the selected one, nor switching, nor the end" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2", "host-3", "host-4"])?
+        w.wait(20000)?
+        w.stuck.insert(w.slot("host-2"))
+        w.stuck.insert(w.slot("host-3"))
+        let _ = w.order(.OpenChat(main_chat("a1")))?
+        assert w.sent_to("host-1", "conversation-page") == 1
+        let _ = w.order(.SelectServer("host-5", 2))?
+        w.wait(0)?
+        assert w.phase("host-5") == Phase.Online
+        let _ = w.order(.SelectServer("host-4", 3))?
+        assert source_of(w.log, "Agents 2").len() > 0 && count(w.log.sources, "host-4 3") > 0
+        assert !w.order(.Quit)?
+        assert w.engines[w.slot("host-4")].server.is_empty()
+    }
+}
+
+// ---- what a watched server gets and gives ----
+
+test "a watched server is asked for lists only and changes nothing" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        let h = w.host("host-2")
+        h.compatibility = r#"{"protocol":{"minimum":9,"maximum":9},"capabilities":["agent-tasks-v1","agent-threads-v1","agent-thread-reads-v1","agent-thread-pages-v1","agent-thread-unread-v1","channel-chats-v1","sidebar-layout-v1","agent-hidden-v1"]}"#
+        h.answers.insert("/v1/agents/conversation-reads", r#"{"a1":{"unreadCount":2}}"#)
+        h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[]}"#)
+        h.answers.insert("/v1/channels", r#"{"channels":[]}"#)
+        h.prompts = ASKING.clone()
+        w.set_host("host-2", h)
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        assert w.phase("host-2") == Phase.Online
+        forget_seen(mut w.log)
+        for payload in [
+            r#"{"type":"conversation-delta","agentId":"a1","turnId":"t1","messageId":"m1","delta":"secret text","revision":2}"#,
+            r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"ls","callId":"c1"}"#,
+            r#"{"type":"running-turn-steps","agentId":"a1","turnId":"t1","steps":[{"callId":"c1","detail":"ls"}]}"#,
+            r#"{"type":"conversation-invalidated","agentId":"a1","revision":3}"#,
+            r#"{"type":"turn-completed","agentId":"a1","turnId":"t1","status":"completed"}"#,
+        ] { w.says("host-2", payload)? }
+        let slot = w.slot("host-2")
+        assert w.engines[slot].steps.len() == 0 && w.engines[slot].calls.len() == 0
+        // Whatever the interface orders goes to the selected server, or nowhere.
+        let _ = w.order(.AnswerApproval("host-2", "7", true))?
+        let _ = w.order(.AnswerPrompt("host-2", "\"p1\"", []))?
+        w.engines[slot].command(.AnswerApproval("host-2", "7", true))
+        w.engines[slot].command(.MarkRead(main_chat("a1"), "m1"))
+        w.engines[slot].command(.OpenChat(main_chat("a1")))
+        w.run_engine(slot)?
+        w.wait(20000)?
+        assert w.sent_to("host-1", "respond") == 0
+        let allowed: Vec<str> = [
+            "GET /v1/compatibility", "GET /v1/agents", "GET /v1/agents/conversation-reads", "POST /v1/agent-prompts/list",
+            "POST /v1/agent-threads/unread", "GET /v1/channels", "POST /v1/agent-approvals/read", "GET /v1/me",
+            "POST ${HIDDEN_PATH}", "POST /v1/channel-threads/list", "GET ${HIDDEN_PATH}",
+        ]
+        for request in w.host("host-2").requests { assert allowed.contains(request) }
+        for line in w.log.events { assert line == "ServerChanged" }
+        let told = w.summary("host-2")
+        assert told.live && told.unread == 2 && told.waiting.len() == 1
+        assert told.waiting[0].request_id == "\"p1\"" && told.waiting[0].agent_name == "Alpha" && told.waiting[0].kind == .Question
+    }
+}
+
+test "changes on a watched server read its lists at most every 5 s" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        let before = w.sent_to("host-2", "GET /v1/agents")
+        for _ in 0..100 {
+            w.says("host-2", r#"{"type":"agents-changed"}"#)?
+            w.wait(100)?
+        }
+        // Two requests each time: the agents and their unread counts.
+        assert w.sent_to("host-2", "GET /v1/agents") - before <= 6
+        // And none at all while nothing happens.
+        w.wait(10000)?
+        let quiet = w.host("host-2").requests.len()
+        w.wait(120000)?
+        assert w.host("host-2").requests.len() == quiet
+    }
+}
+
+test "a request on a watched server shows at once and goes away when it is settled elsewhere" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        w.says("host-2", r#"{"type":"approval","approval":{"agentId":"a2","requestId":7,"kind":"command","command":"rm"}}"#)?
+        assert w.summary("host-2").waiting.len() == 1 && w.summary("host-2").waiting[0].kind == .Approval
+        let since = w.summary("host-2").waiting[0].since_ms
+        w.wait(20000)?
+        w.says("host-2", r#"{"type":"prompt","agentId":"a1","requestId":"p1","questions":[]}"#)?
+        // The oldest first, and its age stays.
+        assert w.summary("host-2").waiting.len() == 2 && w.summary("host-2").waiting[0].since_ms == since
+        w.says("host-2", r#"{"type":"agent-input-resolved","agentId":"a2","requestId":7}"#)?
+        assert w.summary("host-2").waiting.len() == 1
+        w.says("host-2", r#"{"type":"agent-input-resolved","agentId":"a1","requestId":"p1"}"#)?
+        assert w.summary("host-2").waiting.len() == 0
+        assert count_containing(w.log.events, "ApprovalAsked") == 0 && count_containing(w.log.events, "PromptAsked") == 0
+    }
+}
+
+test "the same request id on two servers: the answer goes to the selected one only" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        let asks = r#"{"type":"approval","approval":{"agentId":"a1","requestId":7,"kind":"command","command":"ls"}}"#
+        w.says("host-1", asks)?
+        w.says("host-2", asks)?
+        let _ = w.order(.AnswerApproval("host-2", "7", true))?
+        assert w.sent_to("host-1", "respond") == 0 && w.sent_to("host-2", "respond") == 0
+        let _ = w.order(.SelectServer("host-2", 2))?
+        assert w.seen[w.seen.len() - 1].server_id == "host-2"
+        assert source_of(w.log, "Online") == "host-1 1" && count(w.log.events, "ApprovalAsked 7") == 2
+        // An answer that was meant for the server before the switch.
+        let _ = w.order(.AnswerApproval("host-1", "7", true))?
+        assert w.sent_to("host-1", "respond") == 0 && w.sent_to("host-2", "respond") == 0
+        let _ = w.order(.AnswerApproval("host-2", "7", false))?
+        assert w.sent_to("host-1", "respond") == 0 && w.sent_to("host-2", "respond") == 1
+        assert body_of(w.host("host-2"), "POST /v1/approvals/respond") == r#"{"requestId":7,"decision":"decline"}"#
+    }
+}
+
+// ---- switching ----
+
+test "switching to a watched server goes on with its connection, and back" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        let _ = w.order(.OpenChat(main_chat("a1")))?
+        http.ClientStubCtrl.clear_requests()
+        forget_seen(mut w.log)
+        let _ = w.order(.SelectServer("host-2", 2))?
+        let first = ""
+        for line in w.log.events {
+            if first.is_empty() && line != "ServerChanged" { first = line.clone() }
+        }
+        assert first == "Connecting" && count(w.log.events, "Online") == 1 && count(w.log.events, "Agents 2") > 0
+        for i in 0..w.log.events.len() {
+            if w.log.events[i] != "ServerChanged" { assert w.log.sources[i] == "host-2 2" }
+        }
+        assert w.sent_to("host-2", "GET /v1/compatibility") == 1 && account_calls().len() == 0
+        // The one that was left is watched: no history of the chat that was open there is read.
+        let pages = w.sent_to("host-1", "conversation-page")
+        w.says("host-1", r#"{"type":"conversation-invalidated","agentId":"a1","revision":9}"#)?
+        w.wait(10000)?
+        assert w.sent_to("host-1", "conversation-page") == pages && w.summary("host-1").live
+        let _ = w.order(.SelectServer("host-1", 3))?
+        let _ = w.order(.OpenChat(main_chat("a1")))?
+        assert w.sent_to("host-1", "conversation-page") == pages + 1
+        assert account_calls().len() == 0 && w.sent_to("host-1", "GET /v1/compatibility") == 1
+        assert count(w.log.events, "Online") == 2
+    }
+}
+
+test "a message under way when the server is left ends as it ends, and is sent once" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        let h = w.host("host-1")
+        h.muted = "/messages"
+        w.set_host("host-1", h)
+        let _ = w.order(.Send(main_chat("a1"), "hello", "c1"))?
+        let first = w.host("host-1")
+        let id = first.ids[first.ids.len() - 1].clone()
+        let _ = w.order(.SelectServer("host-2", 2))?
+        let _ = w.order(.SelectServer("host-1", 3))?
+        let _ = w.order(.SelectServer("host-2", 4))?
+        assert w.sent_to("host-1", "/messages") == 1 && w.sent_to("host-2", "/messages") == 0
+        let h = w.host("host-1")
+        respond(mut h, id, "{}")?
+        w.set_host("host-1", h)
+        w.run_engine(w.slot("host-1"))?
+        w.settle()?
+        assert count(w.log.events, "Sent c1") == 1
+
+        // The connection of the server that was left breaks before the answer.
+        let _ = w.order(.SelectServer("host-1", 5))?
+        let _ = w.order(.Send(main_chat("a1"), "hello again", "c2"))?
+        let _ = w.order(.SelectServer("host-2", 6))?
+        let slot = w.slot("host-1")
+        w.engines[slot].socket_failed("the connection broke", 0)
+        w.run_engine(slot)?
+        w.settle()?
+        assert count(w.log.events, "SendFailed c2") == 1
+        w.wait(20000)?
+        // Back in the background, nothing is sent there again.
+        assert w.phase("host-1") == Phase.Online && w.sent_to("host-1", "/messages") == 2
+    }
+}
+
+test "choosing a server that is being tried goes on with the attempt, one that waits is tried at once" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        let slow = w.host("host-2")
+        slow.muted = "/v1/compatibility"
+        w.set_host("host-2", slow)
+        let gone = w.host("host-3")
+        gone.dead = true
+        w.set_host("host-3", gone)
+        w.on_first(["host-3", "host-2"])?
+        w.wait(12000)?
+        assert w.phase("host-2") == Phase.Auth && w.phase("host-3") == Phase.Idle
+        let _ = w.order(.SelectServer("host-2", 2))?
+        let h = w.host("host-2")
+        assert count(h.requests, "GET /v1/compatibility") == 1
+        respond(mut h, h.ids[0], r#"{"protocol":{"minimum":9,"maximum":9}}"#)?
+        w.set_host("host-2", h)
+        w.run_engine(w.slot("host-2"))?
+        w.settle()?
+        assert count(w.log.sources, "host-2 2") > 2 && w.phase("host-2") == Phase.Online
+
+        let back = w.host("host-3")
+        back.dead = false
+        w.set_host("host-3", back)
+        let _ = w.order(.SelectServer("host-3", 3))?
+        w.wait(0)?
+        assert w.phase("host-3") == Phase.Online && count(w.log.sources, "host-3 3") > 2
+    }
+}
+
+test "commands for a server that is gone from the list bring the list back" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.start()?
+        let _ = w.order(.SelectServer("host-9", 1))?
+        w.wait(0)?
+        assert count_containing(w.log.events, "Fatal") == 1 && w.slot("host-9") == LINES
+        let _ = w.order(.Send(main_chat("a1"), "hello", "c1"))?
+        assert count(w.log.events, "SendFailed c1") == 1
+        let _ = w.order(.RefreshAgents)?
+        assert count(w.log.events, "Servers") == 2
+    }
+}

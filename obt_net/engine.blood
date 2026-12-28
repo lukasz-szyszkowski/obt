@@ -1,7 +1,9 @@
 namespace obt_net
 
-// Client state: account, connection stages, requests and translation of host events into `Event`.
-// It never touches sockets; it leaves actions (`Action`) and events for the loop.
+// One connection to a server: its stages, requests and the translation of host events into `Event`.
+// It never touches sockets or the account's files; it leaves actions (`Action`) and events for the
+// loop. The selected server's engine tells everything. The engine of a watched server tells only
+// `ServerChanged`: see watch.blood.
 
 const PHASE_MS: u64 = 30000
 const REQUEST_MS: u64 = 60000
@@ -20,10 +22,15 @@ pub enum Action {
     Signal(str)
     RelayText(str)
     RelayBinary(Vec<u8>)
+    // For the account desk: `leased` takes the answer.
+    Borrow
+    // Tokens the service refused: the access token and the session token.
+    Spent(str)
+    Doubt(str)
 }
 
 @derive(Copy, Eq)
-pub enum Phase { Idle, Signaling, Granting, RelayReady, RelayKey, Auth, Online }
+pub enum Phase { Idle, Leasing, Signaling, Granting, RelayReady, RelayKey, Auth, Online }
 
 enum Want {
     Compat
@@ -125,12 +132,14 @@ fn empty_relay() -> Relay {
 pub struct Engine {
     pub events: Vec<obt_model.Incoming>
     pub actions: Vec<Action>
-    account: Option<Account>
-    dir: str
-    /// From sign-out until the next sign-in the state file stays erased.
-    state_erased: bool
-    hosts: Vec<Host>
+    /// What the desk lent for the last attempt.
+    pass: Option<Pass>
+    /// A `Borrow` is on its way: no second one is sent.
+    borrowing: bool
+    email: str
     server: str
+    name: str
+    watch: Watching
     /// From the last `SelectServer`; every event carries it.
     epoch: u64
     phase: Phase
@@ -166,15 +175,16 @@ pub struct Engine {
     layout: LayoutState
 }
 
-pub fn Engine.new(dir: str) -> Engine {
+pub fn Engine.new() -> Engine {
     Engine {
         events: [],
         actions: [],
-        account: .None,
-        dir: dir.clone(),
-        state_erased: false,
-        hosts: [],
+        pass: .None,
+        borrowing: false,
+        email: "",
         server: "",
+        name: "",
+        watch: Watching.new(),
         epoch: 0,
         phase: Phase.Idle,
         phase_deadline_ms: NEVER,
@@ -215,6 +225,14 @@ fn host_features() -> obt_model.Features {
 }
 
 fn Engine.emit(mut e: Engine, move event: obt_model.Event) {
+    if e.watch.on {
+        // A message sent before the server was left still reports how it ended.
+        let fate = event is .Sent(_) || event is .SendFailed(_, _)
+        if !fate {
+            e.watch.changed = true
+            return
+        }
+    }
     e.events.push(obt_model.Incoming { server_id: e.server.clone(), epoch: e.epoch, event })
 }
 
@@ -222,116 +240,56 @@ fn Engine.act(mut e: Engine, move action: Action) {
     e.actions.push(action)
 }
 
-fn Engine.server_name(e: Engine) -> str {
-    for i in 0..e.hosts.len() {
-        if e.hosts[i].id == e.server { return e.hosts[i].name.clone() }
-    }
-    e.server.clone()
+// ---- which server ----
+
+/// Turns to a server and connects to it at once. `watching`: only to keep an eye on it.
+pub fn Engine.open(mut e: Engine, server: str, name: str, epoch: u64, watching: bool) needs { http.Client } {
+    if server != e.server { e.leave() }
+    e.server = server.clone()
+    e.name = name.clone()
+    e.epoch = epoch
+    e.watch.on = watching
+    e.start_over()
 }
 
-// ---- account and servers ----
-
-pub fn Engine.start(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    e.emit(obt_model.Event.StateLoaded(load_state(e.dir)))
-    e.account = Account.restore(e.dir)
-    let email: Option<str> = if e.account is .Some(a) { Option.Some(a.email.clone()) } else { Option.None }
-    match email {
-        .Some(address) => {
-            e.state_erased = false
-            e.emit(obt_model.Event.LoggedIn(address))
-            e.list_servers()
-        },
-        .None => e.emit(obt_model.Event.NeedEmail),
-    }
+/// A new attempt without the pause the last one ended with. It begins on the next turn, so that
+/// "connecting" reaches the screen first.
+fn Engine.start_over(mut e: Engine) {
+    e.attempt = 0u32
+    e.disconnect()
+    e.watch.state = .Connecting
+    e.emit(obt_model.Event.Connecting(e.name.clone()))
+    e.retry_at_ms = 0
 }
 
-/// Drops the account and its server. The caller says whether it was signed out or ran out.
-fn Engine.forget_account(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Fs } {
-    if e.account is .Some(account) { account.forget_rejected() }
-    e.account = .None
-    e.forget_server()
-    e.hosts = []
+/// Lets go of the server: ends the session on it and forgets what was known. Unfinished sends are
+/// reported as failed, so none of them reaches another server.
+pub fn Engine.leave(mut e: Engine) needs { http.Client } {
+    e.disconnect()
+    e.end_relay_session()
+    e.relay = empty_relay()
+    e.agents = []
+    e.have_agents = false
+    e.reads = Map.new()
+    e.busy = Map.new()
+    e.features = host_features()
+    e.open_agent = ""
+    e.prompts = Map.new()
+    e.approvals = Map.new()
+    e.threads_forget()
+    e.channels_forget()
+    e.layout_forget()
+    e.fail_outbox()
+    e.watch = Watching.new()
+    e.pass = .None
     e.server = ""
+    e.name = ""
     e.retry_at_ms = NEVER
 }
 
-/// Account service error: a session confirmed as over signs out, anything else waits for a retry.
-fn Engine.account_failed(mut e: Engine, error: ApiError)
-    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if error.code == SESSION_REVOKED {
-        e.forget_account()
-        e.emit(obt_model.Event.SessionExpired)
-        return
-    }
-    if error.status == 429 { e.wait_at_least_ms = 60000 }
-    e.lost(error.message)
-}
-
-fn Engine.fetch_hosts(mut e: Engine) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let .Some(account) = std.mem.replace(mut e.account, .None) else { return false }
-    let result: Result<Vec<Host>, ApiError> = try { .Ok(account.hosts()?) } catch {
-        ApiError { status, code, message } => .Err(ApiError { status, code, message }),
-        LinkError { why } => .Err(ApiError { status: 0, code: "store", message: why }),
-    }
-    e.account = .Some(account)
-    match result {
-        .Ok(hosts) => {
-            e.hosts = hosts.clone()
-            true
-        },
-        .Err(error) => {
-            e.account_failed(error)
-            false
-        },
-    }
-}
-
-fn Engine.list_servers(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if !e.fetch_hosts() { return }
-    let servers: Vec<obt_model.Server> = []
-    for i in 0..e.hosts.len() {
-        servers.push(obt_model.Server {
-            id: e.hosts[i].id.clone(),
-            name: e.hosts[i].name.clone(),
-            state: e.hosts[i].state,
-            unread: 0,
-            waiting: [],
-            seen_ms: 0,
-        })
-    }
-    e.emit(obt_model.Event.Servers(servers))
-}
-
-fn Engine.request_code(mut e: Engine, email: str) needs { http.Client, std.sys.Random, std.sys.Fs } {
-    let sent: Result<(), str> = try {
-        email_start(e.dir, email)?
-        .Ok(())
-    } catch {
-        ApiError { message, .. } => .Err(message.clone()),
-        LinkError { why } => .Err(why),
-    }
-    match sent {
-        .Ok(_) => e.emit(obt_model.Event.CodeSent(email.clone())),
-        .Err(why) => e.emit(obt_model.Event.Failure(why.clone())),
-    }
-}
-
-fn Engine.verify_code(mut e: Engine, email: str, code: str)
-    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let verified: Result<Account, str> = try { .Ok(email_verify(e.dir, email, code)?) } catch {
-        ApiError { message, .. } => .Err(message.clone()),
-        LinkError { why } => .Err(why),
-    }
-    match verified {
-        .Ok(account) => {
-            let address = account.email.clone()
-            e.account = .Some(account.clone())
-            e.state_erased = false
-            e.emit(obt_model.Event.LoggedIn(address))
-            e.list_servers()
-        },
-        .Err(why) => e.emit(obt_model.Event.Failure(why.clone())),
+fn Engine.fail_outbox(mut e: Engine) {
+    for message in move std.mem.replace(mut e.outbox, []) {
+        e.emit(obt_model.Event.SendFailed(message.client_id.clone(), "it is unknown whether the message arrived"))
     }
 }
 
@@ -356,19 +314,29 @@ fn Engine.disconnect(mut e: Engine) {
     e.layout_offline()
 }
 
+/// The longest pause before the next attempt: 1 s, doubling up to 30 s.
+fn usual_pause(attempt: u32) -> u64 {
+    std.num.min<u64>(30000, 1000 << std.num.min<u64>(attempt.to_u64(), 5))
+}
+
+/// At random between a half and the whole of `full`, so that clients do not come back all at once.
+fn retry_delay(full: u64) -> u64 needs { std.sys.Random } {
+    let roll: u64 = try {
+        let bytes = random_bytes(3)?
+        bytes[0].to_u64() * 65536 + bytes[1].to_u64() * 256 + bytes[2].to_u64()
+    } catch { LinkError { .. } => 0u64 }
+    full / 2 + roll % (full / 2 + 1)
+}
+
 fn Engine.lost(mut e: Engine, why: str) needs { std.sys.Clock, std.sys.Random } {
     e.disconnect()
-    let roll: u64 = try {
-        let bytes = random_bytes(2)?
-        bytes[0].to_u64() * 256 + bytes[1].to_u64()
-    } catch { LinkError { .. } => 0u64 }
-    // 0.5-1 s, then doubling up to 15-30 s.
-    let full = std.num.min<u64>(30000, 1000 << std.num.min<u64>(e.attempt.to_u64(), 5))
-    let delay = full / 2 + roll % (full / 2 + 1)
-    let delay = std.num.max<u64>(delay, e.wait_at_least_ms)
+    let full = if e.watch.on { watch_pause(e.attempt) } else { usual_pause(e.attempt) }
+    let delay = std.num.max<u64>(retry_delay(full), e.wait_at_least_ms)
     e.wait_at_least_ms = 0
     e.attempt = std.num.min<u32>(e.attempt + 1u32, 100u32)
     e.retry_at_ms = now_ms() + delay
+    if e.watch.on { e.watch_lost() }
+    e.watch.state = .Offline
     e.emit(obt_model.Event.Offline(why.clone(), (delay + 999) / 1000))
 }
 
@@ -376,28 +344,63 @@ fn Engine.lost(mut e: Engine, why: str) needs { std.sys.Clock, std.sys.Random } 
 fn Engine.fatal(mut e: Engine, why: str) {
     e.disconnect()
     e.retry_at_ms = NEVER
-    e.server = ""
+    e.watch.state = .Unknown
+    // A watched server may be selected later, which tries again.
+    if !e.watch.on { e.server = "" }
     e.emit(obt_model.Event.Fatal(why.clone()))
 }
 
-fn Engine.connect(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+fn Engine.connect(mut e: Engine) {
     e.disconnect()
     e.retry_at_ms = NEVER
-    if e.account is .None { return }
-    if e.server.len() == 0 {
-        e.list_servers()
-        return
+    if e.server.is_empty() { return }
+    e.phase = Phase.Leasing
+    if e.borrowing { return }
+    e.borrowing = true
+    e.act(Action.Borrow)
+}
+
+/// The answer to `Borrow`: what is needed to reach the server, or why it is not to be had.
+pub fn Engine.leased(mut e: Engine, lent: Lent) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    e.borrowing = false
+    if e.phase != Phase.Leasing { return }
+    match lent {
+        .Granted(loan) => {
+            // The connection was opened for another server meanwhile.
+            if loan.server != e.server {
+                e.connect()
+                return
+            }
+            e.email = loan.email.clone()
+            e.name = loan.name.clone()
+            e.pass = .Some(loan.pass.clone())
+            e.dial(loan.key_pem)
+        },
+        .Refused(server, error) => {
+            if server != e.server {
+                e.connect()
+                return
+            }
+            // Signing out is told by the desk and closes this connection.
+            if error.code == SERVER_GONE { e.fatal(error.message) } else { e.refused(error) }
+        },
     }
-    if !e.fetch_hosts() { return }
-    let found: Option<u64> = .None
-    for i in 0..e.hosts.len() {
-        if e.hosts[i].id == e.server { found = .Some(i) }
-    }
-    let .Some(index) = found else {
-        e.fatal("this server is no longer on the account list")
-        return
-    }
-    let .Some(host_key) = key_of_pem(e.hosts[index].key_pem) else {
+}
+
+fn Engine.refused(mut e: Engine, error: ApiError) needs { std.sys.Clock, std.sys.Random } {
+    if error.code == SESSION_DOUBT && e.pass is .Some(pass) { e.act(Action.Doubt(pass.session.clone())) }
+    e.wait_at_least_ms = pause_of(error)
+    e.lost(error.message)
+}
+
+/// Runs a request with the pass and reports an access token that was refused on the way.
+fn Engine.keep_pass(mut e: Engine, pass: Pass, before: bool) {
+    if pass.refused && !before { e.act(Action.Spent(pass.access.clone())) }
+    e.pass = .Some(pass.clone())
+}
+
+fn Engine.dial(mut e: Engine, key_pem: str) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let .Some(host_key) = key_of_pem(key_pem) else {
         e.fatal("the server has no valid device key")
         return
     }
@@ -411,11 +414,12 @@ fn Engine.connect(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Ran
         e.relay.seed = seed
     }
     let client_pem = pem_of_key(std.crypto.ed25519_public(e.relay.seed))
-    let .Some(account) = std.mem.replace(mut e.account, .None) else { return }
+    let .Some(pass) = std.mem.replace(mut e.pass, .None) else { return }
+    let before = pass.refused
     let result: Result<Ticket, ApiError> = try {
-        .Ok(account.ticket(e.server, client_pem, e.relay.session_id)?)
+        .Ok(pass.ticket(e.server, client_pem, e.relay.session_id)?)
     } catch { error => .Err(error) }
-    e.account = .Some(account)
+    e.keep_pass(pass, before)
     match result {
         .Ok(ticket) => {
             e.relay.session_id = ticket.session_id.clone()
@@ -435,7 +439,7 @@ fn Engine.connect(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Ran
             hello.end_object()
             e.act(Action.Signal(hello.finish()))
         },
-        .Err(error) => e.account_failed(error),
+        .Err(error) => e.refused(error),
     }
 }
 
@@ -624,7 +628,7 @@ fn Engine.request(mut e: Engine, move want: Want, verb: Verb, path: str, body: s
     let id = "r${e.next_request}"
     e.next_request += 1
     let .Some(team) = std.mem.replace(mut e.team, .None) else { return }
-    team.request(id, verb, path, body)?
+    team.request(id, verb, path, body, if e.watch.on { WATCH_CAPABILITIES } else { CAPABILITIES })?
     e.team = .Some(team)
     e.pending.push(Pending { id, want, deadline_ms: now_ms() + REQUEST_MS })
 }
@@ -679,7 +683,7 @@ fn Engine.read_page(mut e: Engine, body: str, older: bool) -> obt_model.Page
     needs { std.sys.Clock } fails { std.json.Bad, LinkError } {
     let page = decode_page(body, older, e.names(), std.time.wall_ns() / 1000000)?
     let own = e.channels.member_id.clone()
-    let email = if e.account is .Some(a) { a.email.lower() } else { "" }
+    let email = e.email.lower()
     let unsure = false
     for m in mut page.messages {
         if m.author != obt_model.Author.User || m.sender_id.is_empty() { continue }
@@ -721,6 +725,7 @@ fn Engine.emit_agents(mut e: Engine) {
 fn Engine.fetch_agents(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
     e.request(Want.Agents, Verb.Get, "/v1/agents", "")?
     e.request(Want.Reads, Verb.Get, "/v1/agents/conversation-reads", "")?
+    if e.watch.on { e.watch_threads()? }
 }
 
 /// Latest page of the open conversation; while one is loading only marks it for a refetch.
@@ -793,6 +798,11 @@ fn Engine.want_failed(mut e: Engine, want: Want, why: str) needs { std.sys.Clock
             }
         },
         .ApprovalRead { .. } => (),
+        // Without them a watched server still shows the rest.
+        .Reads | .PromptList => {
+            if want is .Reads { e.watch.counted = true } else { e.watch.asked = true }
+            e.emit(obt_model.Event.Failure(why.clone()))
+        },
         .Threads { op, key } => e.threads_failed(op, key, why),
         .Channels { op, key } => e.channels_failed(op, key, why),
         .Layout { op, key } => e.layout_failed(op, key, why),
@@ -822,7 +832,11 @@ fn Engine.response(mut e: Engine, id: str, status: u64, body: str)
             return
         }
         // Hosts older than the prompt list have no such route.
-        if want is .PromptList && status == 404 { return }
+        if want is .PromptList && status == 404 {
+            e.watch.asked = true
+            e.watch.changed = true
+            return
+        }
         // Threads tell a refusal from a lost reply by the status.
         if want is .Threads { op, key } {
             e.threads_refused(op, key, status, error_text(status, body))
@@ -857,6 +871,7 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
         },
         .Reads => {
             e.reads = decode_reads(body)?
+            e.watch.counted = true
             e.emit_agents()
         },
         .Page { agent_id, older } => {
@@ -886,6 +901,7 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
         .Action => (),
         .Cancel { agent_id } => e.fetch_queue(agent_id)?,
         .PromptList => {
+            e.watch.asked = true
             let list = std.json.Cursor.new(body).field("prompts")?
             let current: Map<str, bool> = Map.new()
             while list.next_elem()? is .Some(item) {
@@ -929,12 +945,18 @@ fn Engine.compatible(mut e: Engine, body: str)
     e.phase = Phase.Online
     e.phase_deadline_ms = NEVER
     e.attempt = 0u32
-    e.emit(obt_model.Event.Online(e.server_name()))
+    e.watch.state = .Online
     let features = e.threads_features(body, host_features())
     features = e.channels_features(body, features)
     features = e.layout_features(body, features)
     e.features = features
-    e.emit(obt_model.Event.Supports(features))
+    if e.watch.on { e.watch_online()? } else { e.introduce()? }
+}
+
+/// The connection is ready and the server is the selected one: tells so and asks for everything.
+fn Engine.introduce(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    e.emit(obt_model.Event.Online(e.name.clone()))
+    e.emit(obt_model.Event.Supports(e.features))
     // First, so that the pages that follow can tell own messages from other people's.
     e.channels.member_failures = 0u32
     e.ask_member()?
@@ -944,11 +966,21 @@ fn Engine.compatible(mut e: Engine, body: str)
     e.layout_online()?
     // Same `clientMessageId`: the host will not store the message twice.
     let waiting = e.outbox.clone()
-    for i in 0..waiting.len() { e.send_now(waiting[i])? }
+    for i in 0..waiting.len() {
+        // The answer may still be on its way when a watched server is selected again.
+        if !e.is_sending(waiting[i].client_id) { e.send_now(waiting[i])? }
+    }
+}
+
+fn Engine.is_sending(e: Engine, client_id: str) -> bool {
+    for p in e.pending {
+        if p.want is .Send { client_id: sent } && sent == client_id { return true }
+    }
+    false
 }
 
 fn Engine.schedule_agents(mut e: Engine) needs { std.sys.Clock } {
-    if e.agents_due_ms == NEVER { e.agents_due_ms = now_ms() + AGENTS_DEBOUNCE_MS }
+    if e.agents_due_ms == NEVER { e.agents_due_ms = now_ms() + if e.watch.on { WATCH_GAP_MS } else { AGENTS_DEBOUNCE_MS } }
 }
 
 // ---- questions and approvals ----
@@ -964,6 +996,7 @@ fn Engine.resolve(e: Engine, chat: obt_model.ChatRef) -> obt_model.ChatRef {
 
 /// A thread nobody has listed yet: the list is asked for again, and the request is shown meanwhile.
 fn Engine.unknown_thread(mut e: Engine, chat: obt_model.ChatRef, seen: bool) needs { std.sys.Clock } {
+    if e.watch.on { return }
     if !chat.is_unknown() || seen { return }
     if chat.is_agent() { e.threads_unknown(chat.owner_id) }
     if e.have_agents { e.schedule_agents() }
@@ -1102,9 +1135,14 @@ fn Engine.of_main_thread(e: Engine, agent_id: str, thread_id: str) -> bool {
 // ---- host events ----
 
 fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails { LinkError } {
+    if e.watch.on && watch_skips(payload) { return }
     let change = try { decode_event(payload)? } catch {
         std.json.Bad { .. } => Change.Ignored,
         LinkError { why } => fail LinkError { why },
+    }
+    if e.watch.on {
+        e.watch_event(change)?
+        return
     }
     match change {
         .Text(delta) => e.emit(obt_model.Event.TextDelta(delta.clone())),
@@ -1144,12 +1182,7 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
             let id = approval.request_id.clone()
             e.approval_asked(id, approval.clone())
         },
-        .Resolved(done) => {
-            let chat = e.asked_in(done.request_id, done.agent_id)
-            let _ = e.prompts.remove(done.request_id)
-            let _ = e.approvals.remove(done.request_id)
-            e.emit(obt_model.Event.InputResolved(move chat, done.request_id.clone()))
-        },
+        .Resolved(done) => e.resolved(done),
         .AgentsChanged => e.schedule_agents(),
         .Invalidated { agent_id } => {
             e.schedule_agents()
@@ -1171,6 +1204,13 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
         },
         .Ignored => (),
     }
+}
+
+fn Engine.resolved(mut e: Engine, done: Ref) {
+    let chat = e.asked_in(done.request_id, done.agent_id)
+    let _ = e.prompts.remove(done.request_id)
+    let _ = e.approvals.remove(done.request_id)
+    e.emit(obt_model.Event.InputResolved(move chat, done.request_id.clone()))
 }
 
 fn Engine.runtime(mut e: Engine, snapshot: Snapshot) needs { std.sys.Clock } fails { LinkError } {
@@ -1197,35 +1237,14 @@ fn Engine.runtime(mut e: Engine, snapshot: Snapshot) needs { std.sys.Clock } fai
 
 // ---- commands ----
 
-fn Engine.end_relay_session(mut e: Engine) needs { http.Client, std.sys.Clock } {
+fn Engine.end_relay_session(mut e: Engine) needs { http.Client } {
     if e.relay.session_id.len() == 0 { return }
-    let .Some(account) = std.mem.replace(mut e.account, .None) else { return }
     // A session that could not be ended expires on its own.
-    let _ = account.end_session(e.relay.session_id)
-    e.account = .Some(account)
-    e.relay.session_id = ""
-}
-
-fn Engine.forget_server(mut e: Engine) needs { http.Client, std.sys.Clock } {
-    e.disconnect()
-    e.end_relay_session()
-    e.relay = empty_relay()
-    e.agents = []
-    e.have_agents = false
-    e.reads = Map.new()
-    e.busy = Map.new()
-    e.features = host_features()
-    e.open_agent = ""
-    e.prompts = Map.new()
-    e.approvals = Map.new()
-    e.threads_forget()
-    e.channels_forget()
-    e.layout_forget()
-    for i in 0..e.outbox.len() {
-        let id = e.outbox[i].client_id.clone()
-        e.emit(obt_model.Event.SendFailed(id, "it is unknown whether the message arrived"))
+    if e.pass is .Some(lent) {
+        let pass = lent.clone()
+        let _ = pass.end_session(e.relay.session_id)
     }
-    e.outbox = []
+    e.relay.session_id = ""
 }
 
 /// `body` is missing when the interface passed back a request id that is not JSON.
@@ -1236,9 +1255,10 @@ fn Engine.answer(mut e: Engine, path: str, body: Option<str>) needs { std.sys.Cl
     }
 }
 
-/// Returns `false` when the work should end.
-pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
-    needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+/// A command about the selected server. One that is only watched takes none, whatever it is: nothing
+/// of it may be changed or answered.
+pub fn Engine.command(mut e: Engine, command: obt_model.Command) needs { std.sys.Clock, std.sys.Random } {
+    if e.watch.on { return }
     if command is .OpenChat(_) { e.threads_left() }
     match route_of(command) {
         .Threads => {
@@ -1247,47 +1267,22 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             e.threads_command(command)
             // The channel that was on screen is let go of as well.
             if command is .OpenChat(_) { e.channels_command(command) }
-            return true
+            return
         },
         .Channels => {
             if command is .OpenChat(_) { e.open_agent = "" }
             e.channels_command(command)
-            return true
+            return
         },
         .Layout => {
             e.layout_command(command)
-            return true
+            return
         },
         .Engine => (),
     }
     match command {
-        .RequestCode(email) => e.request_code(email),
-        .VerifyCode(email, code) => e.verify_code(email, code),
-        .Logout => {
-            // The relay session can only be ended while the account is still signed in.
-            e.forget_server()
-            if e.account is .Some(account) { account.sign_out() }
-            e.forget_account()
-            // A save the interface asked for before it heard of the sign-out must not bring the file back.
-            e.state_erased = true
-            erase_state(e.dir)
-            e.emit(obt_model.Event.LoggedOut)
-        },
-        .SelectServer(id, epoch) => {
-            // Leaving a server reports its unfinished sends as failed, so none of them reaches the next one.
-            if id != e.server { e.forget_server() }
-            e.server = id.clone()
-            e.epoch = epoch
-            e.attempt = 0u32
-            e.emit(obt_model.Event.Connecting(e.server_name()))
-            // Connect on the next turn so that "connecting" reaches the screen first.
-            e.disconnect()
-            e.retry_at_ms = 0
-        },
         .RefreshAgents => {
-            if e.phase != Phase.Online {
-                if e.server.len() == 0 { e.list_servers() }
-            } else {
+            if e.phase == Phase.Online {
                 try {
                     e.fetch_agents()?
                     e.flush_team()?
@@ -1343,17 +1338,15 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
         .LoadThreads(_) | .LoadArchived(_, _, _) | .StartThread(_, _, _) | .RenameThread(_, _) | .ArchiveThread(_) | .RestoreThread(_) => (),
         .StopTask(_, _) | .MarkAllRead(_) | .CreateFolder(_, _) | .RenameFolder(_, _) | .DeleteFolder(_) => (),
         .MoveFolder(_, _, _) | .PlaceChat(_, _, _) | .SetPins(_) => (),
-        .SaveState(content) => {
-            if e.state_erased { return true }
-            try { save_state(e.dir, content)? } catch { LinkError { why } => e.emit(obt_model.Event.Failure(why.clone())) }
-        },
-        .AnswerPrompt(request_id, answers) => {
+        .AnswerPrompt(server, request_id, answers) => {
+            if server != e.server { return }
             let body: Option<str> = try { Option<str>.Some(answers_body(request_id, answers)?) } catch {
                 std.json.Bad { .. } => Option<str>.None,
             }
             e.answer("/v1/prompts/respond", body)
         },
-        .AnswerApproval(request_id, accept) => {
+        .AnswerApproval(server, request_id, accept) => {
+            if server != e.server { return }
             let body: Option<str> = try { Option<str>.Some(approval_body(request_id, accept)?) } catch {
                 std.json.Bad { .. } => Option<str>.None,
             }
@@ -1363,23 +1356,10 @@ pub fn Engine.command(mut e: Engine, command: obt_model.Command) -> bool
             let path = "/v1/agents/${path_part(chat.owner_id)}/queue/cancel"
             e.user_request(Want.Cancel { agent_id: chat.owner_id.clone() }, Verb.Post, path, one_field("deliveryId", delivery))
         },
-        .Reconnect => {
-            e.attempt = 0u32
-            e.disconnect()
-            if e.server.len() > 0 {
-                e.emit(obt_model.Event.Connecting(e.server_name()))
-                e.retry_at_ms = 0
-            } else {
-                e.list_servers()
-            }
-        },
-        .Quit => {
-            e.disconnect()
-            e.end_relay_session()
-            return false
-        },
+        .Reconnect => { if !e.server.is_empty() { e.start_over() } },
+        // The hub keeps these to itself.
+        .RequestCode(_) | .VerifyCode(_, _) | .Logout | .SelectServer(_, _) | .Watch(_) | .SaveState(_) | .Quit => (),
     }
-    true
 }
 
 // ---- clock ----
@@ -1436,13 +1416,14 @@ fn Engine.drop_send_request(mut e: Engine, client_id: str) {
     e.pending = kept
 }
 
-pub fn Engine.tick(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Random } {
     let now = now_ms()
     e.give_up(now)
     if now >= e.goaway_at_ms {
         e.goaway_at_ms = NEVER
         e.disconnect()
-        e.emit(obt_model.Event.Connecting(e.server_name()))
+        if e.watch.on { e.watch_lost() }
+        e.emit(obt_model.Event.Connecting(e.name.clone()))
         e.retry_at_ms = now
         return
     }
@@ -1477,7 +1458,8 @@ pub fn Engine.tick(mut e: Engine) needs { http.Client, std.sys.Clock, std.sys.Ra
 }
 
 /// Events and actions collected since the last call.
-pub fn Engine.take_events(mut e: Engine) -> Vec<obt_model.Incoming> {
+pub fn Engine.take_events(mut e: Engine) -> Vec<obt_model.Incoming> needs { std.sys.Clock } {
+    e.watch_tell()
     std.mem.replace(mut e.events, [])
 }
 

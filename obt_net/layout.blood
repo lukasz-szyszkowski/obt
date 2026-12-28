@@ -240,7 +240,7 @@ fn Engine.layout_event(mut e: Engine, kind: str, payload: str) fails { LinkError
 
 // ---- requests ----
 
-priv fn Engine.layout_request(mut e: Engine, op: str, path: str, body: str) needs { std.sys.Clock } fails { LinkError } {
+fn Engine.layout_request(mut e: Engine, op: str, path: str, body: str) needs { std.sys.Clock } fails { LinkError } {
     e.request(Want.Layout { op: op.clone(), key: "" }, Verb.Post, path, body)?
 }
 

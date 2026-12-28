@@ -336,15 +336,18 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(commands)
         let events = std.sync.Channel.unbounded<obt_model.Incoming>()
         defer std.sync.Channel.release(events)
+        let ended = std.sync.Channel.unbounded<obt_net.Ending>()
+        defer std.sync.Channel.release(ended)
         let wake = terminal.WakeChannel.open()
         let waker = wake.waker()
         let config_dir = obt_net.config_dir()
         let code = 0u8
         scope {
-            let network = fork { obt_net.run(commands, events, waker, config_dir) }
+            let network = fork { obt_net.run(commands, events, waker, config_dir, ended) }
             code = drive(job, commands, events, wake)
             order(commands, obt_model.Command.Quit)
             std.sync.Channel.close(commands)
+            if !obt_net.has_ended(ended) { std.os.exit(code) }
             let _ = network.join_ok()
         }
         terminal.WakeChannel.close(move wake)

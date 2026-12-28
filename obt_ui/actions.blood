@@ -40,6 +40,8 @@ pub enum Act {
     // The same from a row of the list, which names its agent or channel.
     ArchiveOf(obt_model.ChatRef)
     NextWaiting
+    // server id, the conversation that waits there
+    OpenElsewhere(str, obt_model.ChatRef)
     PrevChat
     NextChat
     // Move to the list of agents.
@@ -392,7 +394,7 @@ fn App.available(app: App, act: Act) -> bool {
         .StopAll => here && !app.current.is_agent() && app.active_tasks(app.current).len() > 0,
         .Stop => here && app.current.is_agent() && app.working(app.current),
         .Queue => app.chat_index(app.current) is .Some(c) && app.chats[c].queue.len() > 0,
-        .NextWaiting => app.waiting().len() > 0,
+        .NextWaiting => app.waiting_sum().0 > 0,
         .CopyReply => app.has_reply(""),
         .CopyCode => app.has_reply("```"),
         .Redo => app.chat_index(app.current) is .Some(c) && app.chats[c].draft.redo_len() > 0,
@@ -448,6 +450,7 @@ fn App.spec_of(app: App, move act: Act) -> Spec {
             ("server:$server", name.clone(), name, "server", "server vps machine")
         },
         .OpenChat(chat) => ("open", app.chat_label(chat), "Open", "open", ""),
+        .OpenElsewhere(_, _) => ("open-elsewhere", "Open on the other server", "Open", "open", ""),
         .ToggleThreads(owner) => {
             let word = if app.threads_open(owner) { "Collapse threads" } else { "Expand threads" }
             ("threads", "$word of ${app.owner_label(owner)}", word, "threads", "")
@@ -667,6 +670,7 @@ pub fn App.footer_items(app: App) -> Vec<Hint> {
     for w in app.waiting() {
         if !w.chat.same_owner(app.current) || (!w.chat.is_unknown() && w.chat != app.current) { elsewhere = true }
     }
+    if app.waiting_elsewhere().len() > 0 { elsewhere = true }
     if elsewhere { app.hint_for(.NextWaiting, mut out) }
     // Nothing to read here: another server may have something.
     if app.current.owner_id.is_empty() || (app.link != .Online && app.servers.len() > 1) { app.hint_for(.Palette(.Servers), mut out) }

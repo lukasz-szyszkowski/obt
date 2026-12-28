@@ -1,0 +1,106 @@
+namespace obt
+
+// The network tasks run for real here, against an account service that is not there.
+
+/// An account service that takes the connection and never answers, until `gate` is closed.
+priv layer NeverAnswers(gate: std.sync.Channel<u8>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = gate.recv_timeout(20000000000)
+        http.Client.open(req)?
+    }
+    ..
+}
+
+/// Runs the network without an interface and orders the end at once. Returns how it ended and after
+/// how many milliseconds.
+priv fn run_and_quit(gate: std.sync.Channel<u8>, early: Vec<obt_model.Command>) -> (obt_net.Ending, u64)
+    needs {
+        http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Fs, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.Tasks, std.os.Libc,
+    } {
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let commands = std.sync.Channel.unbounded<obt_model.Command>()
+    defer std.sync.Channel.release(commands)
+    let events = std.sync.Channel.unbounded<obt_model.Incoming>()
+    defer std.sync.Channel.release(events)
+    let ended = std.sync.Channel.unbounded<obt_net.Ending>()
+    defer std.sync.Channel.release(ended)
+    let begin = std.sys.Clock.now() / 1000000
+    let how = obt_net.Ending.Stuck
+    let took: u64 = 0
+    scope {
+        let network = fork { obt_net.run(commands, events, waker, "/cfg/obt", ended) }
+        // The first event is the state file: the tasks are at work.
+        let _ = events.recv_timeout(5000000000)
+        for c in early { let _ = commands.send(c.clone()) }
+        // Time for the desk to take the job.
+        let _ = ended.recv_timeout(200000000)
+        std.sync.Channel.close(commands)
+        how = if obt_net.has_ended(ended) { obt_net.Ending.Clean } else { obt_net.Ending.Stuck }
+        took = std.sys.Clock.now() / 1000000 - begin
+        std.sync.Channel.close(gate)
+        let _ = network.join_ok()
+    }
+    terminal.WakeChannel.close(move wake)
+    (how, took)
+}
+
+test "the end does not wait for a service that never answers" {
+    let gate = std.sync.Channel.unbounded<u8>()
+    defer std.sync.Channel.release(gate)
+    provide { std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { routes: [] }), NeverAnswers(gate), std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (how, took) = run_and_quit(gate, [obt_model.Command.RequestCode("user@example.com")])
+        assert how == obt_net.Ending.Stuck && took < 3000
+    }
+}
+
+test "the end is clean when nothing hangs" {
+    let gate = std.sync.Channel.unbounded<u8>()
+    defer std.sync.Channel.release(gate)
+    std.sync.Channel.close(gate)
+    let idle = std.sync.Channel.unbounded<u8>()
+    defer std.sync.Channel.release(idle)
+    provide { std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { routes: [] }), NeverAnswers(gate), std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let (how, took) = run_and_quit(idle, [obt_model.Command.RequestCode("user@example.com")])
+        assert how == obt_net.Ending.Clean
+        assert took < 1000
+    }
+}
+
+test "a line serves one server after another" {
+    let hosts = r#"{"hosts":[{"hostId":"host-1","name":"One","devicePublicKey":"none"}]}"#
+    let routes: Vec<http.StubRoute> = [http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/v2/remote/hosts/" }, 200u16, hosts)]
+    provide { std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig { routes }), std.sys.MemFs, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.Clock.Live, std.sys.Random.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        obt_net.save("/cfg/obt", "session", r#"{"token":"session-token","email":"user@example.com"}"#)?
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let commands = std.sync.Channel.unbounded<obt_model.Command>()
+        defer std.sync.Channel.release(commands)
+        let events = std.sync.Channel.unbounded<obt_model.Incoming>()
+        defer std.sync.Channel.release(events)
+        let ended = std.sync.Channel.unbounded<obt_net.Ending>()
+        defer std.sync.Channel.release(ended)
+        let refused: u64 = 0
+        let clean = false
+        scope {
+            let network = fork { obt_net.run(commands, events, waker, "/cfg/obt", ended) }
+            // Many more servers than lines. Without a usable key each one is given up at once.
+            for epoch in 1..41u64 {
+                let _ = commands.send(.SelectServer("host-1", epoch))
+                loop {
+                    let .Ok(incoming) = events.recv_timeout(5000000000) else { break }
+                    if incoming.event is .Fatal(_) && incoming.epoch == epoch {
+                        refused += 1
+                        break
+                    }
+                }
+            }
+            std.sync.Channel.close(commands)
+            clean = obt_net.has_ended(ended)
+            let _ = network.join_ok()
+        }
+        terminal.WakeChannel.close(move wake)
+        assert refused == 40 && clean
+    }
+}

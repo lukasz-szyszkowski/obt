@@ -218,10 +218,17 @@ priv fn App.tree_build(app: App, collapsed: Vec<str>, needle: str) -> Vec<ListRo
 /// What waits for the user: a row for each conversation, the oldest first.
 priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
     let out: Vec<ListRow> = []
-    for w in app.waiting() {
+    let asks: Vec<Elsewhere> = []
+    for w in app.waiting() { asks.push(Elsewhere { server_id: "", server_name: "", ask: w.clone() }) }
+    for e in app.waiting_elsewhere() { asks.push(e.clone()) }
+    // By age over all servers, so that a new one comes last and moves none of the others.
+    asks.sort_by({ a, b => if a.ask.since_ms == b.ask.since_ms { a.server_id.cmp(b.server_id) } else { a.ask.since_ms.cmp(b.ask.since_ms) } })
+    for e in asks {
+        let w = e.ask.clone()
         // A request of an unlisted thread is answered with the main conversation of its owner.
-        let chat = if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
-        let act = Act.OpenChat(chat.clone())
+        let chat = ask_chat(w)
+        let here = e.server_id.is_empty()
+        let act = if here { Act.OpenChat(chat.clone()) } else { Act.OpenElsewhere(e.server_id.clone(), chat.clone()) }
         let permit = w.kind == .Approval
         let known = false
         for r in mut out {
@@ -245,9 +252,11 @@ priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
         } else {
             w.thread_title.clone()
         }
-        if !needle.is_empty() && !list_match(label, needle) && !list_match(w.thread_title, needle) { continue }
-        let target: Option<MenuTarget> = if act is .OpenChat(chat) { .Some(.Chat(chat.clone())) } else { .None }
-        out.push(ListRow { kind: .Waiting, label, act, target, marks: Marks { permit, question: !permit }, since_ms: w.since_ms, detail })
+        if !needle.is_empty() && !list_match(label, needle) && !list_match(w.thread_title, needle) && !(!here && list_match(e.server_name, needle)) { continue }
+        // The menu acts on the selected server only.
+        let target: Option<MenuTarget> = if here { .Some(.Chat(chat.clone())) } else { .None }
+        let tag = if here { "" } else { "· ${e.server_name}" }
+        out.push(ListRow { kind: .Waiting, label, act, target, marks: Marks { permit, question: !permit }, since_ms: w.since_ms, detail, tag })
     }
     if out.len() > TREE_WAITING {
         let more = out.len() - (TREE_WAITING - 1)

@@ -179,7 +179,7 @@ test "the list of the 60x15 mock-up" {
 test "a tall window also lists the servers" {
     let app = tree_demo()
     app.apply(.Servers([
-        obt_model.Server { id: "s0", name: "home", state: .Online, unread: 2, waiting: [], seen_ms: 0 },
+        obt_model.Server { id: "s0", name: "home", state: .Online, live: true, unread: 2, waiting: [], seen_ms: 0 },
         server("s1", "vps-frankfurt", .Online),
         server("s2", "office", .Offline),
     ]))
@@ -573,7 +573,7 @@ test "the turning mark neither delays an approval nor moves what is clicked and 
     app.set_now(app.now_ms + 1200)
     let _ = draw(mut t, mut app)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 7 true")
+    assert has(sent_commands(mut app), "approval s1 7 true")
 }
 
 priv fn busy_agent(id: str, name: str) -> obt_model.Agent {

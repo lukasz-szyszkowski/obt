@@ -3,7 +3,7 @@ namespace obt_net
 // Team protocol v2 inside the encrypted relay: mutual sign-in with signatures,
 // `http.request` RPC and a numbered event channel.
 
-// Only what the client really handles. "long-capability-lists-v1" and "open-providers-v1"
+// Only what the client really handles; watch.blood has the shorter list for a watched server. "long-capability-lists-v1" and "open-providers-v1"
 // make the host settle on protocol 9.
 const CAPABILITIES: str = "long-capability-lists-v1 open-providers-v1 local-providers local-providers-v2 local-providers-v3 opencode agent-runtime-snapshots conversation-pagination conversation-unread conversation-delta-item-type-v1 prompt-multi-select-v1 prompt-detail-v1 pending-prompts-v1 pending-approval-v1 message-client-id-v1 agent-task-steps-v1 large-agent-lists-v1 agent-activity turn-started-at-v1 agent-tasks-v1 agent-threads-v1 agent-thread-reads-v1 agent-thread-reads-events-v1 agent-thread-unread-v1 agent-thread-pages-v1 agent-archived-threads-v1 channel-chats-v1 channel-attention-v1 channel-page-tasks-v1 channel-stopped-work-v1 channel-task-cancel-v1 sidebar-layout sidebar-folders-v1 sidebar-pins-v1 sidebar-folder-pins-v1 agent-hidden-v1 channel-threads-v1"
 
@@ -101,7 +101,8 @@ pub fn Team.take_out(mut t: Team) -> Vec<Vec<u8>> fails { LinkError } {
     t.link.take_out()
 }
 
-pub fn Team.request(mut t: Team, id: str, verb: Verb, path: str, body: str) fails { LinkError } {
+/// `capabilities` go with every request; the host picks the events of the connection by the last ones.
+pub fn Team.request(mut t: Team, id: str, verb: Verb, path: str, body: str, capabilities: str) fails { LinkError } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("version", 2)
@@ -118,7 +119,7 @@ pub fn Team.request(mut t: Team, id: str, verb: Verb, path: str, body: str) fail
     } catch { _ => fail LinkError { why: "bad request body" } }
     w.key("capabilities")
     w.begin_array()
-    for name in CAPABILITIES.split(" ") { w.str(name) }
+    for name in capabilities.split(" ") { w.str(name) }
     w.end_array()
     w.end_object()
     w.end_object()

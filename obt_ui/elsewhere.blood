@@ -1,0 +1,170 @@
+namespace obt_ui
+
+// The other servers: which of them are watched, what waits there, and going to it. Nothing can be
+// answered from here: the server is selected first, and its card starts anew like any other.
+
+/// Servers remembered by last use.
+const USED_LIMIT: u64 = 20
+
+/// A request on a server that is not selected.
+pub struct Elsewhere {
+    pub server_id: str
+    pub server_name: str
+    pub ask: obt_model.Waiting
+}
+
+/// The request the user went to another server for. It may turn out to belong to a thread that was
+/// not known when the row was chosen.
+pub struct Sought {
+    request_id: str
+    // The conversation opened for it so far.
+    chat: obt_model.ChatRef
+}
+
+/// The conversation a request is shown with: one of an unlisted thread goes to the main one.
+pub fn ask_chat(w: obt_model.Waiting) -> obt_model.ChatRef {
+    if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
+}
+
+/// What waits on the watched servers, by server and then the oldest first. What was last seen of a
+/// server without a connection is left out: it may be long answered.
+pub fn App.waiting_elsewhere(app: App) -> Vec<Elsewhere> {
+    let out: Vec<Elsewhere> = []
+    for s in app.servers {
+        if s.id == app.server_id || !s.live { continue }
+        for w in s.waiting { out.push(Elsewhere { server_id: s.id.clone(), server_name: s.name.clone(), ask: w.clone() }) }
+    }
+    out
+}
+
+/// How many requests wait on all servers, and whether an approval is among them.
+pub fn App.waiting_sum(app: App) -> (u64, bool) {
+    let here = app.waiting()
+    let there = app.waiting_elsewhere()
+    let permit = false
+    for w in here {
+        if w.kind == .Approval { permit = true }
+    }
+    for e in there {
+        if e.ask.kind == .Approval { permit = true }
+    }
+    (here.len() + there.len(), permit)
+}
+
+/// Selects the server and opens the conversation that waits there. The request itself comes with the
+/// connection; until then the conversation is empty.
+pub fn App.go_elsewhere(mut app: App, server_id: str, to: obt_model.ChatRef) {
+    // The caller's arguments may point into state that changes below.
+    let (id, chat) = (server_id.clone(), to.clone())
+    if id == app.server_id {
+        app.switch_to(chat)
+        return
+    }
+    for i in 0..app.servers.len() {
+        if app.servers[i].id != id { continue }
+        let request = ""
+        for w in app.servers[i].waiting {
+            if request.is_empty() && ask_chat(w) == chat { request = w.request_id.clone() }
+        }
+        app.choose_server(i)
+        app.current = chat.clone()
+        let _ = app.chat_at(chat)
+        app.restoring = true
+        app.sought = if request.is_empty() { .None } else { .Some(Sought { request_id: request, chat }) }
+        return
+    }
+}
+
+/// Follows the request the user came for to the thread it belongs to, once that is known. Going
+/// anywhere else ends it: see `switch_to`.
+fn App.follow_sought(mut app: App) {
+    let .Some(sought) = app.sought.clone() else { return }
+    if app.current != sought.chat {
+        app.sought = .None
+        return
+    }
+    for c in 0..app.chats.len() {
+        if !app.chats[c].chat.same_owner(sought.chat) || app.chats[c].chat.is_unknown() { continue }
+        for a in app.chats[c].cards.asks {
+            if a.request_id != sought.request_id { continue }
+            let chat = app.chats[c].chat.clone()
+            // A conversation that is still to be asked for is opened when its list arrives.
+            if chat == sought.chat && app.restoring { return }
+            app.sought = .None
+            if chat != app.current {
+                let panel = app.panel
+                app.switch_to(chat)
+                app.panel = panel
+            }
+            return
+        }
+    }
+}
+
+/// When the request was first seen, kept while its server was only watched; now for a new one.
+fn App.first_seen(app: App, request_id: str) -> u64 {
+    for s in app.servers {
+        if s.id != app.server_id { continue }
+        for w in s.waiting {
+            if w.request_id == request_id && w.since_ms > 0 { return std.num.min<u64>(w.since_ms, app.wall_ms) }
+        }
+    }
+    app.wall_ms
+}
+
+/// Takes what a connection in the background tells of its server.
+fn App.server_changed(mut app: App, server: obt_model.Server) {
+    // The selected server speaks for itself. This was told before it was selected.
+    if server.id == app.server_id { return }
+    for i in 0..app.servers.len() {
+        if app.servers[i].id != server.id { continue }
+        let fresh = clean_server(server)
+        for w in mut fresh.waiting {
+            for old in app.servers[i].waiting {
+                if old.request_id == w.request_id && old.kind == w.kind && old.since_ms > 0 { w.since_ms = std.num.min<u64>(w.since_ms, old.since_ms) }
+            }
+        }
+        // Nothing was seen on this connection yet: what is known stays.
+        if fresh.seen_ms == 0 {
+            fresh.unread = app.servers[i].unread
+            fresh.waiting = app.servers[i].waiting.clone()
+            fresh.seen_ms = app.servers[i].seen_ms
+        }
+        app.servers[i] = move fresh
+        if server.live { app.remember_counts(i) }
+    }
+}
+
+// ---- which servers are watched ----
+
+/// Notes that the server is in use now.
+fn App.note_used(mut app: App, id: str) {
+    let used: Vec<str> = [id.clone()]
+    for u in app.saved.used {
+        if u != id && used.len() < USED_LIMIT { used.push(u.clone()) }
+    }
+    app.saved.used = move used
+}
+
+/// Asks for the other servers to be watched, those used last first; how many of them can be is up to
+/// the network. Asks again only when the answer would differ.
+fn App.watch_others(mut app: App) {
+    let ids: Vec<str> = []
+    for u in app.saved.used {
+        for s in app.servers {
+            if s.id == u && u != app.server_id { ids.push(u.clone()) }
+        }
+    }
+    for s in app.servers {
+        if s.id != app.server_id && !ids.contains(s.id) { ids.push(s.id.clone()) }
+    }
+    if ids.len() == app.watched.len() {
+        let same = true
+        for i in 0..ids.len() {
+            if ids[i] != app.watched[i] { same = false }
+        }
+        if same { return }
+    }
+    app.watched = ids.clone()
+    app.emit(.Watch(ids))
+}

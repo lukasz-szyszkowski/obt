@@ -220,7 +220,7 @@ priv fn App.list_first_visit(mut app: App, height: u64) {
         if app.side.collapsed.contains(f.id) { return }
     }
     // The filter row and the header of the waiting group take two rows.
-    let taken: u64 = if app.waiting().len() > 0 { 2 } else { 1 }
+    let taken: u64 = if app.waiting_sum().0 > 0 { 2 } else { 1 }
     let close = app.folders_to_close(if height > taken { height - taken } else { 0 })
     for id in close { app.side.collapsed.push(id.clone()) }
 }
@@ -284,10 +284,18 @@ priv fn App.list_servers(mut app: App, mut out: Vec<Line>, width: u64) {
         } else {
             false
         }
-        let right = if asks > 0 {
+        let seen = app.servers[i].seen_ms
+        let known = app.servers[i].live || seen > 0
+        let right = if !current && !app.servers[i].live && known && (asks > 0 || app.servers[i].unread > 0) {
+            // As last seen, and how long ago.
+            let (age, next) = list_age(if app.wall_ms > seen { app.wall_ms - seen } else { 0 })
+            if app.wall_ms > 0 { app.redraw_at(app.now_ms + next) }
+            let news = if asks > 0 { "${if permit { "!" } else { "?" }}$asks" } else { "${app.servers[i].unread}" }
+            line("$news $age", dim())
+        } else if asks > 0 {
             line("${if permit { "!" } else { "?" }}$asks", St { ink: .Warn, bold: true })
-        } else if app.servers[i].unread > 0 && !(current && app.listed) {
-            // As last seen; the server on screen has its own list below.
+        } else if known && app.servers[i].unread > 0 && !(current && app.listed) {
+            // The server on screen has its own list below.
             line("${app.servers[i].unread}", St { ink: .Accent, bold: true })
         } else if app.servers[i].state == .Offline {
             line("offline", St { ink: .Danger })
@@ -479,6 +487,11 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool, last
                     l.add(sign, sign_st)
                     l.add(" ", St {})
                     if !chat.is_agent() { name_st.ink = .Channel }
+                } else if r.act is .OpenElsewhere(_, chat) {
+                    let (sign, sign_st) = owner_sign(chat)
+                    l.add(sign, sign_st)
+                    l.add(" ", St {})
+                    if !chat.is_agent() { name_st.ink = .Channel }
                 } else {
                     l.add("  ", St {})
                     name_st = dim()
@@ -526,14 +539,18 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool, last
     let detail_at = 5 + column + 2
     let detail = wide && !r.detail.is_empty() && width > detail_at + tail + gap + 8
     if detail { room = std.num.min<u64>(room, 5 + column - used) }
-    let tagged = if r.tag.is_empty() { 0 } else { r.tag.len() + 1 }
+    let tag = r.tag.clone()
+    // The name of a server leaves at least half of the room to who waits there.
+    if r.kind == .Waiting && !tag.is_empty() { tag = app.cut(tag, room / 2) }
+    let tagged = if tag.is_empty() { 0 } else { ui.tokens.str_width_with(tag, app.wm) + 1 }
     let name = match r.kind {
-        .Chat | .Waiting | .Folder => app.name_fit(r.label, room),
+        .Waiting => app.name_fit(r.label, if room > tagged + 1 { room - tagged } else { 1 }),
+        .Chat | .Folder => app.name_fit(r.label, room),
         _ => app.cut(r.label, if room > tagged + 1 { room - tagged } else { 1 }),
     }
     if selected && name != r.label { app.side.cut = r.label.clone() }
     l.add(name, name_st)
-    if tagged > 0 { l.add(" ${r.tag}", dim()) }
+    if tagged > 0 { l.add(" $tag", dim()) }
     if detail {
         let at = l.cols(app.wm)
         if detail_at > at { l.add(spaces(detail_at - at), St {}) }
@@ -741,7 +758,7 @@ priv fn App.list_enter(mut app: App, rows: Vec<ListRow>, k: Key) -> tui.Action {
     }
     if !k.plain(terminal.KEY_ENTER) { return .Redraw }
     let act = rows[at].act.clone()
-    if act is .OpenChat(_) || act is .RestoreThread(_) || act is .NextWaiting { app.list_leave() }
+    if act is .OpenChat(_) || act is .OpenElsewhere(_, _) || act is .RestoreThread(_) || act is .NextWaiting { app.list_leave() }
     app.perform(move act)
 }
 

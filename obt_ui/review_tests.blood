@@ -407,7 +407,7 @@ test "Ctrl+N denies at once with a fresh press, a held one denies nothing more" 
     let _ = draw(mut t, mut app)
     app.set_now(8010)
     let _ = ctrl(mut app, 'n')
-    assert has(sent_commands(mut app), "approval 1 false")
+    assert has(sent_commands(mut app), "approval s1 1 false")
     for _ in 0..100u64 {
         let _ = draw(mut t, mut app)
         app.set_now(app.now_ms + 30)
@@ -416,7 +416,7 @@ test "Ctrl+N denies at once with a fresh press, a held one denies nothing more" 
     assert app.take_commands().len() == 0
     app.set_now(app.now_ms + 1200)
     let _ = ctrl(mut app, 'n')
-    assert has(sent_commands(mut app), "approval 2 false")
+    assert has(sent_commands(mut app), "approval s1 2 false")
 
     // Allowing still takes the second.
     app.apply(request("a1", "3", "echo three"))

@@ -1,0 +1,195 @@
+namespace obt_net
+
+// The account desk: the only owner of the sign-in. It alone reads and writes the session file, asks
+// for access tokens and decides that a session is over. Connections borrow a `Pass` from it and
+// report back when the service refused one. It runs in a task of its own and takes one job after
+// another, so a token is never renewed twice at once, whatever number of connections asks for it.
+
+/// `ApiError.code` for a server that is not on the account list any more.
+pub const SERVER_GONE: str = "client_server_gone"
+
+/// What the desk is asked to do. `slot` names the connection the answer goes to.
+pub enum Job {
+    // Reads the saved session, if there is one.
+    Open
+    RequestCode(str)
+    VerifyCode(str, str)
+    ListServers
+    // slot, server id
+    Lend(u64, str)
+    // An access token the service refused.
+    Spent(str)
+    // A session token the service refused.
+    Doubt(str)
+    SignOut
+}
+
+/// Everything a connection needs from the account to reach one server.
+pub struct Loan {
+    pub server: str
+    pub pass: Pass
+    /// The host names a person without a name by the e-mail.
+    pub email: str
+    pub name: str
+    /// The pinned key, not simply the one the service offers.
+    pub key_pem: str
+}
+
+/// Both name the server that was asked about.
+pub enum Lent { Granted(Loan), Refused(str, ApiError) }
+
+/// What the desk says, in order.
+pub enum Said {
+    // For the interface.
+    Tell(obt_model.Event)
+    // The list of servers did not arrive: why, and the pause the service asks for.
+    ListFailed(str, u64)
+    // slot and the answer to its `Lend`.
+    Lent(u64, Lent)
+    // The job after which nothing of the old sign-in follows any more.
+    SignedOut
+}
+
+pub struct Desk {
+    account: Option<Account>
+    /// Directory of the client files.
+    dir: str
+    pub said: Vec<Said>
+}
+
+/// How long the service wants to be left alone after this error.
+fn pause_of(error: ApiError) -> u64 { if error.status == 429 { 60000 } else { 0 } }
+
+pub fn Desk.new(dir: str) -> Desk {
+    Desk { account: .None, dir: dir.clone(), said: [] }
+}
+
+fn Desk.tell(mut d: Desk, move event: obt_model.Event) {
+    d.said.push(.Tell(move event))
+}
+
+pub fn Desk.take_said(mut d: Desk) -> Vec<Said> {
+    std.mem.replace(mut d.said, [])
+}
+
+pub fn Desk.work(mut d: Desk, job: Job) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match job {
+        .Open => {
+            d.account = Account.restore(d.dir)
+            let email: Option<str> = if d.account is .Some(a) { .Some(a.email.clone()) } else { .None }
+            match email {
+                .Some(address) => {
+                    d.tell(.LoggedIn(address))
+                    d.list()
+                },
+                .None => d.tell(.NeedEmail),
+            }
+        },
+        .RequestCode(email) => d.request_code(email),
+        .VerifyCode(email, code) => d.verify_code(email, code),
+        .ListServers => d.list(),
+        .Lend(slot, server) => {
+            let answer = d.lend(server)
+            d.said.push(.Lent(slot, move answer))
+        },
+        .Spent(access) => {
+            // A token renewed meanwhile stays.
+            if d.account is .Some(account) && account.access == access {
+                let same = account.clone()
+                same.access = ""
+                d.account = .Some(same)
+            }
+        },
+        .Doubt(session) => {
+            // Several connections may report the same token, or one from before a new sign-in.
+            if d.account is .Some(account) && account.session == session && account.session_rejected() { d.expired() }
+        },
+        .SignOut => {
+            if d.account is .Some(account) { account.sign_out() }
+            d.account = .None
+            d.said.push(.SignedOut)
+        },
+    }
+}
+
+/// The service confirmed that the session is over.
+fn Desk.expired(mut d: Desk) needs { std.sys.Fs } {
+    if d.account is .Some(account) { account.forget_rejected() }
+    d.account = .None
+    d.tell(.SessionExpired)
+}
+
+fn Desk.hosts(mut d: Desk) -> Result<Vec<Host>, ApiError> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let .Some(account) = std.mem.replace(mut d.account, .None) else {
+        return .Err(ApiError { status: 0, code: "signed_out", message: "not signed in" })
+    }
+    let result: Result<Vec<Host>, ApiError> = try { .Ok(account.hosts()?) } catch {
+        ApiError { status, code, message } => .Err(ApiError { status, code, message }),
+        LinkError { why } => .Err(ApiError { status: 0, code: "store", message: why }),
+    }
+    d.account = .Some(account)
+    if result is .Err(error) && error.code == SESSION_REVOKED { d.expired() }
+    result
+}
+
+fn Desk.list(mut d: Desk) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    match d.hosts() {
+        .Ok(hosts) => {
+            let servers: Vec<obt_model.Server> = []
+            for h in hosts {
+                servers.push(obt_model.Server { id: h.id.clone(), name: h.name.clone(), state: h.state, live: false, unread: 0, waiting: [], seen_ms: 0 })
+            }
+            d.tell(.Servers(servers))
+        },
+        // A session that is over was told already.
+        .Err(error) => { if error.code != SESSION_REVOKED && error.code != "signed_out" { d.said.push(.ListFailed(error.message.clone(), pause_of(error))) } },
+    }
+}
+
+fn Desk.lend(mut d: Desk, server: str) -> Lent needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let hosts = match d.hosts() {
+        .Ok(found) => found.clone(),
+        .Err(error) => return .Refused(server.clone(), ApiError { status: error.status, code: error.code.clone(), message: error.message.clone() }),
+    }
+    let .Some(account) = std.mem.replace(mut d.account, .None) else {
+        return .Refused(server.clone(), ApiError { status: 0, code: "signed_out", message: "not signed in" })
+    }
+    let access = account.bearer()
+    let pass = Pass.new(account.session, access)
+    let email = account.email.clone()
+    d.account = .Some(account)
+    for h in hosts {
+        if h.id == server { return .Granted(Loan { server: server.clone(), pass, email, name: h.name.clone(), key_pem: h.key_pem.clone() }) }
+    }
+    .Refused(server.clone(), ApiError { status: 0, code: SERVER_GONE, message: "this server is no longer on the account list" })
+}
+
+fn Desk.request_code(mut d: Desk, email: str) needs { http.Client, std.sys.Random, std.sys.Fs } {
+    let sent: Result<(), str> = try {
+        email_start(d.dir, email)?
+        .Ok(())
+    } catch {
+        ApiError { message, .. } => .Err(message.clone()),
+        LinkError { why } => .Err(why),
+    }
+    match sent {
+        .Ok(_) => d.tell(.CodeSent(email.clone())),
+        .Err(why) => d.tell(.Failure(why.clone())),
+    }
+}
+
+fn Desk.verify_code(mut d: Desk, email: str, code: str) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let verified: Result<Account, str> = try { .Ok(email_verify(d.dir, email, code)?) } catch {
+        ApiError { message, .. } => .Err(message.clone()),
+        LinkError { why } => .Err(why),
+    }
+    match verified {
+        .Ok(account) => {
+            let address = account.email.clone()
+            d.account = .Some(account.clone())
+            d.tell(.LoggedIn(address))
+            d.list()
+        },
+        .Err(why) => d.tell(.Failure(why.clone())),
+    }
+}

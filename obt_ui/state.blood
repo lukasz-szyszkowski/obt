@@ -41,6 +41,8 @@ pub struct State {
     pub servers: Vec<Memory>
     // The server in use when the client was closed; "" when unknown.
     pub last_server: str
+    // Ids of servers, the one used last first.
+    pub used: Vec<str>
     // Nothing was remembered about the list of the current server.
     pub first_visit: bool
     // The file was read, or there was none.
@@ -59,7 +61,7 @@ pub struct State {
 }
 
 pub fn State.new() -> State {
-    State { drafts: [], places: [], servers: [], last_server: "", first_visit: true, loaded: false, tips: [], held: [], shown: "", written: "", pending: "", due_ms: 0 }
+    State { drafts: [], places: [], servers: [], last_server: "", used: [], first_visit: true, loaded: false, tips: [], held: [], shown: "", written: "", pending: "", due_ms: 0 }
 }
 
 // ---- the file ----
@@ -102,6 +104,7 @@ struct StateFile {
     recent: Vec<str> = []
     tips: Vec<str> = []
     folded: Vec<str> = []
+    used: Vec<str> = []
 }
 
 priv fn file_chat(c: obt_model.ChatRef) -> FileChat {
@@ -144,6 +147,7 @@ priv fn App.encode_state(app: App) -> str {
         recent: app.palette.recent.clone(),
         tips: app.saved.tips.clone(),
         folded: app.side.folded.clone(),
+        used: app.saved.used.clone(),
     }
     for m in app.saved.servers {
         file.servers.push(FileServer {
@@ -299,6 +303,16 @@ priv fn App.note_server(mut app: App, leaving: bool) {
     }
 }
 
+/// Remembers the counts of a watched server. One that was never opened here has no place to keep them.
+fn App.remember_counts(mut app: App, i: u64) {
+    let .Some(m) = app.memory_of(app.servers[i].id) else { return }
+    let waiting = app.servers[i].waiting.len()
+    if app.saved.servers[m].unread == app.servers[i].unread && app.saved.servers[m].waiting == waiting { return }
+    app.saved.servers[m].unread = app.servers[i].unread
+    app.saved.servers[m].waiting = waiting
+    app.saved.servers[m].seen_ms = app.servers[i].seen_ms
+}
+
 /// Puts aside the drafts and the place of the current server, before its chats are dropped.
 pub fn App.park(mut app: App) {
     if app.server_id.is_empty() { return }
@@ -310,7 +324,11 @@ pub fn App.park(mut app: App) {
     // The list of servers shows what was last known of the one being left.
     let .Some(m) = app.memory_of(app.server_id) else { return }
     for j in 0..app.servers.len() {
-        if app.servers[j].id != app.server_id || app.saved.servers[m].seen_ms == 0 { continue }
+        if app.servers[j].id != app.server_id { continue }
+        // Until its connection reports from the background, this is only what was last seen.
+        app.servers[j].live = false
+        if app.servers[j].state != .Offline { app.servers[j].state = .Unknown }
+        if app.saved.servers[m].seen_ms == 0 { continue }
         app.servers[j].unread = app.saved.servers[m].unread
         app.servers[j].seen_ms = app.saved.servers[m].seen_ms
         app.servers[j].waiting = app.waiting()
@@ -406,6 +424,7 @@ pub fn App.load_state(mut app: App, content: str) {
     app.mouse.on = file.mouse
     app.saved.tips = file.tips.clone()
     app.side.folded = file.folded.clone()
+    app.saved.used = file.used.clone()
     app.palette.recent = []
     for r in file.recent {
         if app.palette.recent.len() < RECENT_LIMIT { app.palette.recent.push(r.clone()) }

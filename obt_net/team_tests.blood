@@ -73,7 +73,7 @@ test "login, request and events between the two roles" {
     let first = host_read(mut team, mut host)?
     assert first.len() == 1 && first[0].channel == CHANNEL_EVENTS && text_of(first[0].text, "type") == "event-ack"
 
-    team.request("r1", Verb.Get, "/v1/agents", "")?
+    team.request("r1", Verb.Get, "/v1/agents", "", CAPABILITIES)?
     let request = host_read(mut team, mut host)?
     assert request[0].text.contains("\"operation\":\"http.request\"")
     assert request[0].text.contains("\"body\":{}") && request[0].text.contains("\"message-client-id-v1\"")

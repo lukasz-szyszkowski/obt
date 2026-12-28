@@ -289,10 +289,15 @@ fn Engine.channels_offline(mut e: Engine) {
 
 /// Another server is selected, or the user signed out.
 fn Engine.channels_forget(mut e: Engine) {
-    for i in 0..e.channels.posts.len() {
-        e.emit(obt_model.Event.SendFailed(e.channels.posts[i].client_id.clone(), CHANNEL_UNSURE))
-    }
+    e.channels_give_back()
     e.channels = ChannelsState.new()
+}
+
+/// Messages without an answer are reported as failed.
+fn Engine.channels_give_back(mut e: Engine) {
+    for post in move std.mem.replace(mut e.channels.posts, []) {
+        e.emit(obt_model.Event.SendFailed(post.client_id.clone(), CHANNEL_UNSURE))
+    }
 }
 
 /// When `channels_tick` has something to do, in milliseconds; NEVER while it has not.

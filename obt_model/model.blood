@@ -88,7 +88,9 @@ pub struct Server {
     pub id: str
     pub name: str
     pub state: ServerState
-    // Unread messages and requests waiting for the user, as last seen.
+    // A connection keeps the fields below up to date. Otherwise they are what was last seen.
+    pub live: bool
+    // Unread messages and requests waiting for the user.
     pub unread: u64
     pub waiting: Vec<Waiting>
     // Wall clock of the two fields above; 0 when never seen.
@@ -464,6 +466,9 @@ pub enum Command {
     Logout
     // server_id, epoch chosen by the interface. Events of this server carry it.
     SelectServer(str, u64)
+    // Ids of other servers to keep an eye on, the one used last first. Each change is told with
+    // `ServerChanged`; nothing on them is opened, read or answered.
+    Watch(Vec<str>)
     RefreshAgents
     // The conversation on screen; never a draft.
     OpenChat(ChatRef)
@@ -475,9 +480,11 @@ pub enum Command {
     Interrupt(ChatRef)
     // chat, id of the last visible message
     MarkRead(ChatRef, str)
-    AnswerPrompt(str, Vec<Answer>)
-    // request_id, approved
-    AnswerApproval(str, bool)
+    // server_id, request_id, answers. Request ids repeat between servers, so an answer names the server
+    // whose card it is from, and is dropped when that is not the selected one.
+    AnswerPrompt(str, str, Vec<Answer>)
+    // server_id, request_id, approved. The same holds.
+    AnswerApproval(str, str, bool)
     // chat, delivery id
     CancelQueued(ChatRef, str)
     // Main conversations of agents and channels, marked as read one after another.

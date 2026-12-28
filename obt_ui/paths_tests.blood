@@ -166,7 +166,7 @@ test "an approval by mouse takes two clicks apart, by keyboard one press a secon
         app.set_now(app.now_ms + 500)
         let _ = hand(mut app, terminal.MOUSE_PRESS, at)
         let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
-        assert has(sent_commands(mut app), "approval 7 true")
+        assert has(sent_commands(mut app), "approval s1 7 true")
     }
 }
 
@@ -199,7 +199,7 @@ test "holding Ctrl+Y answers nothing and a window over the card starts its time 
     app.set_now(app.now_ms + 1500)
     let _ = draw(mut t, mut app)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 7 true")
+    assert has(sent_commands(mut app), "approval s1 7 true")
 }
 
 /// Which part of the screen has the keys.
@@ -424,7 +424,7 @@ test "an open question in a thread of a channel is answered from its card once" 
     press(mut app, '2')
     press(mut app, terminal.KEY_ENTER)
     let out = sent_commands(mut app)
-    assert has(out, "answer \"q7\" q1=April")
+    assert has(out, "answer s1 \"q7\" q1=April")
     press(mut app, terminal.KEY_ENTER)
     assert !has(sent_commands(mut app), "answer")
 }

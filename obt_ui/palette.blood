@@ -255,7 +255,10 @@ priv fn App.server_note(app: App, i: u64) -> str {
     let here = app.servers[i].id == app.server_id
     let waiting = if here { app.waiting().len() } else { app.servers[i].waiting.len() }
     let unread = if here { app.unread_mains().len() } else { app.servers[i].unread }
-    let news = if waiting > 0 { "$waiting waiting" } else if unread > 0 { "$unread unread" } else { "" }
+    let words: Vec<str> = []
+    if waiting > 0 { words.push("$waiting waiting") }
+    if unread > 0 { words.push("$unread unread") }
+    let news = std.text.join(words, " · ")
     if here {
         return match app.link {
             .Online => news,
@@ -263,14 +266,18 @@ priv fn App.server_note(app: App, i: u64) -> str {
             .Offline => "offline",
         }
     }
+    // A connection keeps the numbers up to date; without one they are as old as they are.
+    if app.servers[i].live { return if news.is_empty() { "online" } else { news } }
     let seen = app.servers[i].seen_ms
-    let age = if seen > 0 && app.wall_ms > seen + 60000 { "${age_text(app.wall_ms - seen)} ago" } else { "" }
+    let known: Vec<str> = []
     match app.servers[i].state {
-        .Connecting => "connecting…",
-        .Offline => if age.is_empty() { "offline" } else { "offline · seen $age" },
-        .Online => if age.is_empty() || news.is_empty() { news } else { "$news · $age" },
-        .Unknown => if news.is_empty() { "unknown" } else if age.is_empty() { news } else { "$news · $age" },
+        .Connecting => known.push("connecting…"),
+        .Offline => known.push("offline"),
+        _ => (),
     }
+    if seen > 0 && !news.is_empty() { known.push(news.clone()) }
+    if seen > 0 && app.wall_ms > seen + 60000 { known.push("${if news.is_empty() { "seen " } else { "" }}${age_text(app.wall_ms - seen)} ago") }
+    if known.len() == 0 { "unknown" } else { std.text.join(known, " · ") }
 }
 
 priv fn App.server_glyph(app: App, i: u64) -> (str, St) {
@@ -339,6 +346,9 @@ priv fn App.all_items(app: App, scope: Scope, servers_window: bool) -> Vec<Palet
     out
 }
 
+/// Starts the key of a row of another server.
+const ELSEWHERE: str = "@@"
+
 priv fn App.waiting_items(app: App, mut out: Vec<PaletteItem>) {
     for w in app.waiting() {
         let chat = if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
@@ -348,6 +358,17 @@ priv fn App.waiting_items(app: App, mut out: Vec<PaletteItem>) {
         let who = if w.channel_name.is_empty() { w.agent_name.clone() } else { "# ${w.channel_name}" }
         it.detail = "$who · ${app.server_name}"
         it.since_ms = w.since_ms
+        it.section = "WAITING FOR YOU"
+        out.push(move it)
+    }
+    for e in app.waiting_elsewhere() {
+        let chat = ask_chat(e.ask)
+        let title = if !e.ask.thread_title.is_empty() { e.ask.thread_title.clone() } else if e.ask.chat.is_main() { "Main" } else { "Thread" }
+        let it = item(.All, "$ELSEWHERE${e.server_id}/${recent_key(chat)}", .OpenElsewhere(e.server_id.clone(), chat.clone()), chat_sign(chat), title)
+        it.asks = if e.ask.kind == .Approval { "!" } else { "?" }
+        let who = if e.ask.channel_name.is_empty() { e.ask.agent_name.clone() } else { "# ${e.ask.channel_name}" }
+        it.detail = "$who · ${e.server_name}"
+        it.since_ms = e.ask.since_ms
         it.section = "WAITING FOR YOU"
         out.push(move it)
     }
@@ -518,7 +539,8 @@ fn App.redo_edit(mut app: App) {
 
 priv fn App.run_item(mut app: App, it: PaletteItem) -> tui.Action {
     if it.off { return .Redraw }
-    app.remember(it.key)
+    // A row of another server is no choice to come back to.
+    if !it.key.starts_with(ELSEWHERE) { app.remember(it.key) }
     app.panel = app.back
     match it.act {
         .SelectServer(id) => if id != app.server_id { return app.perform(.SelectServer(id.clone())) },

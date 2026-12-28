@@ -228,7 +228,7 @@ test "the answer to a secret question never reaches the file" {
     assert !before.contains("hunter2")
     press(mut app, terminal.KEY_ENTER)
     let commands = sent_commands(mut app)
-    assert has(commands, "answer \"r1\" password=hunter2")
+    assert has(commands, "answer s1 \"r1\" password=hunter2")
     let after = written_at_quit(mut app)
     assert !after.contains("hunter2")
 }

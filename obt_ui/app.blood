@@ -54,6 +54,10 @@ pub struct App {
     opened: Vec<obt_model.ChatRef>
     // The conversation on screen is the remembered one and was not asked for yet.
     pub restoring: bool
+    // The request of another server the user came for, until it is on screen.
+    sought: Option<Sought>
+    // The other servers last asked to be watched.
+    watched: Vec<str>
     pub agents: Vec<obt_model.Agent>
     pub channels: Vec<obt_model.Channel>
     // Tasks by `tasks_key` of the channel or of its thread.
@@ -142,6 +146,8 @@ pub fn App.new(prefix: str) -> App {
         listed: false,
         opened: [],
         restoring: false,
+        sought: .None,
+        watched: [],
         agents: [],
         channels: [],
         tasks: Map.new(),
@@ -320,21 +326,21 @@ pub fn App.waiting(app: App) -> Vec<obt_model.Waiting> {
     out
 }
 
-/// Opens the next conversation that waits for the user.
+/// Opens the next conversation that waits for the user: those of this server first, then the others.
 pub fn App.next_waiting(mut app: App) -> tui.Action {
-    let waiting = app.waiting()
-    if waiting.len() == 0 {
+    let places: Vec<(str, obt_model.ChatRef)> = []
+    for w in app.waiting() { places.push((app.server_id.clone(), ask_chat(w))) }
+    for e in app.waiting_elsewhere() { places.push((e.server_id.clone(), ask_chat(e.ask))) }
+    if places.len() == 0 {
         app.tell("Nothing is waiting for you.")
         return .Redraw
     }
-    // A request of an unlisted thread is shown with the main conversation of its owner.
-    let chats: Vec<obt_model.ChatRef> = []
-    for w in waiting { chats.push(if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }) }
     let next: u64 = 0
-    for i in 0..chats.len() {
-        if chats[i] == app.current && i + 1 < chats.len() { next = i + 1 }
+    for i in 0..places.len() {
+        if places[i].0 == app.server_id && places[i].1 == app.current && i + 1 < places.len() { next = i + 1 }
     }
-    app.switch_to(chats[next])
+    let (server, chat) = places[next].clone()
+    app.go_elsewhere(server, chat)
     .Redraw
 }
 
@@ -453,6 +459,7 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
     app.current = chat.clone()
     app.note_opened(chat)
     app.restoring = false
+    app.sought = .None
     let c = app.chat_at(chat)
     // The host knows nothing of a new thread, so there is nothing to wait for.
     if chat.is_draft() { app.chats[c].loaded = true }
@@ -496,6 +503,7 @@ priv fn App.drop_server(mut app: App) {
     app.listed = false
     app.opened = []
     app.restoring = false
+    app.sought = .None
     app.notice = ""
     app.armed_esc = false
 }
@@ -508,6 +516,7 @@ priv fn App.sign_out(mut app: App) {
     app.sending = false
     app.error = ""
     app.servers = []
+    app.watched = []
     app.server_id = ""
     app.server_name = ""
     app.outbox = []
@@ -516,6 +525,8 @@ priv fn App.sign_out(mut app: App) {
 /// The account service ended the session. Nothing is lost: the drafts and the last place are
 /// written down and come back after the next sign-in.
 priv fn App.session_expired(mut app: App) {
+    // How the last messages ended is no longer waited for: their text is kept too.
+    for o in move std.mem.replace(mut app.outbox, []) { app.keep_draft(o.server_id, o.chat, o.text) }
     app.flush_state(true)
     app.park()
     let email = app.email.clone()
@@ -526,6 +537,7 @@ priv fn App.session_expired(mut app: App) {
     app.sending = false
     app.error = "Your session ended. Sign in again."
     app.servers = []
+    app.watched = []
     app.server_id = ""
     app.server_name = ""
     app.outbox = []
@@ -533,9 +545,13 @@ priv fn App.session_expired(mut app: App) {
 
 /// An event from the network: one of a server that was left is dropped.
 pub fn App.receive(mut app: App, move incoming: obt_model.Incoming) {
-    if incoming.event.server_bound() && incoming.epoch != app.epoch { return }
+    if incoming.event.server_bound() {
+        if incoming.epoch != app.epoch { return }
+        if !incoming.server_id.is_empty() && incoming.server_id != app.server_id { return }
+    }
     let obt_model.Incoming { server_id: _, epoch: _, event } = move incoming
     app.apply(move event)
+    app.follow_sought()
 }
 
 pub fn App.apply(mut app: App, move ev: obt_model.Event) {
@@ -711,7 +727,7 @@ priv fn clean_server(s: obt_model.Server) -> obt_model.Server {
             since_ms: w.since_ms,
         })
     }
-    obt_model.Server { id: s.id.clone(), name: clean_line(s.name), state: s.state, unread: s.unread, waiting, seen_ms: s.seen_ms }
+    obt_model.Server { id: s.id.clone(), name: clean_line(s.name), state: s.state, live: s.live, unread: s.unread, waiting, seen_ms: s.seen_ms }
 }
 
 priv fn clean_thread(t: obt_model.Thread) -> obt_model.Thread {
@@ -733,16 +749,22 @@ priv fn App.servers_listed(mut app: App, move list: Vec<obt_model.Server>) {
     for s in move list {
         let server = clean_server(s)
         // The account service does not know more than a connection already told.
-        if server.state == .Unknown {
-            for o in old {
-                if o.id == server.id { server.state = o.state }
-            }
+        for o in old {
+            if o.id != server.id { continue }
+            if o.live || server.state == .Unknown { server.state = o.state }
+            server.live = o.live
+            server.unread = o.unread
+            server.waiting = o.waiting.clone()
+            server.seen_ms = o.seen_ms
         }
         app.servers.push(move server)
     }
     // The list may arrive again after a reconnect; do not ask for the server a second time.
     for s in app.servers {
-        if s.id == app.server_id { return }
+        if s.id == app.server_id {
+            app.watch_others()
+            return
+        }
     }
     app.pick = 0
     if app.recall_servers() is .Some(last) {
@@ -751,12 +773,6 @@ priv fn App.servers_listed(mut app: App, move list: Vec<obt_model.Server>) {
         app.choose_server(0)
     } else {
         app.screen = .Servers
-    }
-}
-
-priv fn App.server_changed(mut app: App, server: obt_model.Server) {
-    for i in 0..app.servers.len() {
-        if app.servers[i].id == server.id { app.servers[i] = clean_server(server) }
     }
 }
 
@@ -782,6 +798,8 @@ pub fn App.choose_server(mut app: App, i: u64) {
     app.epoch += 1
     app.connect_ms = app.now_ms
     app.emit(.SelectServer(app.server_id.clone(), app.epoch))
+    app.note_used(app.server_id.clone())
+    app.watch_others()
     // The place left last time shows at once, with its draft; its messages follow the connection.
     if app.current.owner_id.is_empty() && app.last_chat() is .Some(chat) {
         app.current = chat.clone()
@@ -840,7 +858,9 @@ priv fn App.agents_listed(mut app: App, move list: Vec<obt_model.Agent>) {
 /// Asks for the remembered conversation; what the user opened meanwhile stays open.
 priv fn App.restore_chat(mut app: App) {
     let panel = app.panel
+    let sought = app.sought.clone()
     app.switch_to(app.current.clone())
+    app.sought = sought
     app.panel = panel
 }
 

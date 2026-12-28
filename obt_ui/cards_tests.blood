@@ -36,7 +36,7 @@ test "questions: single, multiple, own answer and a secret field in turn" {
         assert app.take_commands().len() == 0
         press(mut app, terminal.KEY_ENTER)
         let out = sent_commands(mut app)
-        assert has(out, "answer \"r1\" q1=green q2=apple|plum q3=maybe q4=hunter42")
+        assert has(out, "answer s1 \"r1\" q1=green q2=apple|plum q3=maybe q4=hunter42")
         assert !draw(mut t, mut app).contains("Database password")
     }
 }
@@ -53,7 +53,7 @@ test "a question does not take over a message being typed" {
     press(mut app, terminal.KEY_TAB)
     press(mut app, '1')
     press(mut app, terminal.KEY_ENTER)
-    assert has(sent_commands(mut app), "answer \"r1\" q1=a")
+    assert has(sent_commands(mut app), "answer s1 \"r1\" q1=a")
 }
 
 test "approval needs its own key, Enter never grants it" {
@@ -75,13 +75,13 @@ test "approval needs its own key, Enter never grants it" {
         assert !has(out, "approval")
         read_it(mut t, mut app)
         let _ = ctrl(mut app, 'y')
-        assert has(sent_commands(mut app), "approval 7 true")
+        assert has(sent_commands(mut app), "approval s1 7 true")
         assert !draw(mut t, mut app).contains("! Approval")
 
         app.apply(approval("a1", "ls"))
         read_it(mut t, mut app)
         let _ = ctrl(mut app, 'n')
-        assert has(sent_commands(mut app), "approval 7 false")
+        assert has(sent_commands(mut app), "approval s1 7 false")
     }
 }
 
@@ -135,7 +135,7 @@ test "one key press answers at most one approval, and holding it does not reach 
     let _ = ctrl(mut app, 'y')
     let _ = ctrl(mut app, 'n')
     let out = sent_commands(mut app)
-    assert out.len() == 1 && out[0] == "approval 1 true"
+    assert out.len() == 1 && out[0] == "approval s1 1 true"
 
     // The key is held: the first repeat after half a second, then every 30 ms.
     let _ = draw(mut t, mut app)
@@ -148,7 +148,7 @@ test "one key press answers at most one approval, and holding it does not reach 
     assert app.take_commands().len() == 0
     app.set_now(app.now_ms + 1200)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 2 true")
+    assert has(sent_commands(mut app), "approval s1 2 true")
 }
 
 test "a request replaced between two frames cannot be answered by the key meant for the old one" {
@@ -166,7 +166,7 @@ test "a request replaced between two frames cannot be answered by the key meant 
     assert app.take_commands().len() == 0
     app.set_now(app.now_ms + 1500)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 2 true")
+    assert has(sent_commands(mut app), "approval s1 2 true")
 }
 
 test "every line of a long command can be reached even in a tiny panel" {
@@ -210,7 +210,7 @@ test "a request of an unlisted thread shows with the main chat and keeps what wa
     let moved = draw(mut t, mut app)
     assert moved.contains("Which one?") && moved.contains("half") && !moved.contains("another thread")
     press(mut app, terminal.KEY_ENTER)
-    assert has(sent_commands(mut app), "answer \"r1\" q1=half")
+    assert has(sent_commands(mut app), "answer s1 \"r1\" q1=half")
     assert app.waiting().len() == 0
 }
 
@@ -237,7 +237,7 @@ test "an approval from an unlisted thread is protected and answered like any oth
     assert app.take_commands().len() == 0
     app.set_now(app.now_ms + 400)
     let _ = app.perform(.Allow)
-    assert has(sent_commands(mut app), "approval 5 true")
+    assert has(sent_commands(mut app), "approval s1 5 true")
     assert !draw(mut t, mut app).contains("! Approval")
 }
 
@@ -307,7 +307,7 @@ test "a repeat reported by the terminal is not a press" {
     let _ = app.on_event(terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_REPEAT }, b"")
     assert app.take_commands().len() == 0
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 7 true")
+    assert has(sent_commands(mut app), "approval s1 7 true")
 }
 
 test "one fresh Ctrl+Y works exactly from the first second on" {
@@ -326,7 +326,7 @@ test "one fresh Ctrl+Y works exactly from the first second on" {
     let _ = draw(mut t, mut other)
     other.set_now(6000)
     let _ = ctrl(mut other, 'y')
-    assert has(sent_commands(mut other), "approval 7 true")
+    assert has(sent_commands(mut other), "approval s1 7 true")
 }
 
 test "allowing by mouse takes two clicks at least 400 ms apart" {
@@ -350,7 +350,7 @@ test "allowing by mouse takes two clicks at least 400 ms apart" {
         assert app.take_commands().len() == 0
         app.set_now(10_800)
         click(mut app, at)
-        assert has(sent_commands(mut app), "approval 7 true")
+        assert has(sent_commands(mut app), "approval s1 7 true")
     }
 }
 
@@ -359,7 +359,7 @@ test "denying by mouse acts at once" {
     let app = online()
     app.apply(approval("a1", "ls"))
     click_on(mut t, mut app, "[ Deny")
-    assert has(sent_commands(mut app), "approval 7 false")
+    assert has(sent_commands(mut app), "approval s1 7 false")
 }
 
 test "a swapped card starts over, also between press and release" {
@@ -397,7 +397,7 @@ test "the same request sent again keeps its place, a changed one starts over" {
     app.apply(request("a1", "1", "echo one"))
     assert draw(mut t, mut app).contains("echo one")
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 1 true")
+    assert has(sent_commands(mut app), "approval s1 1 true")
 
     let _ = draw(mut t, mut app)
     app.set_now(app.now_ms + 3000)
@@ -424,7 +424,7 @@ test "a resize takes back Confirm and starts the second again" {
     app.set_now(10_200)
     let _ = draw(mut t, mut app)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 7 true")
+    assert has(sent_commands(mut app), "approval s1 7 true")
 
     // The same without the event: the size of the frame says it.
     app.apply(approval("a1", "ls"))
@@ -481,7 +481,7 @@ test "until the whole command was on screen the button only reads on" {
         app.set_now(app.now_ms + 1500)
         let _ = draw(mut t, mut app)
         let _ = ctrl(mut app, 'y')
-        assert has(sent_commands(mut app), "approval 7 true")
+        assert has(sent_commands(mut app), "approval s1 7 true")
     }
 }
 
@@ -516,7 +516,7 @@ test "scrolling the card starts the second again" {
     assert app.take_commands().len() == 0
     app.set_now(7000)
     let _ = ctrl(mut app, 'y')
-    assert has(sent_commands(mut app), "approval 7 true")
+    assert has(sent_commands(mut app), "approval s1 7 true")
 }
 
 test "the wheel over the card scrolls the card, not the conversation" {
@@ -610,7 +610,7 @@ test "a question is answered by clicking a choice and Send" {
         click_on(mut t, mut app, "[ Send ]")
         click_on(mut t, mut app, "plum")
         click_on(mut t, mut app, "[ Send ]")
-        assert has(sent_commands(mut app), "answer \"r1\" q1=green q2=plum")
+        assert has(sent_commands(mut app), "answer s1 \"r1\" q1=green q2=plum")
     }
 }
 

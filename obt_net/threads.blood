@@ -362,10 +362,25 @@ fn Engine.threads_offline(mut e: Engine) {
 
 /// Another server is selected, or the user signed out.
 fn Engine.threads_forget(mut e: Engine) {
-    for i in 0..e.threads.starting.len() {
-        e.emit(obt_model.Event.SendFailed(e.threads.starting[i].client_id.clone(), UNSURE_THREAD))
-    }
+    e.threads_give_back()
     e.threads = ThreadsState.new()
+}
+
+/// First messages without an answer are reported as failed.
+fn Engine.threads_give_back(mut e: Engine) {
+    for start in move std.mem.replace(mut e.threads.starting, []) {
+        e.emit(obt_model.Event.SendFailed(start.client_id.clone(), UNSURE_THREAD))
+    }
+}
+
+/// The server is only watched from now on: of the threads just the counts are kept.
+fn Engine.threads_rest(mut e: Engine) {
+    let fresh = ThreadsState.new()
+    fresh.counts = e.threads.counts.clone()
+    fresh.starting = e.threads.starting.clone()
+    fresh.no_unread_route = e.threads.no_unread_route
+    fresh.no_archive = e.threads.no_archive
+    e.threads = fresh
 }
 
 /// When `threads_tick` has something to do, in milliseconds; NEVER while it has not.
@@ -629,6 +644,7 @@ fn Engine.threads_refused(mut e: Engine, op: str, key: str, status: u64, why: st
                 e.retry_counts()
             } else {
                 e.threads.no_unread_route = true
+                if e.watch.on { return }
                 for agent in e.thread_agents() { e.threads.wanted_counts.insert(agent.clone()) }
                 e.threads_wake(0)
             }

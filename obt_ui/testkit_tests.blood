@@ -48,7 +48,7 @@ priv fn on(agent_id: str) -> obt_model.ChatRef {
 }
 
 priv fn server(id: str, name: str, state: obt_model.ServerState) -> obt_model.Server {
-    obt_model.Server { id: id.clone(), name: name.clone(), state, unread: 0, waiting: [], seen_ms: 0 }
+    obt_model.Server { id: id.clone(), name: name.clone(), state, live: false, unread: 0, waiting: [], seen_ms: 0 }
 }
 
 priv fn agent(id: str, name: str) -> obt_model.Agent {
@@ -100,21 +100,22 @@ priv fn sent_commands(mut app: App) -> Vec<str> {
             .VerifyCode(email, code) => "verify $email $code",
             .Logout => "logout",
             .SelectServer(id, epoch) => "server $id $epoch",
+            .Watch(ids) => "watch ${std.text.join(ids, " ")}",
             .RefreshAgents => "refresh",
             .OpenChat(chat) => "open ${where_of(chat)}",
             .LoadOlder(chat, cur) => "older ${where_of(chat)} $cur",
             .Send(chat, text, id) => "send ${where_of(chat)} [$text] $id",
             .Interrupt(chat) => "interrupt ${where_of(chat)}",
             .MarkRead(chat, m) => "read ${where_of(chat)} $m",
-            .AnswerPrompt(id, answers) => {
-                let line = "answer $id"
+            .AnswerPrompt(server, id, answers) => {
+                let line = "answer $server $id"
                 for an in answers {
                     line.push(" ${an.question_id}=")
                     line.push(std.text.join(an.values, "|"))
                 }
                 line
             },
-            .AnswerApproval(id, ok) => "approval $id $ok",
+            .AnswerApproval(server, id, ok) => "approval $server $id $ok",
             .CancelQueued(chat, id) => "cancel ${where_of(chat)} $id",
             .MarkAllRead(chats) => "read all ${chats.len()}",
             .LoadThreads(o) => "threads ${o.owner_id}",
