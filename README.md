@@ -4,13 +4,13 @@ A lightweight terminal client for working remotely with OpenBot agents, written 
 
 Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not affiliated with Synthetify Labs.
 
-> **Status: early version.** [Release 0.0.1](https://github.com/lukasz-szyszkowski/obt/releases/tag/v0.0.1) works with real OpenBot servers on macOS arm64 and on Linux x86_64 without AVX2.
+> **Status: early version.** The [latest release](https://github.com/lukasz-szyszkowski/obt/releases/latest) works with real OpenBot servers on macOS arm64 and on Linux x86_64 without AVX2.
 
 It offers live chat with agents, channels and threads, folders and pins, history, questions and approvals, stopping work and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
 ## Running
 
-Install [release 0.0.1](https://github.com/lukasz-szyszkowski/obt/releases/tag/v0.0.1):
+Install [the latest release](https://github.com/lukasz-szyszkowski/obt/releases/latest):
 
 | Archive | System |
 |---|---|
@@ -22,12 +22,12 @@ Each archive holds `obt`, `LICENSE` and `README.md`. `SHA256SUMS`, next to them 
 ```sh
 # macOS
 mkdir -p ~/obt
-curl -fL https://github.com/lukasz-szyszkowski/obt/releases/download/v0.0.1/obt-macos-arm64.tar.gz | tar -xz -C ~/obt
+curl -fL https://github.com/lukasz-szyszkowski/obt/releases/latest/download/obt-macos-arm64.tar.gz | tar -xz -C ~/obt
 ~/obt/obt
 
 # Linux
 mkdir -p ~/obt
-curl -fL https://github.com/lukasz-szyszkowski/obt/releases/download/v0.0.1/obt-linux-x64.tar.gz | tar -xz -C ~/obt
+curl -fL https://github.com/lukasz-szyszkowski/obt/releases/latest/download/obt-linux-x64.tar.gz | tar -xz -C ~/obt
 ~/obt/obt
 ```
 
@@ -129,7 +129,7 @@ How these were measured:
 - **Linux memory and CPU time:** two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM).
   - 37 minutes: a build older than `5a49c74`. It is not known whether the program was idle during that time.
   - 14 minutes: build `5a49c74`.
-- **Sizes:** file sizes. Programs are release builds as `build.sh` makes them. Packages are the 0.0.1 release archives, with the program, the license and the README.
+- **Sizes:** file sizes. Programs are release builds as `build.sh` makes them. Packages are the release archives, with the program, the license and the README.
 
 ## Packages
 
