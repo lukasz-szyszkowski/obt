@@ -92,8 +92,8 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 | CPU time over 37 minutes of running | not measured yet | 3 s (about 0.14 % on average) |
 | CPU time over 14 minutes, an agent working meanwhile | not measured yet | 6 s (about 0.7 % on average) |
 | Chat ready after start | about 2 s | not measured yet |
-| Program size | 4.3 MiB | 5.0 MiB |
-| Package size (`tar.gz`) | no package | 2.4 MiB |
+| Program size | 4.5 MiB | 5.2 MiB |
+| Package size (`tar.gz`) | no package | 2.5 MiB |
 
 The macOS figures for memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. The Linux figures for memory and CPU time come from two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM), the 37 minutes with the build made before the latest colour change, the 14 minutes with build `5a49c74`. It is not known whether the program was idle during those 37 minutes. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
 
