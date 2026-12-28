@@ -1,0 +1,140 @@
+namespace obt_ui
+
+// Anything a host may send, in any order, while the user clicks around: the program must not stop.
+
+/// Numbers that are the same on every run.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005u64) ^ (d.state >> 29) ^ 0x9e3779b97f4a7c15u64
+    (d.state >> 17) % sides
+}
+
+priv fn odd_text(mut d: Dice) -> str {
+    let texts: Vec<str> = [
+        "", " ", "ok", "word ".repeat(120), "x".repeat(700), "漢字かな交じり文".repeat(30), "👩‍👩‍👧‍👦 e\u{301}\u{301} 🇵🇱",
+        "a\u{1b}[2Jb\u{7}\t\r\n\u{0}", "@[", "@[Tester](agent:a1) @[](x) @[a](", "```\n\n```", "```sh\nls",
+        "| a | b |\n|---|---|\n| ${"wide ".repeat(40)} | 漢 |\n||", "> - 1. **x*\n\n\n- [ ] _y_", "[l](http://a.b/c). http://", "\u{202e}abc\u{200b}\u{feff}",
+    ]
+    texts[d.roll(texts.len())].clone()
+}
+
+priv fn odd_time(mut d: Dice, wall_ms: u64) -> str {
+    let near = stamp_of(wall_ms)
+    let times: Vec<str> = [
+        near.clone(), near, "", "yesterday", "0001-01-01T00:00:00Z", "1969-12-31T23:59:59Z", "1970-01-01T00:00:00.001Z", "9999-12-31T23:59:59.999Z",
+        stamp_of(wall_ms + 90_000_000), stamp_of(wall_ms.saturating_sub(90_000_000)), stamp_of(wall_ms + 5000), stamp_of(wall_ms.saturating_sub(5000)),
+    ]
+    times[d.roll(times.len())].clone()
+}
+
+priv fn odd_chat(mut d: Dice) -> obt_model.ChatRef {
+    let n = d.roll(6)
+    if n == 0 { on("a1") } else if n < 5 { tree_side("a1", "k$n") } else { tree_side("a2", "k9") }
+}
+
+priv fn odd_turn(mut d: Dice) -> str { if d.roll(3) == 0 { "" } else { "t${d.roll(3)}" } }
+
+priv fn odd_steps(mut d: Dice) -> Vec<obt_model.Step> {
+    let out: Vec<obt_model.Step> = []
+    let most: Vec<u64> = [1, 3, 20, 201]
+    for i in 0..d.roll(most[d.roll(4)]) {
+        out.push(obt_model.Step { call_id: "c$i", detail: odd_text(mut d), error: if d.roll(4) == 0 { odd_text(mut d) } else { "" } })
+    }
+    out
+}
+
+priv fn odd_event(mut d: Dice, wall_ms: u64) -> obt_model.Event {
+    let chat = odd_chat(mut d)
+    let n = d.roll(12)
+    if n < 3 {
+        let messages: Vec<obt_model.Message> = []
+        for i in 0..d.roll(30) {
+            let m = msg("m${d.roll(40)}", if d.roll(3) == 0 { .User } else { .Assistant }, odd_text(mut d))
+            m.turn_id = odd_turn(mut d)
+            m.created_at = odd_time(mut d, wall_ms)
+            m.sequence = if d.roll(9) == 0 { std.u64.MAX } else { i }
+            m.item_type = if d.roll(4) == 0 { "commentary" } else { "" }
+            m.extra = if d.roll(6) == 0 { "question" } else { "" }
+            m.status = if d.roll(4) == 0 { .Streaming } else { .Completed }
+            messages.push(move m)
+        }
+        let ages: Vec<u64> = [0, 1, 4000, 90_000_000, wall_ms * 2]
+        return .PageLoaded(obt_model.Page {
+            chat, active_turn_id: odd_turn(mut d), revision: d.roll(5), messages, older_cursor: if d.roll(2) == 0 { "m0" } else { "" },
+            older: d.roll(4) == 0, turn_age_ms: ages[d.roll(5)],
+        })
+    }
+    if n < 5 { return .TurnSteps(chat, odd_steps(mut d)) }
+    if n == 5 { return .TurnStarted(chat, odd_turn(mut d)) }
+    if n == 6 { return .TurnCompleted(chat, if d.roll(2) == 0 { "failed" } else { "completed" }) }
+    if n == 7 { return .TurnProgress(chat, odd_text(mut d)) }
+    if n == 8 {
+        return .TextDelta(obt_model.Delta { chat, turn_id: odd_turn(mut d), message_id: "m${d.roll(40)}", text: odd_text(mut d), created_at: odd_time(mut d, wall_ms), revision: d.roll(9), item_type: "" })
+    }
+    if n == 9 {
+        let items: Vec<obt_model.QueueItem> = []
+        for i in 0..d.roll(5) { items.push(obt_model.QueueItem { id: "q$i", text: odd_text(mut d), status: "queued", error: "" }) }
+        return .Queue(chat, items)
+    }
+    if n == 10 {
+        let tester = agent("a1", "Tester")
+        tester.busy = d.roll(2) == 0
+        tester.preview = odd_text(mut d)
+        tester.updated_at = odd_time(mut d, wall_ms)
+        return .Agents([tester, agent("a2", odd_text(mut d))])
+    }
+    let threads: Vec<obt_model.Thread> = []
+    for i in 1..1 + d.roll(5) {
+        let states: Vec<obt_model.ThreadState> = [.Idle, .Running, .Queued, .Archived]
+        threads.push(obt_model.Thread {
+            id: "k$i", host_thread_id: "th-k$i", title: if d.roll(3) == 0 { odd_text(mut d) } else { "Thread $i" }, state: states[d.roll(4)], outcome: .None,
+            hold: "", turn_id: odd_turn(mut d), updated_at: odd_time(mut d, wall_ms), unread: d.roll(3),
+        })
+    }
+    .Threads(on("a1"), threads)
+}
+
+/// The user clicks threads, scrolls, types and changes servers; the window changes its size.
+priv fn odd_hand(mut d: Dice, mut app: App, s: Size) {
+    let col = d.roll(s.cols.to_u64()).to_u32()
+    let row = d.roll(s.rows.to_u64()).to_u32()
+    let n = d.roll(12)
+    if n < 5 {
+        let at = if n < 3 { col % 24 } else { col }
+        let _ = mouse(mut app, terminal.MOUSE_PRESS, at, row)
+        let _ = mouse(mut app, terminal.MOUSE_RELEASE, at, row)
+    } else if n < 7 {
+        app.switch_to(odd_chat(mut d))
+    } else if n == 7 {
+        app.scroll(d.roll(60).to_i64() - 40)
+    } else if n == 8 {
+        let codes: Vec<u32> = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_ENTER, terminal.KEY_ESCAPE, terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_PAGE_UP, terminal.KEY_RIGHT, 'x', '/']
+        press(mut app, codes[d.roll(codes.len())])
+    } else if n == 9 && d.roll(6) == 0 {
+        app.choose_server(d.roll(2))
+        arrives(mut app, "home")
+    } else {
+        // Clocks can go back: the wall clock is set by others.
+        app.set_wall(if d.roll(9) == 0 { d.roll(5) * 1000 } else { CLOCK + d.roll(200_000_000) })
+        app.set_now(app.now_ms + d.roll(9000))
+    }
+}
+
+priv fn check_odd_run(seed: u64, moves: u64) {
+    let s = sizes()[seed % 3]
+    let t = tui.TestApp.new<u8>(s.cols, s.rows)
+    let d = Dice { state: seed * 7919 + 1 }
+    let app = on_home()
+    for _ in 0..moves {
+        for _ in 0..d.roll(4) { app.apply(odd_event(mut d, app.wall_ms)) }
+        odd_hand(mut d, mut app, s)
+        assert !draw(mut t, mut app).trim().is_empty()
+        let _ = app.take_commands()
+    }
+}
+
+test "odd data and clocks of a host, with clicks in between, never stop the program" {
+    for seed in 0..60 { check_odd_run(seed, 60) }
+}

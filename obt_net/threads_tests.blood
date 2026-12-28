@@ -677,3 +677,82 @@ test "the turn of a thread started here is announced although the reply already 
         assert count_containing(h.events, "TurnStarted a1/k5") == 1
     }
 }
+
+/// `json` with every value of its fields replaced by `odd` in turn.
+priv fn with_odd_values(json: str, odd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < json.len() {
+        let colon = json.find_from(":", at) catch { std.NotFound { .. } => break }
+        at = colon + 1
+        // Not one inside a text.
+        if json.byte(colon - 1) != '"' { continue }
+        let end = at
+        let depth: u64 = 0
+        let quoted = false
+        while end < json.len() {
+            let b = json.byte(end)
+            if b == '"' { quoted = !quoted }
+            if !quoted && depth == 0 && (b == ',' || b == '}' || b == ']') { break }
+            if !quoted && (b == '{' || b == '[') { depth += 1 }
+            if !quoted && (b == '}' || b == ']') { depth -= 1 }
+            end += 1
+        }
+        out.push("${json[0..at]}$odd${json[end..json.len()]}")
+    }
+    out
+}
+
+test "events and replies with odd values never stop the program" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let events: Vec<str> = [
+            r#"{"type":"conversation-delta","agentId":"a1","turnId":"t1","messageId":"m1","delta":"text","createdAt":"c","revision":3}"#,
+            r#"{"type":"turn-started","agentId":"a1","turnId":"t1"}"#,
+            r#"{"type":"turn-progress","agentId":"a1","turnId":"t1","detail":"ls","callId":"c1","openCalls":{"count":2,"detail":"pwd","activity":"working"}}"#,
+            r#"{"type":"running-turn-steps","agentId":"a1","threadId":"th-k1","turnId":"t1","steps":[{"callId":"c1","detail":"make","error":"no","startedAt":"s"}]}"#,
+            r#"{"type":"agent-task-step","taskId":"k1","agentId":"a1","threadId":"th-k1","turnId":"t1","step":1,"detail":"make test","callId":"c2"}"#,
+            r#"{"type":"turn-completed","agentId":"a1","turnId":"t1","status":"completed"}"#,
+            r#"{"type":"runtime-snapshot","snapshot":{"activeTurns":[{"agentId":"a1","turnId":"t1"}],"pendingApprovals":[{"agentId":"a1","requestId":5}],"attentionComplete":true}}"#,
+            r#"{"type":"conversation-invalidated","agentId":"a1","revision":3}"#,
+            r#"{"type":"channels-changed","channelId":"c1","revision":3}"#,
+            thread_delta_event("k1", 7),
+            threads_changed_event([thread_task_json("k1", "running", "t1", "more"), thread_task_json("k3", "queued", "", "")]),
+        ]
+        let replies: Vec<(str, str)> = [
+            (TASK_LIST.clone(), thread_list_json([thread_task_json("k1", "running", "t1", "more")])),
+            (TASK_READ.clone(), thread_snapshot_json(5, "t1", "m5", "hello")),
+            (THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":4}]}]}"#),
+            ("/v1/channels", GENERAL.clone()),
+            ("/v1/channel-threads/list", ONE_THREAD.clone()),
+            ("/v1/agents/conversation-reads", r#"{"a1":{"unreadCount":2},"a2":{"unreadCount":18446744073709551615}}"#),
+        ]
+        let h = threaded_host()
+        h.compatibility = r#"{"protocol":{"minimum":9,"maximum":9},"capabilities":["agent-tasks-v1","agent-threads-v1","agent-thread-reads-v1","agent-thread-unread-v1","channel-chats-v1"]}"#
+        for (path, good) in replies { h.answers.insert(path.clone(), good.clone()) }
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        for odd in ["18446744073709551615", "-9223372036854775808", "1e400", "null", "[]", "{}", "\"\"", "\"漢\\u0000\"", "[[{}]]", "\"0001-01-01T00:00:00Z\"", "\"9999-12-31T23:59:59Z\""] {
+            for (path, good) in replies {
+                for reply in with_odd_values(good, odd) {
+                    h.answers.insert(path.clone(), reply.clone())
+                    // Every list is read anew, by a watched server and by one on screen.
+                    e.demote()
+                    pass(mut e, mut h, 6000)?
+                    e.promote(2)
+                    pump(mut e, mut h)?
+                    command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+                    assert e.phase == Phase.Online
+                }
+                h.answers.insert(path.clone(), good.clone())
+            }
+            for event in events {
+                for sent in with_odd_values(event, odd) {
+                    host_event(mut e, mut h, sent)?
+                    pass(mut e, mut h, 300)?
+                    assert e.phase == Phase.Online
+                }
+            }
+            forget_seen(mut h)
+        }
+    }
+}

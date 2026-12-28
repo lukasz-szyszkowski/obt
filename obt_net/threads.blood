@@ -137,7 +137,7 @@ fn decode_thread_counts(c: std.json.Cursor) -> Map<str, u64> fails { std.json.Ba
     let out: Map<str, u64> = Map.new()
     for item_json in items(c, "reads")? {
         let item = std.json.Cursor.new(item_json)
-        out.insert(text_or(item, "taskId")?, item.u64_or("unreadCount", 0)?)
+        out.insert(text_or(item, "taskId")?, count_or(item, "unreadCount")?)
     }
     out
 }

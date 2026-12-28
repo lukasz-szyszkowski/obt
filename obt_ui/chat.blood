@@ -695,9 +695,18 @@ priv fn Chat.questions(c: Chat) -> u64 {
     n
 }
 
+/// Mixes a text into a mark that tells one state from another. It wraps around on purpose: checked
+/// arithmetic would stop the program.
+fn mix(mark: u64, text: str) -> u64 {
+    let out = mark
+    for i in 0..text.len() { out = (out ^ text.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+    // The end of the text counts too.
+    (out ^ 256).wrapping_mul(0x100000001b3u64)
+}
+
 priv fn Chat.steps_mark(c: Chat) -> u64 {
     let mark = c.steps.len()
-    for s in c.steps { mark = mark * 31 + s.detail.len() * 7 + s.error.len() }
+    for s in c.steps { mark = mix(mix(mark, s.detail), s.error) }
     mark
 }
 

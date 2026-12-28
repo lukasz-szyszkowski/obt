@@ -102,6 +102,7 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 - No attachments.
 - Threads, channels and folders need a host recent enough to offer them.
 - The window needs at least 40 columns and 10 rows.
+- If `obt` stops and leaves only a `backtrace:`, the line with the cause went away with its screen. Start it as `obt 2> obt-error.txt` to keep that line; it names a place in the code, not your messages.
 
 ## Performance
 

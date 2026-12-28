@@ -82,3 +82,14 @@ test "prompts and approvals name the host thread, the agent list names the main 
     let agents = decode_agent_list(std.json.Cursor.new(r#"[{"id":"a","threadId":"th-1"},{"id":"b","threadId":null}]"#))?
     assert agents[0].thread_id == "th-1" && agents[1].thread_id == ""
 }
+
+test "absurd counts of the host are cut, so that they can be added up" {
+    let most = "18446744073709551615"
+    let reads = decode_reads("{\"a\":{\"unreadCount\":$most},\"b\":{\"unreadCount\":$most}}")?
+    assert (reads.get("a") ?? 0) + (reads.get("b") ?? 0) < 1_000_000_000_000
+    let threads = decode_thread_counts(std.json.Cursor.new("{\"reads\":[{\"taskId\":\"k\",\"unreadCount\":$most}]}"))?
+    assert (threads.get("k") ?? 0) < 1_000_000_000_000
+    let contexts: Vec<ChannelContext> = []
+    let c = decode_channel_entry(std.json.Cursor.new("{\"id\":\"c\",\"name\":\"n\",\"unreadCount\":$most,\"activeTasks\":$most,\"openTasks\":$most}"), false, mut contexts)?
+    assert c.unread + c.active_tasks + c.open_tasks < 1_000_000_000_000
+}

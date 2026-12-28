@@ -225,3 +225,15 @@ test "a late page does not roll back newer text, older pages and a new connectio
     app.apply(page("a1", [msg("m1", .User, "question"), msg("m2", .Assistant, "counted anew")], "", false))
     assert draw(mut t, mut app).contains("counted anew")
 }
+
+test "a turn of many long steps is drawn, and each change of them shows" {
+    let t = tui.TestApp.new<u8>(80, 24)
+    let app = online()
+    app.apply(.PageLoaded(obt_model.Page { chat: on("a1"), active_turn_id: "t1", revision: 1, messages: [msg("m1", .User, "go")], older_cursor: "", older: false, turn_age_ms: 0 }))
+    let steps: Vec<obt_model.Step> = []
+    for i in 0..200 {
+        steps.push(obt_model.Step { call_id: "c$i", detail: "x".repeat(400), error: if i % 3 == 0 { "denied" } else { "" } })
+        app.apply(.TurnSteps(on("a1"), steps.clone()))
+        assert draw(mut t, mut app).contains(if i == 0 { "1 step" } else { "${i + 1} steps" })
+    }
+}

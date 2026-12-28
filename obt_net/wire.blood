@@ -111,13 +111,21 @@ pub fn decode_agent_list(list: std.json.Cursor) -> Vec<AgentInfo> fails { std.js
     out
 }
 
+/// More than any true count, and little enough to add many of them up.
+const COUNT_LIMIT: u64 = 1_000_000
+
+/// A count of the host; checked arithmetic on an absurd one would stop the program.
+fn count_or(c: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    std.num.min<u64>(c.u64_or(name, 0)?, COUNT_LIMIT)
+}
+
 /// `agentId -> unread count`.
 pub fn decode_reads(body: str) -> Map<str, u64> fails { std.json.Bad, LinkError } {
     let out: Map<str, u64> = Map.new()
     let object = std.json.Cursor.new(body)
     while object.next_field()? is .Some(field) {
         let id = utf8(field.key_raw)?
-        let count = field.value.u64_or("unreadCount", 0)?
+        let count = count_or(field.value, "unreadCount")?
         out.insert(id, count)
     }
     out
