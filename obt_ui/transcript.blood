@@ -172,6 +172,7 @@ pub fn App.transcript_rows(mut app: App, c: u64, width: u64, height: u64) -> Vec
         while out.len() < height { out.push(blank()) }
     } else {
         out = app.chats[c].window(width, height, app.wm)
+        if app.chats[c].take_freed() { app.tidy_after_scroll() }
     }
 
     let at_top = height > 0 && app.chats[c].view_offset(height.to_i64()) == 0

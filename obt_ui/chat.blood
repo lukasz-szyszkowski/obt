@@ -159,6 +159,8 @@ pub struct Chat {
     pub waiting_ms: u64
     // Keys of the opened blocks of updates and steps.
     opened: Vec<str>
+    // Messages or formatted lines were let go since `take_freed`.
+    freed: bool
     done: Vec<Done>
     voices: Voices
     // Day number of today, and seconds east of UTC.
@@ -207,6 +209,7 @@ pub fn Chat.new(chat: obt_model.ChatRef) -> Chat {
         elapsed_s: 0,
         waiting_ms: 0,
         opened: [],
+        freed: false,
         done: [],
         voices: Voices { channel: !chat.is_agent(), name: "", agent: "", members: [], names: [] },
         today: 0,
@@ -1155,7 +1158,13 @@ priv fn Chat.evict(mut c: Chat, first: u64, end: u64) {
     }
 }
 
+/// Whether memory was freed since the last call.
+pub fn Chat.take_freed(mut c: Chat) -> bool {
+    std.mem.replace(mut c.freed, false)
+}
+
 priv fn Chat.forget(mut c: Chat, row: u64) {
+    if c.entries[row].lines.len() > 0 { c.freed = true }
     c.entries[row].lines = []
     c.entries[row].width = 0
 }
@@ -1185,6 +1194,7 @@ pub fn Chat.trim(mut c: Chat, width: u64, vh: i64) {
         c.pages.truncate(last)
     }
     c.asked_cursor = ""
+    c.freed = true
     let kept: Vec<Entry> = []
     let n: u64 = 0
     for e in move std.mem.replace(mut c.entries, []) {

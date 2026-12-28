@@ -254,6 +254,11 @@ pub fn App.tidy_later(mut app: App) {
     if app.tidy_ms == 0 { app.tidy_ms = app.now_ms + TIDY_MS }
 }
 
+/// The same for memory freed by moving the view: it waits until the view stands still.
+pub fn App.tidy_after_scroll(mut app: App) {
+    app.tidy_ms = app.now_ms + TIDY_MS
+}
+
 /// When `tidy_due` has to be asked again, on the clock of `set_now`; 0 when nothing waits.
 pub fn App.tidy_wake_ms(app: App) -> u64 {
     app.tidy_ms

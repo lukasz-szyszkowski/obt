@@ -123,6 +123,55 @@ test "steps of finished turns are kept for a few turns only" {
     assert app.chats[away].done[TURNS_KEPT_AWAY - 1].turn_id == "t59"
 }
 
+test "memory freed by scrolling goes back once, after the scrolling ends" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.set_now(100_000)
+    app.apply(page("a1", numbered(1000, 1300), "c1000", false))
+    let _ = draw(mut t, mut app)
+    press(mut app, terminal.KEY_HOME)
+    let _ = draw(mut t, mut app)
+    app.apply(page("a1", numbered(900, 1000), "c900", true))
+    let _ = draw(mut t, mut app)
+    app.set_now(110_000)
+    assert app.tidy_due() && app.tidy_wake_ms() == 0
+
+    // Nothing is given back while the view moves, also over messages that are all here.
+    for i in 0..100u64 {
+        app.set_now(120_000 + i * 100)
+        app.scroll(3)
+        let _ = draw(mut t, mut app)
+        assert !app.tidy_due()
+    }
+    assert app.tidy_wake_ms() > 129_000
+    app.set_now(140_000)
+    assert app.tidy_due()
+
+    // The end releases the old page.
+    press(mut app, terminal.KEY_END)
+    let _ = draw(mut t, mut app)
+    assert held(app, "a1") == 300 && app.tidy_wake_ms() > 140_000
+    app.set_now(150_000)
+    assert app.tidy_due()
+    // An idle program is not woken again.
+    for _ in 0..3u64 { let _ = draw(mut t, mut app) }
+    assert !app.tidy_due() && app.tidy_wake_ms() == 0
+}
+
+test "going from one conversation to the next without a pause still gives memory back" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crowd(30)
+    let given: u64 = 0
+    for i in 0..30u64 {
+        app.set_now(100_000 + i * 1000)
+        app.switch_to(on("a$i"))
+        app.apply(page("a$i", numbered(0, 50), "c", false))
+        let _ = draw(mut t, mut app)
+        if app.tidy_due() { given += 1 }
+    }
+    assert given >= 5
+}
+
 test "freed memory goes back once, some time after a conversation is left" {
     let app = online()
     app.set_now(100_000)
