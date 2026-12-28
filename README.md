@@ -4,7 +4,7 @@ A lightweight terminal client for working remotely with OpenBot agents, written 
 
 Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not affiliated with Synthetify Labs.
 
-> **Status: early MVP.** This version works with a real server on macOS arm64. An earlier version was run on Linux x86_64 without AVX2; the Linux build of this one has not been run yet. Approvals and writing in channels were tested only against a simulated host.
+> **Status: early MVP.** This version works with a real server on macOS arm64. The new interface has also been run on Linux x86_64 without AVX2, in the build made before the latest colour change. Approvals and writing in channels were tested only against a simulated host.
 
 It offers live chat with agents, channels and threads, folders and pins, history, questions and approvals, stopping work and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
@@ -86,12 +86,14 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 |---|---|---|
 | Memory after start | 21.9 MiB | not measured yet |
 | Memory after several server switches | 23–25 MiB | not measured yet |
+| Memory after 37 minutes of running | not measured yet | 12.9 MiB |
 | CPU time while idle | 0.01 s over 70 s | not measured yet |
+| CPU time over 37 minutes of running | not measured yet | 3 s (about 0.14 % on average) |
 | Chat ready after start | about 2 s | not measured yet |
 | Program size | 4.3 MiB | 5.0 MiB |
 | Package size (`tar.gz`) | no package | 2.4 MiB |
 
-Memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
+The macOS figures for memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. The Linux figures for memory and CPU time come from one `ps -o rss,time,etime` reading on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM), running the build made before the latest colour change. It is not known whether the program was idle during those 37 minutes. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
 
 ## Packages
 
