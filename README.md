@@ -4,23 +4,46 @@ A lightweight terminal client for working remotely with OpenBot agents, written 
 
 Unofficial client based on OpenBot (https://github.com/openbot-hub/openbot), not affiliated with Synthetify Labs.
 
-> **Status: early MVP.** This version works with a real server on macOS arm64. The new interface has also been run on Linux x86_64 without AVX2, in the build made before the latest colour change. Approvals and writing in channels were tested only against a simulated host.
+> **Status: early version.** [Release 0.0.1](https://github.com/lukasz-szyszkowski/obt/releases/tag/v0.0.1) works with real OpenBot servers on macOS arm64 and on Linux x86_64 without AVX2.
 
 It offers live chat with agents, channels and threads, folders and pins, history, questions and approvals, stopping work and a view of the message queue. It connects to an OpenBot server through the Team API and the encrypted Team relay. It does not use WebRTC.
 
 ## Running
 
-Build the program (see [Building](#building)) and start it in a terminal:
+Install [release 0.0.1](https://github.com/lukasz-szyszkowski/obt/releases/tag/v0.0.1):
+
+| Archive | System |
+|---|---|
+| `obt-macos-arm64.tar.gz` | macOS 15 or newer, Apple Silicon |
+| `obt-linux-x64.tar.gz` | Linux x86_64, glibc 2.34 or newer, no AVX2 needed |
+
+Each archive holds `obt`, `LICENSE` and `README.md`. `SHA256SUMS`, next to them in the release, has their checksums.
+
+```sh
+# macOS
+mkdir -p ~/obt
+curl -fL https://github.com/lukasz-szyszkowski/obt/releases/download/v0.0.1/obt-macos-arm64.tar.gz | tar -xz -C ~/obt
+~/obt/obt
+
+# Linux
+mkdir -p ~/obt
+curl -fL https://github.com/lukasz-szyszkowski/obt/releases/download/v0.0.1/obt-linux-x64.tar.gz | tar -xz -C ~/obt
+~/obt/obt
+```
+
+The macOS program is not notarized: a copy downloaded with a browser may need `xattr -d com.apple.quarantine obt`.
+
+Or build it yourself (see [Building](#building)) and start it in a terminal:
 
 ```sh
 ./dist/obt-macos-arm64   # on Linux: ./dist/obt-linux-x64
 ```
 
-On first start, enter your account email address, then the code sent to it. If the account has several servers, pick one. Then choose a chat in the list: `obt` opens none by itself, and later returns to the one you left. The session is saved in `~/.config/obt` (file mode 0600) and reused on the next start.
+On first start, enter your account email address, then the code sent to it. If the account has several servers, pick one. Then choose a chat in the list: `obt` opens none by itself, and later returns to the one you left. The session is saved in `~/.config/obt` (file mode 0600) and reused on the next start. Run one copy per computer: two copies with the same sign-in disconnect each other.
 
 ## Keys
 
-`F1` shows the full list inside the program. Everything can be done with the keyboard alone or with the mouse alone.
+`F1` shows the full list inside the program. Everything can be done with the keyboard alone. The mouse works too, but writing and sending text needs the keyboard.
 
 | Key | Action |
 |---|---|
@@ -97,9 +120,15 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 | CPU time over 14 minutes, an agent working meanwhile | not measured yet | 6 s (about 0.7 % on average) |
 | Chat ready after start | about 2 s | not measured yet |
 | Program size | 4.5 MiB | 5.2 MiB |
-| Package size (`tar.gz`) | no package | 2.5 MiB |
+| Package size (`tar.gz`) | 2.3 MiB | 2.5 MiB |
 
-The macOS figures for memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. The rows with one more server watched were measured with build `5d654fc`. The Linux figures for memory and CPU time come from two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM), the 37 minutes with the build made before the latest colour change, the 14 minutes with build `5a49c74`. It is not known whether the program was idle during those 37 minutes. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
+How these were measured:
+
+- **macOS memory, CPU time and start:** an Apple Silicon Mac, with `obt` signed in to a live server. The servers had up to 22 agents. The rows with one more server watched are from build `5d654fc`.
+- **Linux memory and CPU time:** two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM).
+  - 37 minutes: a build older than `5a49c74`. It is not known whether the program was idle during that time.
+  - 14 minutes: build `5a49c74`.
+- **Sizes:** file sizes. Programs are release builds as `build.sh` makes them. Packages are the 0.0.1 release archives, with the program, the license and the README.
 
 ## Packages
 
@@ -121,7 +150,7 @@ BLOOD=blood ./build.sh        # writes dist/obt-macos-arm64 and dist/obt-linux-x
 blood run obt_demo.main       # the demo, without an account
 ```
 
-The Linux x86_64 binary is cross-compiled. Set `LINUX_CLANG` to a script named `clang` that adds `--target=x86_64-unknown-linux-gnu`, `--sysroot` and `-fuse-ld=lld`. `build.sh` sets `BLOOD_CPU=generic`, because default Blood builds require AVX2.
+The Linux x86_64 binary is cross-compiled. Set `LINUX_CLANG` to a script named `clang` that adds `--target=x86_64-unknown-linux-gnu`, `--sysroot` and `-fuse-ld=lld`; without one, `build.sh` skips the Linux build. It sets `BLOOD_CPU=generic`, because default Blood builds require AVX2.
 
 ## Security
 
