@@ -51,6 +51,18 @@ pub fn App.waiting_sum(app: App) -> (u64, bool) {
     (here.len() + there.len(), permit)
 }
 
+/// The name of a server after a request, in `width` columns. Cut at the end, or in the middle when
+/// another server would then look the same.
+fn App.server_tag(app: App, tag: str, width: u64) -> str {
+    let short = app.cut(tag, width)
+    if short == tag { return short }
+    for s in app.servers {
+        let other = "· ${s.name}"
+        if other != tag && app.cut(other, width) == short { return ui.tokens.fit_with(tag, width, .Middle, app.wm) }
+    }
+    short
+}
+
 /// Selects the server and opens the conversation that waits there. The request itself comes with the
 /// connection; until then the conversation is empty.
 pub fn App.go_elsewhere(mut app: App, server_id: str, to: obt_model.ChatRef) {

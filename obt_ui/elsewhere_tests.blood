@@ -261,3 +261,15 @@ test "a message without an answer is kept when the sign-in ends" {
     let c = app.chat_at(on("a1"))
     assert app.chats[c].draft.text() == "do not lose me"
 }
+
+test "servers with names alike are told apart in the list" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = on_home()
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s2", "build-machine-one", .Unknown), server("s3", "build-machine-two", .Unknown)]))
+    app.apply(told("s2", "build-machine-one", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 0))
+    app.apply(told("s3", "build-machine-two", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 0))
+    let screen = draw(mut t, mut app)
+    let rows: Vec<str> = []
+    for l in screen.lines() { if l.contains("· bui") { rows.push(l.clone()) } }
+    assert rows.len() == 2 && rows[0].contains("one ") && rows[1].contains("two ")
+}

@@ -541,7 +541,7 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool, last
     if detail { room = std.num.min<u64>(room, 5 + column - used) }
     let tag = r.tag.clone()
     // The name of a server leaves at least half of the room to who waits there.
-    if r.kind == .Waiting && !tag.is_empty() { tag = app.cut(tag, room / 2) }
+    if r.kind == .Waiting && !tag.is_empty() { tag = app.server_tag(tag, room / 2) }
     let tagged = if tag.is_empty() { 0 } else { ui.tokens.str_width_with(tag, app.wm) + 1 }
     let name = match r.kind {
         .Waiting => app.name_fit(r.label, if room > tagged + 1 { room - tagged } else { 1 }),
