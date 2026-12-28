@@ -262,7 +262,7 @@ fn Hub.select(mut h: Hub, id: str, epoch: u64, now: u64) {
 fn is_fate(event: obt_model.Event) -> bool { event is .Sent(_) || event is .SendFailed(_, _) }
 
 /// Returns `false` when the work should end.
-pub fn Hub.command(mut h: Hub, command: obt_model.Command) -> bool needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub fn Hub.command(mut h: Hub, command: obt_model.Command) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let now = now_ms()
     match command {
         .RequestCode(email) => {

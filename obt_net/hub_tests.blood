@@ -309,7 +309,7 @@ test "a list of servers that does not come is asked for again, less and less oft
         w.wait(600000)?
         let calls = w.calls_to("/v2/remote/hosts/")
         assert calls > 20 && calls < 60
-        for r in farm_service().routes { http.ClientStubCtrl.add_route(r.clone()) }
+        for r in farm_service().routes { http.ClientStubCtrl.add_route(r) }
         w.wait(30000)?
         assert count(w.log.events, "Servers") == 1 && w.hub.next_deadline() == NEVER
     }

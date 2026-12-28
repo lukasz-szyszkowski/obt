@@ -166,6 +166,7 @@ fn wait(mut slot: std.sync.IoSlot, wires: Wires, commands: std.sync.WaitSource, 
 }
 
 /// Which line a task is, and the turn of its last `Open`: the hub tells old messages by it.
+@derive(Copy)
 struct LineId {
     slot: u64
     turn: u64
@@ -259,7 +260,7 @@ fn run_desk(jobs: std.sync.Channel<Job>, notes: std.sync.Channel<Note>, dir: str
     needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let desk = Desk.new(dir)
     loop {
-        let job = try { jobs.recv()? } catch { _ => break }
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
         desk.work(job)
         for said in move desk.take_said() { post(notes, .Desk(move said)) }
     }
