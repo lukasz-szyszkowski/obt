@@ -136,7 +136,7 @@ priv fn App.help_lines(app: App, width: u64) -> Vec<Line> {
                 if act == Act.Quit { what = "Copy selection; quit" }
             }
             let l = line("  ", St {})
-            l.add(row.label, St { bold: true })
+            l.add(row.label, St { ink: .Accent, bold: true })
             let used = l.cols(app.wm)
             l.add(spaces(if used < KEY_COLS { KEY_COLS - used } else { 1 }), St {})
             used = l.cols(app.wm)

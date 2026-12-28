@@ -60,9 +60,7 @@ pub struct ListRow {
 /// An agent or a channel as the list shows it.
 priv struct TreeChat {
     priv chat: obt_model.ChatRef
-    // With "# " in front for a channel.
     priv label: str
-    priv name: str
     // "" outside every folder.
     priv folder: str
 }
@@ -234,7 +232,7 @@ priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
         }
         if known { continue }
         let label = if !chat.is_agent() {
-            "# ${w.channel_name}"
+            w.channel_name.clone()
         } else if w.agent_name.is_empty() {
             "Unknown agent"
         } else {
@@ -263,12 +261,12 @@ priv fn App.tree_waiting(app: App, needle: str) -> Vec<ListRow> {
 priv fn App.tree_chats(app: App) -> Vec<TreeChat> {
     let listed: Vec<TreeChat> = []
     for a in app.agents {
-        listed.push(TreeChat { chat: obt_model.ChatRef.main(a.id), label: a.name.clone(), name: a.name.clone(), folder: "" })
+        listed.push(TreeChat { chat: obt_model.ChatRef.main(a.id), label: a.name.clone(), folder: "" })
     }
     for c in app.channels {
         // A channel thread is shown under its channel.
         if c.archived || !c.parent_id.is_empty() { continue }
-        listed.push(TreeChat { chat: obt_model.ChatRef.channel(c.id), label: "# ${c.name}", name: c.name.clone(), folder: "" })
+        listed.push(TreeChat { chat: obt_model.ChatRef.channel(c.id), label: c.name.clone(), folder: "" })
     }
 
     let place: Map<str, u64> = Map.new()
@@ -489,7 +487,7 @@ priv fn App.tree_chat(app: App, c: TreeChat, needle: str, whole: bool, in_open: 
         found.push(hit)
         if hit { any_found = true }
     }
-    if filtering && !whole && !any_found && !list_match(c.name, needle) { return [] }
+    if filtering && !whole && !any_found && !list_match(c.label, needle) { return [] }
 
     let open = !filtering && in_open && app.threads_open(chat)
     let main = app.tree_main(chat)

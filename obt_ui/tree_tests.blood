@@ -190,8 +190,8 @@ test "the order is waiting, pinned, then folders as the host has them" {
     assert app.agents.len() == 22 && app.channels.len() == 4
     assert tree_labels(app) == [
         "Invoice Checker Flash", "Release Helper Sonnet",
-        "Pinned", "# Launch room", "Daily Planner Sonnet",
-        "Product", "# Pricing page", "Spec Writer Sonnet", "Spec Writer Flash", "Spec Reviewer Sonnet", "Interview Notes Flash",
+        "Pinned", "Launch room", "Daily Planner Sonnet",
+        "Product", "Pricing page", "Spec Writer Sonnet", "Spec Writer Flash", "Spec Reviewer Sonnet", "Interview Notes Flash",
         "Operations", "Release Helper Sonnet", "> Fix flaky deploy", "> Changelog 0.4", "> Rollback plan", "> … 4 more threads",
         "Invoice Checker Flash", "Log Watcher Flash",
         "Operations / Backups", "Research",
@@ -221,7 +221,7 @@ test "rows carry the state of what is in them, and only recent news count" {
     assert release.marks.permit && release.open && release.expandable && !release.current
     let flaky = rows[tree_find(app, "Fix flaky deploy")]
     assert flaky.current && flaky.marks.permit && flaky.since_ms == tree_wall() - 120_000 && flaky.depth == 1
-    let launch = rows[tree_find(app, "# Launch room")]
+    let launch = rows[tree_find(app, "Launch room")]
     assert launch.marks.working && launch.marks.unread == 3 && launch.marks.fresh && launch.expandable && !launch.open
     assert launch.detail == "3 working · Copy Helper Sonnet: Reading the old page"
     let old = rows[tree_find(app, "Spec Writer Flash")]
@@ -303,7 +303,7 @@ test "pins in a folder come first in it and pinned chats leave their folder" {
     let labels = tree_labels(app)
     let pinned = tree_find(app, "Pinned")
     assert labels[pinned + 1] == "Spec Reviewer Sonnet" && labels[pinned + 2] == "Product"
-    assert labels[pinned + 3] == "Interview Notes Flash" && labels[pinned + 4] == "# Pricing page"
+    assert labels[pinned + 3] == "Interview Notes Flash" && labels[pinned + 4] == "Pricing page"
 }
 
 test "a host without folders gives one list" {
@@ -336,8 +336,8 @@ test "the filter needs no accents, looks into closed folders and keeps their hea
     assert tree_filter(mut demo, "rollback") == ["Operations", "Release Helper Sonnet", "> Rollback plan"]
     assert tree_filter(mut demo, "certif") == ["Operations", "Release Helper Sonnet", "> Certificate renewal"]
     assert tree_filter(mut demo, "scout fl") == ["Research", "Market Scout Flash"]
-    assert tree_filter(mut demo, "backups") == ["Operations / Backups", "Backup Checker Sonnet", "Backup Checker Flash", "Restore Drill Sonnet", "# Nightly copies"]
-    assert tree_filter(mut demo, "launch") == ["Pinned", "# Launch room"]
+    assert tree_filter(mut demo, "backups") == ["Operations / Backups", "Backup Checker Sonnet", "Backup Checker Flash", "Restore Drill Sonnet", "Nightly copies"]
+    assert tree_filter(mut demo, "launch") == ["Pinned", "Launch room"]
 }
 
 test "the first visit closes what does not fit and keeps the current folder open" {
@@ -415,7 +415,7 @@ test "a draft thread and a channel request have their rows" {
     let waiting = app.tree_rows()
     let found = false
     for r in waiting {
-        if r.kind == .Waiting && r.label == "# Launch room" { found = r.marks.permit }
+        if r.kind == .Waiting && r.label == "Launch room" { found = r.marks.permit }
     }
-    assert found && waiting[tree_find(app, "# Launch room")].marks.permit
+    assert found && waiting[tree_find(app, "Launch room")].marks.permit
 }

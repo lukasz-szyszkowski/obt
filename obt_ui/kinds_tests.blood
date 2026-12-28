@@ -1,0 +1,148 @@
+namespace obt_ui
+
+// Folders, channels, agents and threads are told apart by sign and colour, the same everywhere.
+
+/// The colour of the first span that reads exactly `text`.
+priv fn kind_ink_of(spans: Vec<Span>, text: str) -> Option<Ink> {
+    for s in spans {
+        if s.text == text { return .Some(s.st.ink) }
+    }
+    .None
+}
+
+priv fn kind_is(spans: Vec<Span>, text: str, ink: Ink) -> bool {
+    kind_ink_of(spans, text) is .Some(found) && found == ink
+}
+
+/// The row of the list whose text holds `needle`.
+priv fn kind_row(mut app: App, needle: str) -> Line {
+    for l in app.sidebar_rows(40, 30) {
+        if l.plain().contains(needle) { return l.clone() }
+    }
+    blank()
+}
+
+test "each kind has its own sign and colour in the list" {
+    let app = tree_demo()
+    let folder = kind_row(mut app, "Product")
+    assert kind_is(folder.spans, "▾", .Folder) && kind_is(folder.spans, "Product", .Folder)
+    let channel = kind_row(mut app, "Pricing page")
+    assert kind_is(channel.spans, "#", .Channel) && kind_is(channel.spans, "Pricing page", .Channel)
+    let writer = kind_row(mut app, "Spec Writer Sonnet")
+    assert kind_is(writer.spans, "@", agent_ink("specws")) && kind_is(writer.spans, "Spec Writer Sonnet", .Plain)
+    // A thread lies under its agent and is quieter.
+    let thread = kind_row(mut app, "Changelog")
+    assert kind_is(thread.spans, "├", .Thread) && kind_is(thread.spans, "Changelog 0.4", .Dim)
+    assert kind_row(mut app, "4 more threads").plain().starts_with("     └ …")
+}
+
+test "what waits and what works keeps the colour of its state" {
+    let app = tree_demo()
+    let permit = kind_row(mut app, "Fix flaky deploy")
+    assert kind_is(permit.spans, "!", .Warn)
+    let working = kind_row(mut app, "Changelog")
+    assert kind_is(working.spans, "⠹", .Accent)
+    let unread = kind_row(mut app, "Rollback plan")
+    assert kind_is(unread.spans, "3", .Accent)
+}
+
+test "the open and the selected row are lit, the state stays outside the light" {
+    let app = tree_demo()
+    let current = kind_row(mut app, "Fix flaky deploy")
+    let end = current.spans.len() - 1
+    assert current.spans[end].st.ground == .Select && current.spans[1].text == "!" && current.spans[1].st.ground == .Base
+    // With the focus on the list the open row stays marked, the selected one is lit more.
+    let _ = app.focus_list()
+    press(mut app, terminal.KEY_DOWN)
+    let open = kind_row(mut app, "Fix flaky deploy")
+    let chosen = kind_row(mut app, "Changelog")
+    assert open.spans[open.spans.len() - 1].st.ground == .Card
+    assert chosen.spans[chosen.spans.len() - 1].st.ground == .Select
+}
+
+test "an agent keeps one colour in the list, the header, the palette, the names after @ and as a writer" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crew()
+    app.apply(crew_page(1, [crew_said("m1", 1, "", "Ask @Market Scout Flash."), crew_said("m2", 2, "scout", "Both start at 12 EUR.")]))
+    let _ = draw(mut t, mut app)
+    let want = agent_ink("scout")
+
+    let c = app.chat_at(crew_room())
+    let asked = false
+    let wrote = false
+    for e in app.chats[c].entries {
+        for l in e.lines {
+            if kind_is(l.spans, "@Market Scout Flash", want) { asked = true }
+            if kind_is(l.spans, "Market Scout Flash", want) { wrote = true }
+        }
+    }
+    assert asked && wrote
+
+    let listed = false
+    for l in app.sidebar_rows(40, 30) {
+        if l.plain().contains("Market Scout Flash") { listed = kind_is(l.spans, "@", want) }
+    }
+    assert listed
+
+    let found = false
+    let _ = app.open_palette(.Agents)
+    for it in app.matches() {
+        if it.title == "Market Scout Flash" { found = it.mark == "@" && it.mark_st.ink == want }
+    }
+    assert found
+    press(mut app, terminal.KEY_ESCAPE)
+
+    type_text(mut app, "@mar")
+    let body: Vec<Line> = []
+    for _ in 0..12 { body.push(blank()) }
+    app.mention_draw(c, mut body, 12, 60)
+    let offered = false
+    for l in body {
+        if l.plain().contains("Market Scout Flash") { offered = kind_is(l.spans, "@ ", want) }
+    }
+    assert offered
+
+    app.switch_to(on("scout"))
+    assert kind_is(app.header_row(100).spans, "@ ", want)
+}
+
+test "the colour of an agent follows from its id and the colours differ" {
+    assert agent_ink("release") == agent_ink("release")
+    let seen: Vec<Ink> = []
+    for p in tree_people() {
+        let (agent, _) = p
+        let ink = agent_ink(agent.id)
+        if !seen.contains(ink) { seen.push(ink) }
+    }
+    assert seen.len() >= 4 && seen.len() <= AGENT_INKS
+}
+
+test "no kind has the colour of a state, on a dark ground or on a light one" {
+    let kinds: [Ink; 9] = [.Folder, .Channel, .Thread, .Agent(0), .Agent(1), .Agent(2), .Agent(3), .Agent(4), .Agent(5)]
+    for light in [false, true] {
+        for ground in [Ground.Base, Ground.Select] {
+            for kind in kinds {
+                let own = theme_index(theme_style(St { ink: kind, ground }, light, .C256).foreground)
+                for state in [Ink.Accent, Ink.Ok, Ink.Warn, Ink.Danger] {
+                    assert own != theme_index(theme_style(St { ink: state }, light, .C256).foreground)
+                }
+            }
+        }
+    }
+}
+
+test "a mention cut by wrapping has the colour on both lines, one in code has none" {
+    let lines: Vec<Line> = []
+    wrap(mut lines, Flow.of("Ask @Market Scout Flash today.", St {}), 17, .Unicode, [], [])
+    assert lines.len() > 1
+    lines.push(line("@Market Scout Flash", St { ink: .Code }))
+    tint_mentions(mut lines, 0, ["scout"], ["Market Scout Flash"])
+    let tinted = ""
+    for l in lines {
+        for s in l.spans {
+            if s.st.ink == agent_ink("scout") { tinted.push("${s.glue}${s.text}") }
+        }
+    }
+    assert tinted == "@Market Scout Flash"
+    assert lines[lines.len() - 1].spans[0].st.ink == .Code
+}

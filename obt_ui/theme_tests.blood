@@ -42,7 +42,7 @@ priv fn theme_index(c: tui.Color) -> u8 {
 }
 
 priv fn theme_text_inks() -> Vec<Ink> {
-    [.Plain, .Dim, .Title, .Accent, .Link, .Code, .Ok, .Warn, .Danger, .Author(0), .Author(1), .Author(2), .Author(3), .Author(4), .Author(5)]
+    [.Plain, .Dim, .Title, .Accent, .Link, .Code, .Ok, .Warn, .Danger, .Folder, .Channel, .Thread, .Agent(0), .Agent(1), .Agent(2), .Agent(3), .Agent(4), .Agent(5)]
 }
 
 test "256 colours: every text colour has a contrast of 4.5 on the ground, a card and the selection" {
@@ -68,7 +68,7 @@ test "16 colours: the ground is the terminal's and each colour used can be read 
         }
         let chosen = theme_style(St { ink: .Warn, ground: .Select }, light, .C16)
         assert chosen.reverse && chosen.foreground.is_default()
-        let writer = theme_style(St { ink: .Author(2) }, light, .C16)
+        let writer = theme_style(St { ink: .Agent(2) }, light, .C16)
         assert writer.bold && writer.foreground.is_default()
     }
 }

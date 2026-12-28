@@ -96,8 +96,14 @@ pub fn App.status_rows(mut app: App, c: u64, width: u64) -> Vec<Line> {
 /// The names and colours of the writers of a conversation.
 priv fn App.voices(app: App, chat: obt_model.ChatRef) -> Voices {
     let name = if chat.is_agent() && app.agent_index(chat.owner_id) is .Some(a) { app.agents[a].name.clone() } else { "" }
-    let members = if app.channel_of(chat) is .Some(ch) { app.channels[ch].member_ids.clone() } else { Vec.new() }
-    Voices { channel: !chat.is_agent(), name, members }
+    let agent = if chat.is_agent() { chat.owner_id.clone() } else { "" }
+    let members: Vec<str> = []
+    let names: Vec<str> = []
+    for m in app.members(chat) {
+        members.push(m.id.clone())
+        names.push(m.name.clone())
+    }
+    Voices { channel: !chat.is_agent(), name, agent, members, names }
 }
 
 /// What an empty conversation says: empty, loading, connecting and offline are different things.

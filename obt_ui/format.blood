@@ -4,8 +4,9 @@ namespace obt_ui
 
 /// Colour role. The theme picks the colour at draw time, so cached lines do not depend on it.
 @derive(Copy, Eq)
-/// `Author` is the colour of one of six writers in a channel, 0 to 5.
-pub enum Ink { Plain, Dim, Title, Accent, Link, Code, Ok, Warn, Danger, Rule, Author(u8) }
+/// `Folder`, `Channel`, `Thread` and `Agent` tell kinds of things apart (kinds.blood); `Agent` is
+/// one of six colours, 0 to 5. The others tell states and roles.
+pub enum Ink { Plain, Dim, Title, Accent, Link, Code, Ok, Warn, Danger, Rule, Folder, Channel, Thread, Agent(u8) }
 
 /// What a span lies on.
 @derive(Copy, Eq)

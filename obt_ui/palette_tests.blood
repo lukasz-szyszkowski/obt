@@ -29,11 +29,11 @@ priv fn pal_app() -> App {
     app
 }
 
-/// "mark title" of every entry for the typed text.
+/// "mark title" of every entry for the typed text; what waits shows that in place of its mark.
 priv fn pal_found(mut app: App, typed: str) -> Vec<str> {
     app.palette.finder.set_text(typed.clone())
     let out: Vec<str> = []
-    for it in app.matches() { out.push("${it.mark} ${it.title}") }
+    for it in app.matches() { out.push("${if it.asks.is_empty() { it.mark } else { it.asks }} ${it.title}") }
     out
 }
 
@@ -49,7 +49,7 @@ test "the agents alone are found by part of the name" {
         assert draw(mut t, mut app).contains("Go to agent")
         type_text(mut app, "rel")
         let screen = draw(mut t, mut app)
-        assert screen.contains("▌@ Release Bot")
+        assert screen.contains("▌  @ Release Bot")
         press(mut app, terminal.KEY_ENTER)
         assert app.current == on("a2") && app.panel == .None
         assert has(sent_commands(mut app), "open a2")
@@ -59,16 +59,16 @@ test "the agents alone are found by part of the name" {
 test "one field finds servers, agents, channels, folders, threads and actions" {
     let app = pal_app()
     let _ = app.open_palette(.All)
-    assert pal_found(mut app, "vps")[0] == ": vps-frankfurt"
+    assert pal_found(mut app, "vps")[0] == "● vps-frankfurt"
     assert pal_found(mut app, "release")[0] == "@ Release Bot"
     assert pal_found(mut app, "launch")[0] == "# Launch room"
-    assert pal_found(mut app, "flaky")[0] == "/ Fix flaky deploy"
+    assert pal_found(mut app, "flaky")[0] == "└ Fix flaky deploy"
     assert pal_found(mut app, "sign out")[0] == "> Sign out…"
     let by_folder = pal_found(mut app, "operat")
     // The folder itself and what is in it.
     assert by_folder.contains("▸ Operations") && by_folder.contains("@ Chronicler")
     // Every word has to match, each in the name or in the name of the agent.
-    assert pal_found(mut app, "release flaky")[0] == "/ Fix flaky deploy"
+    assert pal_found(mut app, "release flaky")[0] == "└ Fix flaky deploy"
     assert !pal_found(mut app, "old room").contains("# Old room")
     assert pal_found(mut app, "qqqq").len() == 0
 }
@@ -79,10 +79,10 @@ test "a sign narrows the search to one kind" {
     let agents = pal_found(mut app, "@")
     assert agents.len() == 3 && agents[0] == "@ Tester"
     assert std.text.join(pal_found(mut app, "#"), ",") == "# Launch room"
-    assert std.text.join(pal_found(mut app, "/"), ",") == "/ Main,+ New thread with Tester,/ Fix flaky deploy"
-    assert std.text.join(pal_found(mut app, ":"), ",") == ": vps-frankfurt,: home"
+    assert std.text.join(pal_found(mut app, "/"), ",") == "└ Main,+ New thread with Tester,└ Fix flaky deploy"
+    assert std.text.join(pal_found(mut app, ":"), ",") == "● vps-frankfurt,· home"
     for it in pal_found(mut app, ">") { assert it.starts_with("> ") }
-    assert std.text.join(pal_found(mut app, ":ho"), ",") == ": home"
+    assert std.text.join(pal_found(mut app, ":ho"), ",") == "· home"
 }
 
 test "stop, interrupt and cancel find the running turn" {
@@ -111,7 +111,7 @@ test "approving and denying are never listed and an entry only opens the card" {
         app.palette.finder.set_text("")
         app.palette.pick = 0
         let screen = draw(mut t, mut app)
-        assert screen.contains("WAITING FOR YOU") && screen.contains("▌! Main   Release Bot")
+        assert screen.contains("WAITING FOR YOU") && screen.contains("▌! @ Main   Release Bot")
         // The keys of the card do nothing while the window covers it.
         app.set_now(app.now_ms + 5000)
         let _ = ctrl(mut app, 'y')
@@ -180,7 +180,7 @@ test "Ctrl+G lists the servers and switches to the chosen one" {
         app.apply(request("a2", "9", "ls"))
         let _ = ctrl(mut app, 'g')
         let screen = draw(mut t, mut app)
-        assert screen.contains("╭─ Servers") && screen.contains("▌● vps-frankfurt   current") && screen.contains("1 waiting")
+        assert screen.contains("╭─ Servers") && screen.contains("▌  ● vps-frankfurt   current") && screen.contains("1 waiting")
         assert screen.contains("· home") && screen.contains("unknown") && screen.contains("Enter switch · Esc close")
         press(mut app, terminal.KEY_DOWN)
         press(mut app, terminal.KEY_ENTER)
@@ -294,7 +294,7 @@ test "a long list scrolls with the selection and 500 entries are searched" {
     }
     app.palette.finder.set_text("")
     for _ in 0..30u64 { press(mut app, terminal.KEY_DOWN) }
-    assert draw(mut t, mut app).contains("▌@ Worker number 30 ")
+    assert draw(mut t, mut app).contains("▌  @ Worker number 30 ")
     type_text(mut app, "number 499")
     assert app.matches()[0].title == "Worker number 499" && app.palette.pick == 0
     assert app.palette_input(.Wheel(-3)) == .None

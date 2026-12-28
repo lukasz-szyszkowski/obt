@@ -43,7 +43,12 @@ struct PaletteItem {
     // How the list of recent choices names it.
     key: str
     act: Act
+    // "!" or "?" for what waits there; "" otherwise.
+    asks: str
+    // The sign of the kind (kinds.blood), and the colour of the name where the kind has one.
     mark: str
+    mark_st: St
+    tint: Ink
     title: str
     detail: str
     // Shortcut or state at the right edge.
@@ -61,9 +66,10 @@ struct PaletteItem {
     off: bool
 }
 
-fn item(kind: Scope, key: str, move act: Act, mark: str, title: str) -> PaletteItem {
+fn item(kind: Scope, key: str, move act: Act, sign: (str, St), title: str) -> PaletteItem {
+    let (mark, mark_st) = sign
     PaletteItem {
-        kind, key: key.clone(), act, mark: mark.clone(), title: title.clone(), detail: "", right: "",
+        kind, key: key.clone(), act, asks: "", mark: mark.clone(), mark_st, tint: .Plain, title: title.clone(), detail: "", right: "",
         updated_at: "", since_ms: 0, also: "", words: "", section: "", off: false,
     }
 }
@@ -139,8 +145,9 @@ fn recent_key(chat: obt_model.ChatRef) -> str {
     if chat.is_agent() { "@${chat.owner_id}" } else { "#${chat.owner_id}" }
 }
 
-/// `exact`: what waits in the threads of a main conversation does not count.
-priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, mark: str, exact: bool) -> str {
+/// The sign of what waits in a conversation; "" for nothing. `exact`: what waits in the threads of
+/// a main conversation does not count.
+priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, exact: bool) -> str {
     let permit = false
     let question = false
     if chat.is_main() && !exact {
@@ -152,7 +159,7 @@ priv fn App.ask_mark(app: App, chat: obt_model.ChatRef, mark: str, exact: bool) 
             if app.chats[c].cards.asks[i].is_permit { permit = true } else { question = true }
         }
     }
-    if permit { "!" } else if question { "?" } else { mark.clone() }
+    if permit { "!" } else if question { "?" } else { "" }
 }
 
 priv fn App.where_it_is(app: App, owner_id: str) -> str {
@@ -163,7 +170,8 @@ priv fn App.where_it_is(app: App, owner_id: str) -> str {
 priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
     for a in app.agents {
         let chat = obt_model.ChatRef.main(a.id)
-        let it = item(.Agents, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "@", false), a.name)
+        let it = item(.Agents, recent_key(chat), .OpenChat(chat.clone()), owner_sign(chat), a.name)
+        it.asks = app.ask_mark(chat, false)
         it.detail = app.where_it_is(a.id)
         it.also = it.detail.clone()
         it.words = a.title.clone()
@@ -173,7 +181,9 @@ priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
     for c in app.channels {
         if c.archived || !c.parent_id.is_empty() { continue }
         let chat = obt_model.ChatRef.channel(c.id)
-        let it = item(.Channels, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "#", false), c.name)
+        let it = item(.Channels, recent_key(chat), .OpenChat(chat.clone()), owner_sign(chat), c.name)
+        it.asks = app.ask_mark(chat, false)
+        it.tint = .Channel
         it.detail = app.where_it_is(c.id)
         it.also = it.detail.clone()
         it.words = c.title.clone()
@@ -184,7 +194,8 @@ priv fn App.chat_items(app: App, mut out: Vec<PaletteItem>) {
 
 priv fn App.thread_item(app: App, chat: obt_model.ChatRef, title: str, updated_at: str, mut out: Vec<PaletteItem>) {
     let name = if title.is_empty() { "Thread" } else { title.clone() }
-    let it = item(.Threads, recent_key(chat), .OpenChat(chat.clone()), app.ask_mark(chat, "/", true), name)
+    let it = item(.Threads, recent_key(chat), .OpenChat(chat.clone()), thread_sign(true), name)
+    it.asks = app.ask_mark(chat, true)
     it.detail = app.owner_label(chat)
     it.also = it.detail.clone()
     it.updated_at = updated_at.clone()
@@ -208,7 +219,7 @@ priv fn App.own_threads(app: App, mut out: Vec<PaletteItem>) {
     app.threads_of(root, mut out)
     if !app.available(.NewThread) { return }
     let spec = app.spec_of(.NewThread)
-    let it = item(.Threads, ">${spec.id}", .NewThread, "+", spec.title)
+    let it = item(.Threads, ">${spec.id}", .NewThread, ("+", St { ink: .Thread }), spec.title)
     it.right = spec.keys.clone()
     it.words = spec.words.clone()
     out.push(move it)
@@ -257,7 +268,7 @@ priv fn App.server_note(app: App, i: u64) -> str {
     }
 }
 
-priv fn App.server_glyph(app: App, i: u64) -> str {
+priv fn App.server_glyph(app: App, i: u64) -> (str, St) {
     let state = app.servers[i].state
     if app.servers[i].id == app.server_id {
         state = match app.link {
@@ -266,12 +277,7 @@ priv fn App.server_glyph(app: App, i: u64) -> str {
             .Offline => .Offline,
         }
     }
-    match state {
-        .Online => "●",
-        .Connecting => "◌",
-        .Offline => "○",
-        .Unknown => "·",
-    }
+    server_sign(state)
 }
 
 /// `window`: the list of servers, which shows states instead of the shortcut.
@@ -281,8 +287,7 @@ priv fn App.server_items(app: App, window: bool, mut out: Vec<PaletteItem>) {
         let here = app.servers[i].id == app.server_id
         let note = app.server_note(i)
         let id = app.servers[i].id.clone()
-        let mark = if window { app.server_glyph(i) } else { ":" }
-        let it = item(.Servers, ":$id", .SelectServer(id), mark, app.servers[i].name)
+        let it = item(.Servers, ":$id", .SelectServer(id), app.server_glyph(i), app.servers[i].name)
         if window {
             it.detail = if here { "current" } else { "" }
             it.right = move note
@@ -297,7 +302,8 @@ priv fn App.server_items(app: App, window: bool, mut out: Vec<PaletteItem>) {
 
 priv fn App.folder_items(app: App, mut out: Vec<PaletteItem>) {
     for id in app.folder_order() {
-        let it = item(.All, "f$id", .Menu(.Folder(id.clone())), "▸", app.folder_path(id))
+        let it = item(.All, "f$id", .Menu(.Folder(id.clone())), folder_sign(false), app.folder_path(id))
+        it.tint = .Folder
         it.detail = "folder"
         it.words = "folder"
         out.push(move it)
@@ -307,7 +313,7 @@ priv fn App.folder_items(app: App, mut out: Vec<PaletteItem>) {
 priv fn App.action_items(app: App, mut out: Vec<PaletteItem>) {
     let offline = app.link != .Online
     for spec in app.actions() {
-        let it = item(.Actions, ">${spec.id}", spec.act.clone(), ">", spec.title)
+        let it = item(.Actions, ">${spec.id}", spec.act.clone(), (">", dim()), spec.title)
         it.right = spec.keys.clone()
         it.words = spec.words.clone()
         it.off = offline && needs_host(spec.act)
@@ -332,8 +338,8 @@ priv fn App.waiting_items(app: App, mut out: Vec<PaletteItem>) {
     for w in app.waiting() {
         let chat = if w.chat.is_unknown() { w.chat.root() } else { w.chat.clone() }
         let title = if !w.thread_title.is_empty() { w.thread_title.clone() } else if w.chat.is_main() { "Main" } else { "Thread" }
-        let mark = if w.kind == .Approval { "!" } else { "?" }
-        let it = item(.All, recent_key(chat), .OpenChat(chat.clone()), mark, title)
+        let it = item(.All, recent_key(chat), .OpenChat(chat.clone()), chat_sign(chat), title)
+        it.asks = if w.kind == .Approval { "!" } else { "?" }
         let who = if w.channel_name.is_empty() { w.agent_name.clone() } else { "# ${w.channel_name}" }
         it.detail = "$who · ${app.server_name}"
         it.since_ms = w.since_ms
@@ -477,7 +483,7 @@ fn App.matches(app: App) -> Vec<PaletteItem> {
     for i in 0..all.len() {
         if scope != .All && all[i].kind != scope { continue }
         let .Some(score) = rank(mut matcher, terms, all[i]) else { continue }
-        if all[i].mark == "!" || all[i].mark == "?" { score += 30 }
+        if !all[i].asks.is_empty() { score += 30 }
         if app.recent_at(all[i].key) is .Some(at) && at < RECENT { score += (RECENT - at).to_i64() }
         scored.push((score, i))
     }
@@ -680,21 +686,16 @@ priv fn App.marked_name(app: App, mut out: Line, name: str, terms: Vec<str>, bas
 priv fn App.item_row(app: App, it: PaletteItem, terms: Vec<str>, inner: u64, on: bool, at: u64) -> Line {
     let right = app.right_text(it)
     let right_cols = ui.tokens.str_width_with(right, app.wm)
-    let mark_st: St = if it.mark == "!" {
-        St { ink: .Warn, bold: true }
-    } else if it.mark == "?" {
-        St { ink: .Accent, bold: true }
-    } else {
-        St { ink: .Dim }
-    }
     let l = line(if on { "▌" } else { " " }, St { ink: .Accent, bold: true })
-    l.add(it.mark, mark_st)
+    l.add(if it.asks.is_empty() { " " } else { it.asks }, St { ink: .Warn, bold: true })
+    l.add(" ", St {})
+    l.add(it.mark, it.mark_st)
     l.add(" ", St {})
     let used = l.cols(app.wm)
     let keep = if right_cols > 0 { right_cols + 3 } else { 1 }
     let room = if inner > used + keep { inner - used - keep } else { 1 }
     let name = if it.kind == .Actions { app.cut(it.title, room) } else { app.name_fit(it.title, room) }
-    app.marked_name(mut l, name, terms, if it.off { dim() } else { St {} })
+    app.marked_name(mut l, name, terms, if it.off { dim() } else { St { ink: it.tint } })
     let taken = l.cols(app.wm) - used
     if !it.detail.is_empty() && room > taken + 9 { l.add("   ${app.cut(it.detail, room - taken - 3)}", dim()) }
     if right_cols > 0 {
@@ -758,7 +759,10 @@ priv fn App.find_window(app: App, width: u64, height: u64) -> Vec<Line> {
             // The heading of the entry below.
             .None => {
                 // A heading with nothing under it is left out.
-                if r + 1 < from + room && at.get_view(r + 1) is .Some(.Some(i)) { rows.push(app.one(" ${found[i].section}", St { ink: .Dim, bold: true }, inner)) }
+                if r + 1 < from + room && at.get_view(r + 1) is .Some(.Some(i)) {
+                    let waits = !found[i].asks.is_empty() && found[i].since_ms > 0
+                    rows.push(app.one(" ${found[i].section}", St { ink: if waits { .Warn } else { .Dim }, bold: true }, inner))
+                }
             },
         }
     }
@@ -772,7 +776,15 @@ priv fn App.find_window(app: App, width: u64, height: u64) -> Vec<Line> {
         if ui.tokens.str_width_with(keys, app.wm) + signs.len() + 2 > inner { signs = "@ # / : > " }
         let l = line(app.cut(keys, inner), dim())
         let used = l.cols(app.wm)
-        if inner > used + signs.len() { l.add("${spaces(inner - used - signs.len())}$signs", dim()) }
+        if inner > used + signs.len() {
+            l.add(spaces(inner - used - signs.len()), St {})
+            // Each prefix in the colour of its kind.
+            for word in signs.split(" ") {
+                if word.is_empty() { continue }
+                let ink: Ink = match word.byte(0) { 64u8 => .Agent(0), 35u8 => .Channel, 47u8 => .Thread, _ => .Dim }
+                l.add("$word ", St { ink })
+            }
+        }
         l
     }
     let sections: Vec<Vec<Line>> = []

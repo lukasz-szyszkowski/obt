@@ -381,6 +381,111 @@ pub fn App.mention_refusal(app: App, chat: obt_model.ChatRef, text: str) -> str 
     ""
 }
 
+// ---- in the conversation ----
+
+/// Gives "@Name" of a member the colour of that agent, from line `from` on. Code and links stay
+/// as they are.
+fn tint_mentions(mut lines: Vec<Line>, from: u64, ids: Vec<str>, names: Vec<str>) {
+    if names.len() == 0 { return }
+    let start = from
+    while start < lines.len() {
+        // A name may be cut by wrapping, so a paragraph is read as a whole.
+        let end = start + 1
+        while end < lines.len() && lines[end].joined { end += 1 }
+        tint_paragraph(mut lines, start, end, ids, names)
+        start = end
+    }
+}
+
+@derive(Copy)
+priv struct Tint {
+    priv from: u64
+    priv to: u64
+    priv ink: Ink
+}
+
+priv fn tint_paragraph(mut lines: Vec<Line>, start: u64, end: u64, ids: Vec<str>, names: Vec<str>) {
+    // The text as written, and where the text of each span lies in it.
+    let text = ""
+    let places: Vec<u64> = []
+    for i in start..end {
+        for s in lines[i].spans {
+            if s.deco { continue }
+            text.push(s.glue)
+            places.push(text.len())
+            text.push(s.text)
+        }
+    }
+    let tints: Vec<Tint> = []
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) != '@' {
+            at += 1
+            continue
+        }
+        // The longest name that stands here.
+        let found: Option<u64> = .None
+        let to: u64 = 0
+        for k in 0..names.len() {
+            let stop = at + 1 + names[k].len()
+            if stop <= to || stop > text.len() { continue }
+            if text[at + 1..].starts_with(names[k]) && word_ends(text, stop) {
+                found = .Some(k)
+                to = stop
+            }
+        }
+        let .Some(k) = found else {
+            at += 1
+            continue
+        }
+        tints.push(Tint { from: at, to, ink: agent_ink(ids[k]) })
+        at = to
+    }
+    if tints.len() == 0 { return }
+    let n: u64 = 0
+    for i in start..end {
+        let out: Vec<Span> = []
+        for s in lines[i].spans {
+            if s.deco {
+                out.push(s.clone())
+                continue
+            }
+            let place = places[n]
+            n += 1
+            if s.st.ink == .Code || s.hit.is_some() {
+                out.push(s.clone())
+                continue
+            }
+            let done: u64 = 0
+            for t in tints {
+                if t.to <= place || t.from >= place + s.text.len() { continue }
+                let lo = t.from.saturating_sub(place)
+                let hi = std.num.min<u64>(t.to - place, s.text.len())
+                if lo > done { out.push(piece(s, done, lo, s.st)) }
+                let st = s.st
+                st.ink = t.ink
+                out.push(piece(s, lo, hi, st))
+                done = hi
+            }
+            if done == 0 {
+                out.push(s.clone())
+            } else if done < s.text.len() {
+                out.push(piece(s, done, s.text.len(), s.st))
+            }
+        }
+        lines[i].spans = move out
+    }
+}
+
+/// Part of a span; what stood before the span stays with its first part.
+priv fn piece(s: Span, from: u64, to: u64, st: St) -> Span {
+    let part = s.clone()
+    part.text = s.text[from..to].clone()
+    part.st = st
+    if from > 0 { part.glue = "" }
+    part
+}
+
 // ---- the list ----
 
 priv struct Offer {
@@ -542,8 +647,8 @@ pub fn App.mention_draw(mut app: App, c: u64, mut body: Vec<Line>, end: u64, wid
         state_w = std.num.max<u64>(state_w, ui.tokens.str_width_with(state, app.wm))
         states.push(move state)
     }
-    // Marker, both borders and a space inside each.
-    let inner_max = width - 6
+    // Marker, both borders, a space inside each and the sign.
+    let inner_max = width - 8
     name_w = std.num.min<u64>(name_w, inner_max)
     role_w = std.num.min<u64>(role_w, 16)
     if name_w + role_w + 2 > inner_max { role_w = if inner_max > name_w + 6 { inner_max - name_w - 2 } else { 0 } }
@@ -554,7 +659,7 @@ pub fn App.mention_draw(mut app: App, c: u64, mut body: Vec<Line>, end: u64, wid
     let title = "╭─ Send to "
     let title_cols = ui.tokens.str_width_with(title, app.wm)
     let head = line(" ", St {})
-    head.add("$title${rule(if inner + 3 > title_cols { inner + 3 - title_cols } else { 0 })}╮", dim())
+    head.add("$title${rule(if inner + 5 > title_cols { inner + 5 - title_cols } else { 0 })}╮", dim())
     let rows: Vec<Line> = [move head]
     for i in from..n {
         if i >= from + room { break }
@@ -563,6 +668,9 @@ pub fn App.mention_draw(mut app: App, c: u64, mut body: Vec<Line>, end: u64, wid
         let quiet = St { ink: .Dim, ground: st.ground }
         let l = line(if on { "▌" } else { " " }, St { ink: .Accent, bold: true })
         l.add("│ ", dim())
+        let everybody = open.offers[i].id == EVERYONE
+        let sign_ink: Ink = if everybody { .Plain } else { agent_ink(open.offers[i].id) }
+        l.add("@ ", St { ink: sign_ink, bold: true, ground: st.ground })
         let used = name_w
         l.add(padded(app, open.offers[i].name, name_w), st)
         if open.offers[i].id == EVERYONE {
@@ -585,7 +693,7 @@ pub fn App.mention_draw(mut app: App, c: u64, mut body: Vec<Line>, end: u64, wid
         rows.push(move l)
     }
     let foot = line(" ", St {})
-    foot.add("╰${rule(inner + 2)}╯", dim())
+    foot.add("╰${rule(inner + 4)}╯", dim())
     rows.push(move foot)
     let top = if end > rows.len() { end - rows.len() } else { 0 }
     put(mut body, 0, top, width, rows, app.wm)

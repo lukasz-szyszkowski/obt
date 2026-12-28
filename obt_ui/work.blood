@@ -421,7 +421,8 @@ priv fn right_button(mut l: Line, label: str, move act: Act, width: u64, wm: ui.
 priv fn App.bar_line(app: App, chat: obt_model.ChatRef, r: WorkRow, name_w: u64, width: u64, lead: bool) -> Line {
     let (mark, st) = work_mark(app, r.kind)
     let l = line("$mark ", st)
-    let name = span(padded(app, app.name_fit(app.worker_name(r.agent_id), name_w), name_w), St {})
+    let ink: Ink = if r.agent_id.is_empty() { .Plain } else { agent_ink(r.agent_id) }
+    let name = span(padded(app, app.name_fit(app.worker_name(r.agent_id), name_w), name_w), St { ink })
     if !r.agent_id.is_empty() { name.hit = .Some(Act.OpenChat(obt_model.ChatRef.main(r.agent_id))) }
     l.spans.push(move name)
     l.add("  ", St {})
@@ -624,7 +625,7 @@ priv fn App.member_rows(app: App, inner: u64, room: u64, mut marked: u64) -> Vec
         let on = i == pick
         if on { marked = body.len() }
         let l = line(if on { "▌ " } else { "  " }, St { ink: .Accent, bold: true })
-        l.add(padded(app, app.name_fit(members[i].name, name_w), name_w), St {})
+        l.add(padded(app, app.name_fit(members[i].name, name_w), name_w), St { ink: agent_ink(members[i].id) })
         if role_w > 0 && (role_w >= 12 || role_w == whole_w) { l.add("  ${padded(app, members[i].role, role_w)}", dim()) }
         let state = states[i].clone()
         let used = l.cols(app.wm)

@@ -70,7 +70,7 @@ test "by mouse: a channel, a mention, sending, its thread, another server and ba
 
     // The thread through the header, a draft in it.
     hit_on(mut t, mut app, "Main ▾")
-    hit_on(mut t, mut app, "/ Banner sizes")
+    hit_on(mut t, mut app, "└ Banner sizes")
     assert where_of(app.current) == "c1/banner-sizes"
     assert has(sent_commands(mut app), "open c1/banner-sizes")
     type_text(mut app, "half a thought")

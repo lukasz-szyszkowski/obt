@@ -247,7 +247,7 @@ pub fn window_start(count: u64, height: u64, pick: u64) -> u64 {
 priv fn state_mark(state: obt_model.ServerState) -> (str, St) {
     match state {
         .Unknown => ("  · unknown", dim()),
-        .Offline => ("  ○ offline", dim()),
+        .Offline => ("  ○ offline", St { ink: .Danger }),
         .Connecting => ("  ◌ connecting", St { ink: .Warn }),
         .Online => ("  ● online", St { ink: .Ok }),
     }

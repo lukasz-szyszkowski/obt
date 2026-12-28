@@ -1,0 +1,55 @@
+namespace obt_ui
+
+// The sign and colour of each kind of thing, the same wherever it is shown. The signs are one
+// column wide in common terminal fonts and tell the kinds apart without colour.
+
+const SIGN_AGENT: str = "@"
+const SIGN_CHANNEL: str = "#"
+// A thread under its agent or channel; the last one closes the branch.
+const SIGN_THREAD: str = "└"
+const SIGN_THREAD_MORE: str = "├"
+const SIGN_FOLDER_OPEN: str = "▾"
+const SIGN_FOLDER_SHUT: str = "▸"
+
+/// Colours an agent can have.
+const AGENT_INKS: u64 = 6
+
+/// The colour of an agent wherever it is named. It follows from the id, so it never changes.
+pub fn agent_ink(id: str) -> Ink {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+    .Agent((h % AGENT_INKS).to_u8())
+}
+
+/// The colour of the agent or channel that owns a conversation.
+pub fn owner_ink(chat: obt_model.ChatRef) -> Ink {
+    if chat.is_agent() { agent_ink(chat.owner_id) } else { .Channel }
+}
+
+/// The sign of the agent or channel that owns a conversation.
+pub fn owner_sign(chat: obt_model.ChatRef) -> (str, St) {
+    (if chat.is_agent() { SIGN_AGENT } else { SIGN_CHANNEL }, St { ink: owner_ink(chat), bold: true })
+}
+
+pub fn thread_sign(last: bool) -> (str, St) {
+    (if last { SIGN_THREAD } else { SIGN_THREAD_MORE }, St { ink: .Thread })
+}
+
+/// The sign of a conversation: of a thread, or of its owner for the main one.
+pub fn chat_sign(chat: obt_model.ChatRef) -> (str, St) {
+    if chat.is_main() { owner_sign(chat) } else { thread_sign(true) }
+}
+
+pub fn folder_sign(open: bool) -> (str, St) {
+    (if open { SIGN_FOLDER_OPEN } else { SIGN_FOLDER_SHUT }, St { ink: .Folder, bold: true })
+}
+
+/// The sign of a server's connection, with the colour of the state.
+pub fn server_sign(state: obt_model.ServerState) -> (str, St) {
+    match state {
+        .Online => ("●", St { ink: .Ok }),
+        .Connecting => ("◌", St { ink: .Warn }),
+        .Offline => ("○", St { ink: .Danger }),
+        .Unknown => ("·", St { ink: .Dim }),
+    }
+}

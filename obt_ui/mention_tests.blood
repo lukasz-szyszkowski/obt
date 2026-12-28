@@ -38,15 +38,15 @@ test "the list: arrows, Tab, Esc closes only the list, no match closes it" {
     app.apply(crew_running(["copy"]))
     type_text(mut app, "@cop")
     let screen = draw(mut t, mut app)
-    assert screen.contains("▌│ Copy Helper Sonnet") && screen.contains("writer") && screen.contains("working")
+    assert screen.contains("▌│ @ Copy Helper Sonnet") && screen.contains("writer") && screen.contains("working")
     assert screen.contains("all 6 members")
     // The list lies above the work bar, not over it.
     assert row_of(screen, "Send to") < row_of(screen, "1 working")
     press(mut app, terminal.KEY_DOWN)
-    assert draw(mut t, mut app).contains("▌│ Copy Helper Flash")
+    assert draw(mut t, mut app).contains("▌│ @ Copy Helper Flash")
     press(mut app, terminal.KEY_UP)
     press(mut app, terminal.KEY_UP)
-    assert draw(mut t, mut app).contains("▌│ everyone")
+    assert draw(mut t, mut app).contains("▌│ @ everyone")
     press(mut app, terminal.KEY_DOWN)
     press(mut app, terminal.KEY_TAB)
     assert typed_text(app) == "@Copy Helper Sonnet "
@@ -61,7 +61,7 @@ test "the list: arrows, Tab, Esc closes only the list, no match closes it" {
     assert !draw(mut t, mut app).contains("Send to")
     // A new "@" opens the list again.
     type_text(mut app, " @ban")
-    assert draw(mut t, mut app).contains("▌│ Banner Maker Sonnet")
+    assert draw(mut t, mut app).contains("▌│ @ Banner Maker Sonnet")
     type_text(mut app, "xyz")
     assert !draw(mut t, mut app).contains("Send to")
     press(mut app, terminal.KEY_ENTER)

@@ -80,6 +80,19 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 - Threads, channels and folders need a host recent enough to offer them.
 - The window needs at least 40 columns and 10 rows.
 
+## Performance
+
+| | macOS arm64 | Linux x86_64 |
+|---|---|---|
+| Memory after start | 21.9 MiB | not measured yet |
+| Memory after several server switches | 23–25 MiB | not measured yet |
+| CPU time while idle | 0.01 s over 70 s | not measured yet |
+| Chat ready after start | about 2 s | not measured yet |
+| Program size | 4.3 MiB | 5.0 MiB |
+| Package size (`tar.gz`) | no package | 2.4 MiB |
+
+Memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
+
 ## Packages
 
 | Package | Purpose |

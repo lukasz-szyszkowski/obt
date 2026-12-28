@@ -57,7 +57,7 @@ test "the conversation of the 160x50 mock-up" {
     let s = draw(mut t, mut app)
     assert whole(s, 160)
     let head = screen_row(s, 0)
-    assert head.starts_with(" vps-frankfurt ▾ › Release Helper Sonnet ▾ › Fix flaky deploy ▾")
+    assert head.starts_with(" vps-frankfurt ▾ › @ Release Helper Sonnet ▾ └ Fix flaky deploy ▾")
     assert head.contains("2 waiting   ● online")
     assert s.contains("SERVERS") && s.contains("WAITING FOR YOU") && s.contains("▾ Operations")
     assert s.contains("[ Copy code ]")
@@ -76,7 +76,7 @@ test "the conversation of the 100x30 mock-up" {
     let s = draw(mut t, mut app)
     assert whole(s, 100)
     let head = screen_row(s, 0)
-    assert head.contains("vps-frankfurt ▾ › Release Helper Sonnet ▾ › Fix flaky deploy ▾") && head.contains("! 2 waiting   ● online")
+    assert head.contains("vps-frankfurt ▾ › @ Release Helper Sonnet ▾ └ Fix flaky deploy ▾") && head.contains("! 2 waiting   ● online")
     assert !s.contains("SERVERS") && s.contains("› Filter…")
     assert s.contains("[ Allow once  Ctrl+Y ]   [ Deny  Ctrl+N ]")
     assert screen_row(s, 29).contains("Ctrl+Y allow · Ctrl+N deny")
@@ -120,7 +120,7 @@ test "the channel of the 100x30 mock-up says who works, for how long and who wai
     let app = mock_channel()
     let s = draw(mut t, mut app)
     assert whole(s, 100)
-    assert screen_row(s, 0).contains("# Launch room ▾ › Main ▾") && screen_row(s, 0).contains("6 members   ! 1 waiting   ● online")
+    assert screen_row(s, 0).contains("# Launch room ▾ └ Main ▾") && screen_row(s, 0).contains("6 members   ! 1 waiting   ● online")
     assert s.contains("! Approval · Łódź [test] Bot · 1 of 1")
     assert screen_line(s, "4 working").contains("[ Stop all ]")
     for name in ["Copy Helper Sonnet", "Market Scout Flash", "Banner Maker Sonnet"] { assert screen_line(s, "⠋ $name").contains("[ Stop ]") }
@@ -158,7 +158,7 @@ test "the palette lies in the upper part, on a narrow screen over its whole widt
         // The header stays, so that it is still known where one is.
         assert screen_row(s, 0).contains(" ▾") && row_of(s, "╭") >= 1
         type_text(mut app, "turn mouse")
-        assert draw(mut t, mut app).contains("▌> Turn mouse off")
+        assert draw(mut t, mut app).contains("▌  > Turn mouse off")
     }
 }
 
@@ -325,8 +325,8 @@ test "the threads of the chat on screen come first, with the main one and a new 
     let _ = hand(mut app, terminal.MOUSE_RELEASE, at)
     assert app.panel == .Palette
     let found = pal_found(mut app, "")
-    assert found[0] == "/ Main" && found.contains("! Fix flaky deploy")
-    assert found[8] == "+ New thread with Release Helper Sonnet" && found[9] == "/ Banner sizes"
+    assert found[0] == "└ Main" && found.contains("! Fix flaky deploy")
+    assert found[8] == "+ New thread with Release Helper Sonnet" && found[9] == "└ Banner sizes"
     // An agent without threads still offers one.
     let none = online()
     none.apply(.Supports(tree_features()))

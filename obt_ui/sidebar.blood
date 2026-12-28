@@ -125,10 +125,10 @@ pub fn App.sidebar_rows(mut app: App, width: u64, height: u64) -> Vec<Line> {
     while waiting < rows.len() && rows[waiting].kind == .Waiting { waiting += 1 }
     let held = app.list_hold(waiting)
     if held > 0 {
-        out.push(app.list_split(line(" WAITING FOR YOU", dim()), line("Ctrl+O ", dim()), width))
+        out.push(app.list_split(line(" WAITING FOR YOU", St { ink: .Warn, bold: true }), line("Ctrl+O ", dim()), width))
         for i in 0..held {
             if i < waiting {
-                out.push(app.list_line(rows[i], width, i == pick))
+                out.push(app.list_line(rows[i], width, i == pick, true))
             } else {
                 out.push(blank())
             }
@@ -227,15 +227,10 @@ priv fn App.list_servers(mut app: App, mut out: Vec<Line>, width: u64) {
         if i >= LIST_SERVERS_MAX { break }
         let current = app.servers[i].id == app.server_id
         let asks = if current { app.waiting().len() } else { app.servers[i].waiting.len() }
-        let (sign, ink) = match app.servers[i].state {
-            .Online => ("●", Ink.Ok),
-            .Connecting => ("◌", Ink.Accent),
-            .Offline => ("○", Ink.Dim),
-            .Unknown => ("·", Ink.Dim),
-        }
+        let (sign, sign_st) = server_sign(app.servers[i].state)
         let l = line(if current { "▌" } else { " " }, St { ink: .Accent, bold: true })
         l.add("  ", St {})
-        l.add(sign, St { ink })
+        l.add(sign, sign_st)
         let permit = for w in (if current { app.waiting() } else { app.servers[i].waiting.clone() }) {
             if w.kind == .Approval { break true }
         } else {
@@ -245,9 +240,9 @@ priv fn App.list_servers(mut app: App, mut out: Vec<Line>, width: u64) {
             line("${if permit { "!" } else { "?" }}$asks", St { ink: .Warn, bold: true })
         } else if app.servers[i].unread > 0 && !(current && app.listed) {
             // As last seen; the server on screen has its own list below.
-            line("${app.servers[i].unread}", St {})
+            line("${app.servers[i].unread}", St { ink: .Accent, bold: true })
         } else if app.servers[i].state == .Offline {
-            line("offline", dim())
+            line("offline", St { ink: .Danger })
         } else {
             blank()
         }
@@ -350,7 +345,9 @@ priv fn App.list_scrolled(mut app: App, mut out: Vec<Line>, rows: Vec<ListRow>, 
     if from > 0 && notes { out.push(app.list_note("   ↑ $from more", false, width)) }
     for i in from..n {
         if i >= from + fit { break }
-        out.push(app.list_line(rows[first + i], width, first + i == pick))
+        let at = first + i
+        let last = at + 1 >= rows.len() || rows[at + 1].depth == 0
+        out.push(app.list_line(rows[at], width, at == pick, last))
     }
     let end = from + fit
     if end < n && notes {
@@ -408,42 +405,63 @@ priv fn list_age(ms: u64) -> (str, u64) {
     ("${s / 86_400}d", (s / 86_400 + 1) * 86_400_000 - ms)
 }
 
-/// One row, `width` columns wide: sign and name on the left, detail on a wide list, then age or
-/// unread and the mark of the threads at the right edge.
-priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool) -> Line {
+/// One row, `width` columns wide: the state at the left, then the sign of the kind and the name, a
+/// detail on a wide list, and at the right edge age or unread and the mark of the threads.
+/// `last` closes the branch of threads.
+priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool, last: bool) -> Line {
     let wide = width >= LIST_DETAIL_FROM
     let l = line(if r.current { "▌" } else { " " }, St { ink: .Accent, bold: true })
-    let (sign, sign_st) = list_sign(r.marks)
+    let (state, state_st) = list_sign(r.marks)
     let strong = r.current || (r.marks.unread > 0 && r.marks.fresh)
     let name_st = St { bold: strong }
     if r.kind == .Folder {
-        l.add(if r.open { "▾ " } else { "▸ " }, dim())
+        let (sign, sign_st) = folder_sign(r.open)
+        l.add(sign, sign_st)
+        l.add(" ", St {})
+        name_st = St { ink: .Folder, bold: true }
     } else {
-        l.add(if r.depth > 0 { "   " } else { " " }, St {})
-        if r.kind == .More && sign == " " {
-            name_st = dim()
-        } else {
-            l.add(sign, sign_st)
-            l.add(" ", St {})
+        l.add(state, state_st)
+        l.add(" ", St {})
+        match r.kind {
+            .Chat | .Waiting => {
+                if r.act is .OpenChat(chat) {
+                    let (sign, sign_st) = owner_sign(chat)
+                    l.add(sign, sign_st)
+                    l.add(" ", St {})
+                    if !chat.is_agent() { name_st.ink = .Channel }
+                } else {
+                    l.add("  ", St {})
+                    name_st = dim()
+                }
+            },
+            _ => {
+                // Under the name of its agent or channel, and quieter.
+                let (sign, sign_st) = thread_sign(last)
+                l.add("  ", St {})
+                l.add(sign, sign_st)
+                l.add(" ", St {})
+                // One that waits for the user is not quiet.
+                if r.kind != .Thread || !(strong || r.marks.permit || r.marks.question) { name_st.ink = .Dim }
+            },
         }
-        if r.kind == .Archived { name_st = dim() }
     }
 
     // At the right edge: a value and, three columns from it, the mark of the threads.
     let value = blank()
     let count = r.marks.unread
+    let news = St { ink: .Accent, bold: true }
     if r.kind == .Folder {
-        if sign != " " {
-            value.add(sign, sign_st)
+        if state != " " {
+            value.add(state, state_st)
             if count > 0 { value.add(" ", St {}) }
         }
-        if count > 0 { value.add("$count", St {}) }
+        if count > 0 { value.add("$count", news) }
     } else if r.since_ms > 0 {
         let (age, next) = list_age(if app.wall_ms > r.since_ms { app.wall_ms - r.since_ms } else { 0 })
         value.add(age, dim())
         if app.wall_ms > 0 { app.redraw_at(app.now_ms + next) }
     } else if count > 0 && r.marks.fresh {
-        value.add(if count > 9 { "9+" } else { "$count" }, St {})
+        value.add(if count > 9 { "9+" } else { "$count" }, news)
     } else if count > 0 {
         value.add("·", dim())
     }
@@ -455,9 +473,9 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool) -> L
     let room = if width > used + tail + gap { width - used - tail - gap } else { 1 }
     // Names of a wide list share one column, so that details start below each other.
     let column = if wide { std.num.clamp<u64>(width * 9 / 25, 24, 36) } else { 0 }
-    let detail_at = 4 + column + 2
+    let detail_at = 5 + column + 2
     let detail = wide && !r.detail.is_empty() && width > detail_at + tail + gap + 8
-    if detail { room = std.num.min<u64>(room, 4 + column - used) }
+    if detail { room = std.num.min<u64>(room, 5 + column - used) }
     let tagged = if r.tag.is_empty() { 0 } else { r.tag.len() + 1 }
     let name = match r.kind {
         .Chat | .Waiting | .Folder => app.name_fit(r.label, room),
@@ -480,9 +498,21 @@ priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool) -> L
     l.add(if r.expandable { if r.open { "▾" } else { "▸" } } else { " " }, dim())
     l.add(" ", St {})
 
-    for s in mut l.spans {
-        s.hit = .Some(r.act.clone())
-        if selected { s.st.ground = .Select }
+    // The selected row is lit; so is the open conversation, less while the list has the focus.
+    let ground: Ground = if selected {
+        .Select
+    } else if !r.current {
+        .Base
+    } else if app.panel == .Agents {
+        .Card
+    } else {
+        .Select
+    }
+    // The marker and the state stay outside, so that their colours can be read.
+    let gutter: u64 = if r.kind == .Folder { 0 } else { 2 }
+    for i in 0..l.spans.len() {
+        l.spans[i].hit = .Some(r.act.clone())
+        if i >= gutter { l.spans[i].st.ground = ground }
     }
     // The mark of the threads is its own thing to click.
     if r.expandable {

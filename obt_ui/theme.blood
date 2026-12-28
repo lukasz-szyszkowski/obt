@@ -36,18 +36,23 @@ priv struct ThemeColors {
     priv danger: u8
     priv code: u8
     priv rule: u8
-    // The six writers of a channel.
-    priv authors: [u8; 6]
+    // Kinds of things. Away from the colours of states: accent, ok, warn and danger.
+    priv folder: u8
+    priv channel: u8
+    priv thread: u8
+    priv agents: [u8; 6]
 }
 
 const THEME_DARK: ThemeColors = ThemeColors {
     base: 234, card: 236, select: 238, text: 254, quiet: 248, accent: 117, ok: 114, warn: 221, danger: 210, code: 180, rule: 243,
-    authors: [150, 183, 116, 216, 147, 218],
+    folder: 187, channel: 43, thread: 146,
+    agents: [218, 183, 213, 216, 180, 147],
 }
 
 const THEME_LIGHT: ThemeColors = ThemeColors {
     base: 255, card: 254, select: 252, text: 235, quiet: 241, accent: 25, ok: 22, warn: 94, danger: 124, code: 90, rule: 246,
-    authors: [58, 54, 23, 22, 60, 125],
+    folder: 58, channel: 23, thread: 60,
+    agents: [90, 125, 20, 89, 55, 18],
 }
 
 priv fn theme_ink(c: ThemeColors, ink: Ink) -> u8 {
@@ -62,7 +67,10 @@ priv fn theme_ink(c: ThemeColors, ink: Ink) -> u8 {
         .Warn => c.warn,
         .Danger => c.danger,
         .Rule => c.rule,
-        .Author(n) => c.authors[(n % 6).to_u64()],
+        .Folder => c.folder,
+        .Channel => c.channel,
+        .Thread => c.thread,
+        .Agent(n) => c.agents[(n % 6).to_u64()],
     }
 }
 
@@ -84,7 +92,10 @@ priv fn theme_ansi(ink: Ink, light: bool) -> Option<u8> {
         .Warn => .Some(if light { 5 } else { 3 }),
         .Danger => .Some(if light { 1 } else { 9 }),
         .Rule => .Some(8),
-        .Plain | .Title | .Dim | .Author(_) => .None,
+        // Agents are told apart by name here.
+        .Folder => .Some(if light { 4 } else { 13 }),
+        .Channel => if light { .None } else { .Some(14) },
+        .Plain | .Title | .Dim | .Thread | .Agent(_) => .None,
     }
 }
 
@@ -94,14 +105,19 @@ priv fn theme_style(st: St, light: bool, depth: terminal.ColorDepth) -> tui.Styl
     match depth {
         .Truecolor | .C256 => {
             let c = if light { THEME_LIGHT } else { THEME_DARK }
-            // A secondary colour on the selection would be too faint.
-            out.foreground = tui.Color.palette(if selected { c.text } else { theme_ink(c, st.ink) })
+            // A secondary colour on the selection would be too faint; the colours of kinds stay
+            // where they can be read on it.
+            let kept = match st.ink {
+                .Channel | .Agent(_) => true,
+                .Folder | .Thread => !light,
+                _ => false,
+            }
+            out.foreground = tui.Color.palette(if selected && !kept { c.text } else { theme_ink(c, st.ink) })
             out.background = tui.Color.palette(theme_ground(c, st.ground))
         },
         .C16 | .Mono => {
             if depth == .C16 && !selected && theme_ansi(st.ink, light) is .Some(n) { out.foreground = tui.Color.ansi(n) }
-            // Writers are told apart by name alone here.
-            if st.ink is .Author(_) { out.bold = true }
+            if st.ink is .Agent(_) { out.bold = true }
             if selected { out.reverse = true }
         },
     }

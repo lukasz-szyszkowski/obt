@@ -92,10 +92,12 @@ pub struct Older {
 /// Who writes in the conversation.
 pub struct Voices {
     pub channel: bool
-    // The agent of an agent's conversation.
+    // The agent of an agent's conversation, and its id.
     pub name: str
-    // Member ids of a channel, in its order: the colour of a name.
+    pub agent: str
+    // Members of a channel, ids and names in the same order, for the colours of "@Name".
     pub members: Vec<str>
+    pub names: Vec<str>
 }
 
 /// The steps of a finished turn.
@@ -189,7 +191,7 @@ pub fn Chat.new(chat: obt_model.ChatRef) -> Chat {
         waiting_ms: 0,
         opened: [],
         done: [],
-        voices: Voices { channel: !chat.is_agent(), name: "", members: [] },
+        voices: Voices { channel: !chat.is_agent(), name: "", agent: "", members: [], names: [] },
         today: 0,
         zone_s: 0,
         floor: 0,
@@ -286,11 +288,24 @@ priv fn framed_line(text: str, st: St) -> Line {
     Line { spans: [deco(text, st)] }
 }
 
-priv fn click_row(mut out: Vec<Line>, text: str, st: St, width: u64, wm: ui.tokens.WidthMethod, move act: Act) {
-    let s = span(ui.tokens.fit_with(text, if width > 2 { width - 2 } else { 1 }, .Right, wm), st)
-    s.hit = .Some(move act)
-    s.deco = true
-    out.push(Line { spans: [deco("  ", St {}), move s] })
+/// A row that opens something when clicked, its pieces cut to the width.
+priv fn click_row(mut out: Vec<Line>, pieces: Vec<(str, St)>, width: u64, wm: ui.tokens.WidthMethod, move act: Act) {
+    let room = if width > 2 { width - 2 } else { 1 }
+    let spans: Vec<Span> = [deco("  ", St {})]
+    let used: u64 = 0
+    for piece in pieces {
+        if used >= room { break }
+        let (text, st) = piece
+        let shown = ui.tokens.fit_with(text, room - used, .Right, wm)
+        used += ui.tokens.str_width_with(shown, wm)
+        let cut = shown != text
+        let s = span(shown, st)
+        s.hit = .Some(act.clone())
+        s.deco = true
+        spans.push(move s)
+        if cut { break }
+    }
+    out.push(Line { spans })
 }
 
 priv fn author_line(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Voices, zone_s: i64) -> Line {
@@ -300,12 +315,9 @@ priv fn author_line(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Voi
         if name.is_empty() { name = "You" }
     } else {
         if name.is_empty() { name = if voices.name.is_empty() { "Agent" } else { voices.name.clone() } }
-        st.ink = .Accent
-        if voices.channel {
-            for i in 0..voices.members.len() {
-                if voices.members[i] == e.msg.sender_id { st.ink = .Author((i % 6).to_u8()) }
-            }
-        }
+        // An agent has the colour of its sign in the list.
+        let writer = if voices.channel { e.msg.sender_id.clone() } else { voices.agent.clone() }
+        st.ink = if writer.is_empty() { .Accent } else { agent_ink(writer) }
     }
     if e.decor.selected { st.ground = .Select }
     let quiet = St { ink: .Dim, ground: st.ground }
@@ -331,22 +343,29 @@ priv fn steps_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.Width
     for s in e.decor.steps {
         if !s.error.is_empty() { failed += 1 }
     }
-    let head = "${if e.decor.steps_open { "▾" } else { "▸" }} $n ${if n == 1 { "step" } else { "steps" }}"
-    if e.decor.seconds > 0 { head.push(" · ${duration_text(e.decor.seconds)}") }
-    if failed > 0 { head.push(" · $failed failed") }
+    let arrow = if e.decor.steps_open { "▾ " } else { "▸ " }
+    let head: Vec<(str, St)> = [(arrow, St { ink: .Accent }), ("$n ${if n == 1 { "step" } else { "steps" }}", St {})]
+    if e.decor.seconds > 0 { head.push((" · ${duration_text(e.decor.seconds)}", St { ink: .Dim })) }
+    if failed > 0 { head.push((" · $failed failed", St { ink: .Danger })) }
     // The status row already names what a running turn does.
     if !e.decor.steps_open && !e.decor.running {
         let room = if width > 2 { width - 2 } else { 1 }
-        if room > ui.tokens.str_width_with(head, wm) + 12 {
-            head.push(" · ")
+        let taken: u64 = 0
+        for piece in head {
+            let (text, _) = piece
+            taken += ui.tokens.str_width_with(text, wm)
+        }
+        if room > taken + 12 {
+            let said = " · "
             for i in 0..n {
-                if i > 0 { head.push(", ") }
-                head.push(e.decor.steps[i].detail)
-                if head.len() > width * 4 { break }
+                if i > 0 { said.push(", ") }
+                said.push(e.decor.steps[i].detail)
+                if said.len() > width * 4 { break }
             }
+            head.push((said, St { ink: .Dim }))
         }
     }
-    click_row(mut out, head, St { ink: .Dim }, width, wm, .Expand("steps:${e.decor.steps_key}"))
+    click_row(mut out, head, width, wm, .Expand("steps:${e.decor.steps_key}"))
     if !e.decor.steps_open { return }
     for i in 0..n {
         let bad = !e.decor.steps[i].error.is_empty()
@@ -362,8 +381,9 @@ priv fn steps_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.Width
 
 priv fn update_rows(mut out: Vec<Line>, e: Entry, width: u64, wm: ui.tokens.WidthMethod) {
     let n = e.decor.updates
-    let head = "${if e.decor.updates_open { "▾" } else { "▸" }} $n ${if n == 1 { "update" } else { "updates" }}"
-    click_row(mut out, head, St { ink: .Dim }, width, wm, .Expand("updates:${e.decor.updates_key}"))
+    let arrow = if e.decor.updates_open { "▾ " } else { "▸ " }
+    let head: Vec<(str, St)> = [(arrow, St { ink: .Accent }), ("$n ${if n == 1 { "update" } else { "updates" }}", St { ink: .Dim })]
+    click_row(mut out, head, width, wm, .Expand("updates:${e.decor.updates_key}"))
     for t in e.decor.update_texts {
         wrap(mut out, Flow.of(clean(t), St { ink: .Dim }), width, wm, [deco("    ", St {})], [deco("    ", St {})])
     }
@@ -415,6 +435,7 @@ priv fn format_entry(e: Entry, width: u64, wm: ui.tokens.WidthMethod, voices: Vo
                 prefixed(mut out, move body, "  ", St {})
             }
         }
+        if voices.channel { tint_mentions(mut out, lead + 1, voices.members, voices.names) }
     }
     if !e.decor.steps_key.is_empty() {
         if out.len() > lead + 1 { out.push(blank()) }
@@ -679,7 +700,7 @@ priv fn Chat.refresh(mut c: Chat) {
 /// Takes in what changed since the last frame without the chat knowing: size, names, the clock
 /// and the steps of the running turn.
 pub fn Chat.prepare(mut c: Chat, width: u64, wm: ui.tokens.WidthMethod, move voices: Voices, today: i64, zone_s: i64) {
-    let looks = voices.name != c.voices.name || !same_texts(voices.members, c.voices.members) || zone_s != c.zone_s || width != c.width || wm != c.wm
+    let looks = voices.name != c.voices.name || voices.agent != c.voices.agent || !same_texts(voices.members, c.voices.members) || !same_texts(voices.names, c.voices.names) || zone_s != c.zone_s || width != c.width || wm != c.wm
     let turn = c.arranged_turn != c.turn_id || c.arranged_steps != c.steps_mark() || c.arranged_questions != c.questions()
     if !looks && !turn && today == c.today { return }
     let held = c.hold()

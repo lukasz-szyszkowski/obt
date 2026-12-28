@@ -15,7 +15,7 @@ priv fn list_text(mut app: App, width: u64, height: u64) -> Vec<str> {
 /// The text of the selected row; "" when none is on screen.
 priv fn list_marked(mut app: App, width: u64, height: u64) -> str {
     for l in app.sidebar_rows(width, height) {
-        if l.spans.len() > 0 && l.spans[0].st.ground == .Select { return l.plain() }
+        if l.spans.len() > 0 && l.spans[l.spans.len() - 1].st.ground == .Select { return l.plain() }
     }
     ""
 }
@@ -42,13 +42,13 @@ test "main view: agent list beside or behind a key, status at the bottom" {
         assert screen.contains("Message Tester")
         if s.cols >= 90 {
             assert screen.contains("Filter…")
-            assert screen.contains("⠹ Release Bot")
+            assert screen.contains("⠹ @ Release Bot")
             assert screen.contains("model-x")
         } else {
             assert !screen.contains("Release Bot")
             let _ = ctrl(mut app, 'l')
             let list = draw(mut t, mut app)
-            assert list.contains("⠹ Release Bot") && list.contains("3")
+            assert list.contains("⠹ @ Release Bot") && list.contains("3")
             press(mut app, terminal.KEY_DOWN)
             press(mut app, terminal.KEY_ENTER)
             assert app.current == on("a2") && app.panel == .None
@@ -95,31 +95,31 @@ test "the list of the 100x30 mock-up" {
     assert list_text(mut app, 32, 28) == [
         " › Filter…               Ctrl+L",
         " WAITING FOR YOU         Ctrl+O",
-        "  ? Invoice Checker Flash  9m",
-        "  ! Release Helper Sonnet  2m",
+        " ? @ Invoice Checker Flash 9m",
+        " ! @ Release Helper Sonnet 2m",
         " ▾ Pinned",
-        "  ⠹ # Launch room           3 ▸",
-        "    Daily Planner Sonnet",
+        " ⠹ # Launch room            3 ▸",
+        "   @ Daily Planner Sonnet",
         " ▾ Product                  2",
-        "    # Pricing page          ·",
-        "    Spec Writer Sonnet      4",
-        "    Spec Writer Flash       ·",
-        "    Spec Reviewer Sonnet   9+",
-        "    Interview Notes Flash   ·",
+        "   # Pricing page           ·",
+        "   @ Spec Writer Sonnet     4",
+        "   @ Spec Writer Flash      ·",
+        "   @ Spec Reviewer Sonnet  9+",
+        "   @ Interview Notes Flash  ·",
         " ▾ Operations               !",
-        "  ! Release Helper Sonnet     ▾",
-        "▌   ! Fix flaky deploy     2m",
-        "    ⠹ Changelog 0.4",
-        "      Rollback plan         3",
-        "    … 4 more threads",
-        "  ? Invoice Checker Flash",
-        "    Log Watcher Flash       ·",
+        " ! @ Release Helper Sonnet    ▾",
+        "▌!   ├ Fix flaky deploy    2m",
+        " ⠹   ├ Changelog 0.4",
+        "     ├ Rollback plan        3",
+        "     └ … 4 more threads",
+        " ? @ Invoice Checker Flash",
+        "   @ Log Watcher Flash      ·",
         " ▸ Operations / Backups     1",
         " ▸ Research               ⠹ 3",
         " ▾ No folder",
-        "    Translator Polish Sonnet",
-        "    Translator Germ… Sonnet ·",
-        "    Meeting Notes Flash     1",
+        "   @ Translator Polish Sonnet",
+        "   @ Translator Ger… Sonnet ·",
+        "   @ Meeting Notes Flash    1",
         "   ↓ 2 more",
     ]
 }
@@ -131,25 +131,25 @@ test "the wide list of the 80x24 mock-up shows the last message or step" {
     assert list_text(mut app, 80, 22) == [
         " › Filter…                                                               Ctrl+L",
         " WAITING FOR YOU                                                         Ctrl+O",
-        "  ? Invoice Checker Flash         Main                                     9m",
-        "  ! Release Helper Sonnet         Fix flaky deploy                         2m",
+        " ? @ Invoice Checker Flash         Main                                    9m",
+        " ! @ Release Helper Sonnet         Fix flaky deploy                        2m",
         " ▾ Pinned",
-        "  ⠹ # Launch room                 3 working · Copy Helper Sonnet: Reading…  3 ▸",
-        "    Daily Planner Sonnet          Your plan for Monday is ready.",
+        " ⠹ # Launch room                   3 working · Copy Helper Sonnet: Reading… 3 ▸",
+        "   @ Daily Planner Sonnet          Your plan for Monday is ready.",
         " ▾ Product                                                                  2",
-        "    # Pricing page                Market Scout Flash: Both start at 12 EUR… ·",
-        "    Spec Writer Sonnet            Draft is ready. Two open questions.       4",
-        "    Spec Writer Flash             Done.                                     ·",
-        "    Spec Reviewer Sonnet          I found 6 gaps in section 3.             9+",
-        "    Interview Notes Flash         Notes from 4 calls are in the file.       ·",
+        "   # Pricing page                  Market Scout Flash: Both start at 12 EU… ·",
+        "   @ Spec Writer Sonnet            Draft is ready. Two open questions.      4",
+        "   @ Spec Writer Flash             Done.                                    ·",
+        "   @ Spec Reviewer Sonnet          I found 6 gaps in section 3.            9+",
+        "   @ Interview Notes Flash         Notes from 4 calls are in the file.      ·",
         " ▾ Operations                                                               !",
-        "  ! Release Helper Sonnet         The release is ready to go.                 ▾",
-        "▌   ! Fix flaky deploy            needs your approval                      2m",
-        "    ⠹ Changelog 0.4               git log",
-        "      Rollback plan               Three steps, none needs downtime.         3",
-        "    … 4 more threads",
-        "  ? Invoice Checker Flash         Which month do you mean?",
-        "    Log Watcher Flash             No new errors.                            ·",
+        " ! @ Release Helper Sonnet         The release is ready to go.                ▾",
+        "▌!   ├ Fix flaky deploy            needs your approval                     2m",
+        " ⠹   ├ Changelog 0.4               git log",
+        "     ├ Rollback plan               Three steps, none needs downtime.        3",
+        "     └ … 4 more threads",
+        " ? @ Invoice Checker Flash         Which month do you mean?",
+        "   @ Log Watcher Flash             No new errors.                           ·",
         "   ↓ 8 more · 1 new",
     ]
 }
@@ -162,16 +162,16 @@ test "the list of the 60x15 mock-up" {
     assert list_text(mut app, 60, 13) == [
         " › Filter…                                           Ctrl+L",
         " WAITING FOR YOU                                     Ctrl+O",
-        "  ? Invoice Checker Flash                              9m",
-        "  ! Release Helper Sonnet                              2m",
+        " ? @ Invoice Checker Flash                             9m",
+        " ! @ Release Helper Sonnet                             2m",
         " ▾ Pinned",
-        "  ⠹ # Launch room                                       3 ▸",
-        "    Daily Planner Sonnet",
+        " ⠹ # Launch room                                        3 ▸",
+        "   @ Daily Planner Sonnet",
         " ▸ Product                                              2",
         " ▾ Operations                                           !",
-        "  ! Release Helper Sonnet                                 ▾",
-        "▌   ! Fix flaky deploy                                 2m",
-        "    ⠹ Changelog 0.4",
+        " ! @ Release Helper Sonnet                                ▾",
+        "▌!   ├ Fix flaky deploy                                2m",
+        " ⠹   ├ Changelog 0.4",
         "   ↓ 12 more · 2 new",
     ]
 }
@@ -190,7 +190,7 @@ test "a tall window also lists the servers" {
     assert rows[2] == "▌  ● vps-frankfurt                   !2"
     assert rows[3] == "   ○ office                     offline"
     assert rows[5] == " › Filter…                       Ctrl+L"
-    assert rows.contains("    Translator German Sonnet        ·") && rows.contains("    Bookkeeper Sonnet               ·")
+    assert rows.contains("   @ Translator German Sonnet       ·") && rows.contains("   @ Bookkeeper Sonnet              ·")
     assert app.sidebar_rows(40, 49)[1].spans[0].hit is .Some(act) && act == Act.SelectServer("s0")
 }
 
@@ -275,7 +275,7 @@ test "the age of what waits changes by itself" {
     // Both ages turn over in a minute.
     assert app.wake_ms() == 65_000
     app.set_wall(tree_wall() + 60_000)
-    assert list_text(mut app, 32, 28).contains("  ! Release Helper Sonnet  3m")
+    assert list_text(mut app, 32, 28).contains(" ! @ Release Helper Sonnet 3m")
 }
 
 test "typing narrows the list without accents, Enter opens and Esc steps back" {
@@ -342,7 +342,7 @@ test "a short window scrolls the list and says what is above and below" {
     let _ = list_text(mut app, 32, 14)
     press(mut app, terminal.KEY_END)
     let end = list_text(mut app, 32, 14)
-    assert end[end.len() - 1] == "    Bookkeeper Sonnet       ·" && end[4].starts_with("   ↑ ")
+    assert end[end.len() - 1] == "   @ Bookkeeper Sonnet      ·" && end[4].starts_with("   ↑ ")
     // What waits does not scroll away.
     assert end[1] == " WAITING FOR YOU         Ctrl+O" && end.len() == 14
     press(mut app, terminal.KEY_HOME)
@@ -380,7 +380,7 @@ test "Right and Left open and close folders and threads" {
     let _ = app.focus_list()
     list_down_to(mut app, "Research")
     press(mut app, terminal.KEY_RIGHT)
-    assert !app.side.collapsed.contains("research") && list_text(mut app, 32, 40).contains("    Market Scout Sonnet")
+    assert !app.side.collapsed.contains("research") && list_text(mut app, 32, 40).contains("   @ Market Scout Sonnet")
     press(mut app, terminal.KEY_LEFT)
     assert app.side.collapsed.contains("research")
 
@@ -389,9 +389,9 @@ test "Right and Left open and close folders and threads" {
     press(mut app, terminal.KEY_LEFT)
     assert list_marked(mut app, 32, 40).contains("Release Helper Sonnet")
     let closed = list_text(mut app, 32, 40)
-    assert closed.contains("▌   ! Fix flaky deploy     2m") && !closed.contains("      Rollback plan         3")
+    assert closed.contains("▌!   └ Fix flaky deploy    2m") && !closed.contains("     ├ Rollback plan        3")
     press(mut app, terminal.KEY_RIGHT)
-    assert list_text(mut app, 32, 40).contains("      Rollback plan         3")
+    assert list_text(mut app, 32, 40).contains("     ├ Rollback plan        3")
     assert has(sent_commands(mut app), "threads release")
 
     // With nothing left to close, Left goes up to the folder.
@@ -427,11 +427,11 @@ test "the archive of the current chat opens, restores and closes" {
     let app = tree_demo()
     let _ = app.focus_list()
     // Opened by being current there is no archive row, opened by hand there is.
-    assert !list_text(mut app, 32, 40).contains("      Archived…")
+    assert !list_text(mut app, 32, 40).contains("     └ Archived…")
     // Right on a thread of the chat opens it by hand.
     list_down_to(mut app, "Changelog")
     press(mut app, terminal.KEY_RIGHT)
-    assert list_text(mut app, 32, 40).contains("      Archived…")
+    assert list_text(mut app, 32, 40).contains("     └ Archived…")
     let _ = app.take_commands()
 
     list_down_to(mut app, "Archived…")
@@ -439,19 +439,19 @@ test "the archive of the current chat opens, restores and closes" {
     assert has(sent_commands(mut app), "archived release")
     app.apply(.ArchivedThreads(obt_model.ArchivePage { owner: on("release"), threads: [tree_thread_of("done", "Old release", .Archived, 0)], has_more: false, older: false }))
     let open = list_text(mut app, 32, 40)
-    assert open.contains("      Old release") && open.contains("      Hide archived")
+    assert open.contains("     ├ Old release") && open.contains("     └ Hide archived")
     list_down_to(mut app, "Old release")
     press(mut app, terminal.KEY_ENTER)
     assert has(sent_commands(mut app), "restore release/done")
 
     let _ = app.perform(.ShowArchived)
-    assert !list_text(mut app, 32, 40).contains("      Old release")
+    assert !list_text(mut app, 32, 40).contains("Old release")
 }
 
 test "a name cut in the selected row is offered whole for the status row" {
     let app = tree_demo()
     let _ = app.focus_list()
-    list_down_to(mut app, "Germ")
+    list_down_to(mut app, "Translator Ger")
     assert app.list_full_name() == "Translator German Sonnet"
     press(mut app, terminal.KEY_UP)
     let _ = list_text(mut app, 32, 28)
@@ -463,7 +463,7 @@ test "the first visit of a server closes the folders that do not fit" {
     app.side.collapsed = []
     let rows = list_text(mut app, 32, 22)
     assert app.side.collapsed.contains("research") && !app.side.collapsed.contains("ops")
-    assert rows.contains("▌   ! Fix flaky deploy     2m") && !rows[rows.len() - 1].starts_with("   ↓")
+    assert rows.contains("▌!   ├ Fix flaky deploy    2m") && !rows[rows.len() - 1].starts_with("   ↓")
     // Only once: what the user opens later stays open.
     let _ = app.perform(.ToggleFolder("research"))
     let _ = list_text(mut app, 32, 22)

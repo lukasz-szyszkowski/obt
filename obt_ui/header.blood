@@ -17,6 +17,8 @@ priv struct Path {
     priv members: str
     priv waiting: str
     priv state: str
+    // The signs of the kinds, left out only when even short names do not fit.
+    priv signs: bool
 }
 
 /// Seconds until the next attempt; `None` when none is planned.
@@ -37,6 +39,14 @@ priv fn App.thread_step(app: App) -> str {
     let chat = app.current
     if !chat.is_main() { return app.chat_label(chat) }
     if app.features.threads && (chat.is_agent() || app.features.channel_threads) { "Main" } else { "" }
+}
+
+/// Name of the agent or channel on screen; its sign stands beside it. "" while there is none.
+priv fn App.header_owner(app: App) -> str {
+    let chat = app.current
+    if chat.owner_id.is_empty() { return "" }
+    if !chat.is_agent() && app.listed_channel(chat.owner_id) is .Some(c) { return app.channels[c].name.clone() }
+    app.owner_label(chat)
 }
 
 /// Members of the channel on screen; 0 elsewhere.
@@ -63,10 +73,16 @@ priv fn App.header_parts(app: App, p: Path, narrow: bool, permit: bool) -> (Line
     if !p.owner.is_empty() {
         left.add(" › ", dim())
         let scope: Scope = if app.current.is_agent() { .Agents } else { .Channels }
-        left.spans.push(step("${p.owner}${if deepest == 1 { " ▾" } else { more }}", St { bold: deepest == 1 }, .Palette(scope)))
+        let (sign, sign_st) = owner_sign(app.current)
+        if p.signs { left.spans.push(step("$sign ", sign_st, .Palette(scope))) }
+        let name_st = St { ink: if app.current.is_agent() { .Plain } else { .Channel }, bold: deepest == 1 }
+        left.spans.push(step("${p.owner}${if deepest == 1 { " ▾" } else { more }}", name_st, .Palette(scope)))
     }
     if !p.thread.is_empty() {
-        left.add(" › ", dim())
+        // The sign of a thread already says that it lies under what stands before it.
+        left.add(if p.signs { " " } else { " › " }, dim())
+        let (sign, sign_st) = thread_sign(true)
+        if p.signs { left.spans.push(step("$sign ", sign_st, .Palette(.Threads))) }
         left.spans.push(step("${p.thread} ▾", St { bold: true }, .Palette(.Threads)))
     }
 
@@ -107,28 +123,34 @@ pub fn App.header_row(mut app: App, cols: u64) -> Line {
     }
     let p = Path {
         server: if app.server_name.is_empty() { "No server" } else { app.server_name.clone() },
-        owner: if app.current.owner_id.is_empty() { "" } else { app.owner_label(app.current) },
+        owner: app.header_owner(),
         thread: if app.current.owner_id.is_empty() { "" } else { app.thread_step() },
         members: if members > 0 { "$members ${if members == 1 { "member" } else { "members" }}" } else { "" },
         waiting: if waiting.len() == 0 { "" } else if narrow { "${waiting.len()}" } else { "${waiting.len()} waiting" },
         state: move state,
+        signs: true,
     }
+    // A name is always cut from its whole form, so that it does not get two ellipses.
+    let server = p.server.clone()
+    let owner = p.owner.clone()
+    let thread = p.thread.clone()
     // One way of saving room after another, until the row fits.
-    for way in 0..9u64 {
+    for way in 0..10u64 {
         let (left, right) = app.header_parts(p, narrow, permit)
         let need = left.cols(app.wm) + right.cols(app.wm) + 1
         if need <= cols { break }
         let over = need - cols
         match way {
-            0 => p.thread = app.shorter(p.thread, over, 14),
-            1 => p.server = app.shorter(p.server, over, 8),
+            0 => p.thread = app.shorter(thread, app.over_of(thread, p.thread, over), 14),
+            1 => p.server = app.shorter(server, app.over_of(server, p.server, over), 8),
             2 => { if app.link == .Online { p.state = "" } else if app.link == .Offline { p.state = "offline" } },
             3 => { if waiting.len() > 0 { p.waiting = "${waiting.len()}" } },
             4 => p.members = "",
-            5 => p.owner = app.shorter(p.owner, over, 12),
-            6 => p.thread = app.shorter(p.thread, over, 6),
-            7 => p.server = app.shorter(p.server, over, 3),
-            _ => p.owner = app.shorter(p.owner, over, 4),
+            5 => p.owner = app.shorter(owner, app.over_of(owner, p.owner, over), 12),
+            6 => p.thread = app.shorter(thread, app.over_of(thread, p.thread, over), 6),
+            7 => p.server = app.shorter(server, app.over_of(server, p.server, over), 3),
+            8 => p.signs = false,
+            _ => p.owner = app.shorter(owner, app.over_of(owner, p.owner, over), 4),
         }
     }
     let (left, right) = app.header_parts(p, narrow, permit)
@@ -139,6 +161,11 @@ pub fn App.header_row(mut app: App, cols: u64) -> Line {
     columns(left, 0, cols, app.wm)
 }
 
+/// Columns `whole` must lose to be `over` narrower than `now`, its form on screen.
+priv fn App.over_of(app: App, whole: str, now: str, over: u64) -> u64 {
+    over + ui.tokens.str_width_with(whole, app.wm).saturating_sub(ui.tokens.str_width_with(now, app.wm))
+}
+
 /// `text` made `over` columns shorter, but not below `least`.
 priv fn App.shorter(app: App, text: str, over: u64, least: u64) -> str {
     let now = ui.tokens.str_width_with(text, app.wm)
@@ -146,8 +173,9 @@ priv fn App.shorter(app: App, text: str, over: u64, least: u64) -> str {
     app.name_fit(text, std.num.max<u64>(now.saturating_sub(over), least))
 }
 
-priv fn hint_span(h: Hint) -> Span {
-    Span { text: "${h.keys} ${h.short}", st: dim(), hit: h.act.clone() }
+/// The keys stand out from what they do; a click on either does it.
+priv fn hint_spans(h: Hint) -> (Span, Span) {
+    (Span { text: h.keys.clone(), st: St { ink: .Accent }, hit: h.act.clone() }, Span { text: " ${h.short}", st: dim(), hit: h.act.clone() })
 }
 
 /// The last row: what the place with the focus offers on the left, the way to everything else on
@@ -161,7 +189,9 @@ pub fn App.footer_row(app: App, cols: u64) -> Line {
     let end = blank()
     for i in 0..right.len() {
         if i > 0 { end.add(" · ", dim()) }
-        end.spans.push(hint_span(right[i]))
+        let (keys, what) = hint_spans(right[i])
+        end.spans.push(move keys)
+        end.spans.push(move what)
     }
     end.add(" ", St {})
     let room = cols.saturating_sub(end.cols(app.wm) + 2)
@@ -172,7 +202,7 @@ pub fn App.footer_row(app: App, cols: u64) -> Line {
         l.add("Ctrl+C again to quit", St { ink: .Warn, bold: true })
     } else if app.undo_live() {
         l.add("${app.undo_word()}. ", St {})
-        l.spans.push(Span { text: "Ctrl+Z undo", st: St { bold: true }, hit: .Some(.Undo) })
+        l.spans.push(Span { text: "Ctrl+Z undo", st: St { ink: .Accent, bold: true }, hit: .Some(.Undo) })
     } else if app.panel == .None && app.link == .Offline {
         l.spans.push(Span { text: "Ctrl+R reconnect now", st: dim(), hit: .Some(.Reconnect) })
     } else if !full.is_empty() {
@@ -180,11 +210,12 @@ pub fn App.footer_row(app: App, cols: u64) -> Line {
     } else {
         let first = true
         for h in app.footer_items() {
-            let s = hint_span(h)
-            let need = ui.tokens.str_width_with(s.text, app.wm) + if first { 0 } else { 3 }
+            let (keys, what) = hint_spans(h)
+            let need = ui.tokens.str_width_with(keys.text, app.wm) + ui.tokens.str_width_with(what.text, app.wm) + if first { 0 } else { 3 }
             if l.cols(app.wm) + need > room { break }
             if !first { l.add(" · ", dim()) }
-            l.spans.push(move s)
+            l.spans.push(move keys)
+            l.spans.push(move what)
             first = false
         }
         // Typing narrows the list; nothing else on the screen says so once the filter has a caret.

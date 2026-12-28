@@ -68,7 +68,10 @@ test "a thread that waits for its turn says why, in the list and in the conversa
     app.switch_to(tree_side("a1", "deps"))
     assert draw(mut t, mut app).contains("Waiting: 2 threads already running")
     let _ = app.focus_list()
-    let row = screen_line(draw(mut t, mut app), "⋮ Audit deps")
+    let row = ""
+    for l in draw(mut t, mut app).lines() {
+        if l.contains("⋮") && l.contains("Audit deps") { row = l.clone() }
+    }
     assert row.contains("Waiting: 2 threads already running")
     app.switch_to(tree_side("a1", "later"))
     assert draw(mut t, mut app).contains("Waiting: usage limit reached")
