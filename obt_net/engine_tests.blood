@@ -1328,3 +1328,38 @@ test "once the own id is known, a sender whose name is the account's e-mail is n
         assert page_senders(h) == "own:: other:m-2:user@example.com reply::"
     }
 }
+
+test "a server opened before the answer for the last one came asks for its own at once" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        saved_session()?
+        let desk = Desk.new(TEST_DIR)
+        desk.work(.Open)
+        desk.work(.Lend(0, TEST_HOST))
+        let e = Engine.new()
+        e.open(TEST_HOST, "Server", 1, false)
+        e.tick()
+        assert borrows(mut e) == 1
+        e.open(OTHER_HOST, "Other", 2, false)
+        e.tick()
+        assert borrows(mut e) == 1
+        // The late answer is for the server that was left: nothing is dialled or asked for again.
+        for said in desk.take_said() {
+            if said is .Lent(_, lent) { e.leased(lent) }
+        }
+        assert e.phase == Phase.Leasing && e.pass is .None && e.take_actions().len() == 0
+        desk.work(.Lend(0, OTHER_HOST))
+        for said in desk.take_said() {
+            if said is .Lent(_, lent) { e.leased(lent) }
+        }
+        assert e.phase == Phase.Signaling && e.pass is .Some(_)
+    }
+}
+
+/// How often the actions ask for what is needed to reach a server.
+priv fn borrows(mut e: Engine) -> u64 {
+    let n: u64 = 0
+    for a in e.take_actions() {
+        if a is .Borrow { n += 1 }
+    }
+    n
+}

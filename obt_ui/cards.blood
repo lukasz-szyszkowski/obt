@@ -253,6 +253,7 @@ pub fn App.input_resolved(mut app: App, owner: obt_model.ChatRef, request_id: st
     while app.find_ask(owner, request_id) is .Some(c) {
         let _ = app.take_ask(c, request_id)
     }
+    app.wait_over(request_id)
 }
 
 /// Whether any conversation of the agent or channel waits for an approval, and for an answer.
@@ -725,6 +726,7 @@ priv fn App.decide(mut app: App, c: u64, allow: bool, by_key: bool) {
     let id = app.chats[c].cards.asks[0].request_id.clone()
     app.emit(.AnswerApproval(app.chats[c].cards.asks[0].server_id.clone(), id.clone(), allow))
     let _ = app.take_ask(c, id)
+    app.wait_over(id)
 }
 
 /// Answering by a click: allowing takes two.
@@ -897,6 +899,7 @@ priv fn App.query_key(mut app: App, c: u64, k: Key) -> bool {
             let id = app.chats[c].cards.asks[0].request_id.clone()
             app.emit(.AnswerPrompt(app.chats[c].cards.asks[0].server_id.clone(), id.clone(), app.chats[c].cards.asks[0].query.answers.clone()))
             let _ = app.take_ask(c, id)
+            app.wait_over(id)
             true
         },
     }

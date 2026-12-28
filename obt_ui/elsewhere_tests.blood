@@ -273,3 +273,52 @@ test "servers with names alike are told apart in the list" {
     for l in screen.lines() { if l.contains("· bui") { rows.push(l.clone()) } }
     assert rows.len() == 2 && rows[0].contains("one ") && rows[1].contains("two ")
 }
+
+test "a server left before its cards came keeps what waits there, with its age" {
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK - 120_000), waits("8", on("a1"), "Tester", .Question, CLOCK - 60_000)], 3))
+    // Known from an earlier visit, so its counts are remembered.
+    app.choose_server(1)
+    arrives(mut app, "vps")
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request("a2", "7", "ls") })
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: request("a1", "8", "ls") })
+    app.choose_server(0)
+    assert app.servers[1].waiting.len() == 2
+    // Left while connecting, then again with the agents there but no card yet.
+    for online in [false, true] {
+        app.choose_server(1)
+        if online { arrives(mut app, "vps") }
+        app.set_wall(app.wall_ms + 5000)
+        app.choose_server(0)
+        assert app.servers[1].waiting.len() == 2
+    }
+    // One settled before its card came is gone.
+    app.choose_server(1)
+    arrives(mut app, "vps")
+    app.receive(obt_model.Incoming { server_id: "s2", epoch: app.epoch, event: .InputResolved(on("a1"), "8") })
+    app.choose_server(0)
+    assert app.servers[1].waiting.len() == 1
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, app.wall_ms)], 3))
+    assert app.waiting_elsewhere()[0].ask.since_ms == CLOCK - 120_000
+    // After a while on the server only its cards count.
+    app.choose_server(1)
+    arrives(mut app, "vps")
+    app.set_now(app.now_ms + 60_000)
+    app.choose_server(0)
+    assert app.servers[1].waiting.len() == 0
+}
+
+test "a waiting row of a server that is gone from the list says so and goes away" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.apply(told("s2", "vps", [waits("7", on("a2"), "Release Bot", .Approval, CLOCK)], 0))
+    let y = row_of(draw(mut t, mut app), "· vps").to_u32()
+    // The list arrives without the server between the frame and the click.
+    app.apply(.Servers([server("s1", "home", .Unknown), server("s3", "office", .Unknown)]))
+    let _ = sent_commands(mut app)
+    let _ = mouse(mut app, terminal.MOUSE_PRESS, 8, y)
+    let _ = mouse(mut app, terminal.MOUSE_RELEASE, 8, y)
+    let screen = draw(mut t, mut app)
+    assert screen.contains("no longer on your account") && !screen.contains("· vps")
+    assert app.server_id == "s1" && app.current == on("a1") && !has(sent_commands(mut app), "server ")
+}

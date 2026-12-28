@@ -47,6 +47,8 @@ pub struct App {
     pub offline_ms: u64
     // When the selected server was chosen.
     pub connect_ms: u64
+    // When the selected server was first online since it was selected.
+    online_ms: Option<u64>
     // Whether the selected server has sent its agents.
     pub listed: bool
     // Conversations opened on this server, the latest last. Showing one marks it as read, so the
@@ -143,6 +145,7 @@ pub fn App.new(prefix: str) -> App {
         retry_s: 0,
         offline_ms: 0,
         connect_ms: 0,
+        online_ms: .None,
         listed: false,
         opened: [],
         restoring: false,
@@ -789,6 +792,7 @@ pub fn App.choose_server(mut app: App, i: u64) {
     if app.servers[i].id != app.server_id {
         app.park()
         app.drop_server()
+        app.online_ms = .None
     }
     app.server_id = app.servers[i].id.clone()
     app.server_name = app.servers[i].name.clone()
@@ -810,6 +814,7 @@ pub fn App.choose_server(mut app: App, i: u64) {
 
 priv fn App.online(mut app: App, name: str) {
     let was_offline = app.link == .Offline
+    if app.online_ms is .None { app.online_ms = .Some(app.now_ms) }
     app.server_name = clean_line(name)
     app.link = .Online
     app.screen = .Chats

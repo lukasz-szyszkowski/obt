@@ -782,3 +782,27 @@ test "commands for a server that is gone from the list bring the list back" {
         assert count(w.log.events, "Servers") == 2
     }
 }
+
+test "a watched server where nothing waits reports as soon as its last list came" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        let h = w.host("host-2")
+        h.muted = "/v1/agent-prompts/list"
+        w.set_host("host-2", h)
+        w.on_first(["host-2", "host-3"])?
+        w.wait(3500)?
+        assert w.phase("host-2") == Phase.Online && !w.summary("host-2").live
+        // The empty list comes last, by itself.
+        let h = w.host("host-2")
+        for i in 0..h.requests.len() {
+            if h.requests[i].contains("prompts/list") { respond(mut h, h.ids[i], r#"{"prompts":[]}"#)? }
+        }
+        w.set_host("host-2", h)
+        w.run_engine(w.slot("host-2"))?
+        w.settle()?
+        w.wait(500)?
+        assert w.summary("host-2").live && w.summary("host-2").state == .Online
+        // So the next one does not wait for the limit.
+        assert w.slot("host-3") != LINES
+    }
+}

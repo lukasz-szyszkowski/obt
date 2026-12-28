@@ -5,6 +5,8 @@ namespace obt_ui
 
 /// Servers remembered by last use.
 const USED_LIMIT: u64 = 20
+/// The cards of a server follow its lists; after this long online, all of them are there.
+const CARDS_MS: u64 = 10_000
 
 /// A request on a server that is not selected.
 pub struct Elsewhere {
@@ -85,6 +87,8 @@ pub fn App.go_elsewhere(mut app: App, server_id: str, to: obt_model.ChatRef) {
         app.sought = if request.is_empty() { .None } else { .Some(Sought { request_id: request, chat }) }
         return
     }
+    // The row was drawn before the list came without the server; the next frame has it no more.
+    app.tell("This server is no longer on your account.")
 }
 
 /// Follows the request the user came for to the thread it belongs to, once that is known. Going
@@ -110,6 +114,36 @@ fn App.follow_sought(mut app: App) {
             }
             return
         }
+    }
+}
+
+/// What waits on the selected server. Until its cards had time to come, that is also what was known
+/// of it before it was selected.
+fn App.waits_here(app: App) -> Vec<obt_model.Waiting> {
+    let out = app.waiting()
+    if app.online_ms is .Some(at) && app.now_ms >= at + CARDS_MS { return out }
+    for s in app.servers {
+        if s.id != app.server_id { continue }
+        for w in s.waiting {
+            let shown = false
+            for o in out {
+                if o.request_id == w.request_id { shown = true }
+            }
+            if !shown { out.push(w.clone()) }
+        }
+    }
+    out
+}
+
+/// The request was answered or settled: what was known before does not count any more.
+fn App.wait_over(mut app: App, request_id: str) {
+    for i in 0..app.servers.len() {
+        if app.servers[i].id != app.server_id { continue }
+        let left: Vec<obt_model.Waiting> = []
+        for w in app.servers[i].waiting {
+            if w.request_id != request_id { left.push(w.clone()) }
+        }
+        app.servers[i].waiting = move left
     }
 }
 

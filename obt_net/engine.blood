@@ -282,6 +282,8 @@ pub fn Engine.leave(mut e: Engine) needs { http.Client } {
     e.fail_outbox()
     e.watch = Watching.new()
     e.pass = .None
+    // An answer still under way is for this server; the next one asks for its own.
+    e.borrowing = false
     e.server = ""
     e.name = ""
     e.retry_at_ms = NEVER
@@ -362,25 +364,22 @@ fn Engine.connect(mut e: Engine) {
 
 /// The answer to `Borrow`: what is needed to reach the server, or why it is not to be had.
 pub fn Engine.leased(mut e: Engine, lent: Lent) needs { http.Client, std.sys.Clock, std.sys.Random } {
+    // Late, for a server that was left: the answer for this one still comes.
+    let about = match lent {
+        .Granted(loan) => loan.server.clone(),
+        .Refused(server, _) => server.clone(),
+    }
+    if about != e.server { return }
     e.borrowing = false
     if e.phase != Phase.Leasing { return }
     match lent {
         .Granted(loan) => {
-            // The connection was opened for another server meanwhile.
-            if loan.server != e.server {
-                e.connect()
-                return
-            }
             e.email = loan.email.clone()
             e.name = loan.name.clone()
             e.pass = .Some(loan.pass.clone())
             e.dial(loan.key_pem)
         },
-        .Refused(server, error) => {
-            if server != e.server {
-                e.connect()
-                return
-            }
+        .Refused(_, error) => {
             // Signing out is told by the desk and closes this connection.
             if error.code == SERVER_GONE { e.fatal(error.message) } else { e.refused(error) }
         },
@@ -902,6 +901,8 @@ fn Engine.accept(mut e: Engine, want: Want, body: str)
         .Cancel { agent_id } => e.fetch_queue(agent_id)?,
         .PromptList => {
             e.watch.asked = true
+            // An empty list tells nothing else, but the summary may have waited for it.
+            e.watch.changed = true
             let list = std.json.Cursor.new(body).field("prompts")?
             let current: Map<str, bool> = Map.new()
             while list.next_elem()? is .Some(item) {

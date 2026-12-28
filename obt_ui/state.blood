@@ -294,7 +294,7 @@ priv fn App.note_server(mut app: App, leaving: bool) {
     for c in app.channels {
         if !c.archived { unread += c.unread }
     }
-    let waiting = app.waiting().len()
+    let waiting = app.waits_here().len()
     // The time alone is not a change worth writing.
     if leaving || unread != app.saved.servers[i].unread || waiting != app.saved.servers[i].waiting {
         app.saved.servers[i].unread = unread
@@ -331,7 +331,7 @@ pub fn App.park(mut app: App) {
         if app.saved.servers[m].seen_ms == 0 { continue }
         app.servers[j].unread = app.saved.servers[m].unread
         app.servers[j].seen_ms = app.saved.servers[m].seen_ms
-        app.servers[j].waiting = app.waiting()
+        app.servers[j].waiting = app.waits_here()
     }
 }
 
