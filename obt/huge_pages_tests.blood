@@ -1,0 +1,10 @@
+namespace obt
+
+@target(os: "linux")
+test "the process asks for no huge pages" {
+    let get_thp_disable: i32 = 42
+    provide { HugePagesSys } {
+        huge_pages_off()
+        assert HugePagesSys.prctl(get_thp_disable, 0, 0, 0, 0) == 1
+    }
+}

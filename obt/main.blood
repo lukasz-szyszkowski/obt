@@ -3,6 +3,7 @@ namespace obt
 // The network runs in its own task. The interface owns the terminal and this thread.
 
 pub fn main() -> u8 {
+    provide { HugePagesSys } { huge_pages_off() }
     provide {
         http.Client.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
         terminal.TermWakeSys,

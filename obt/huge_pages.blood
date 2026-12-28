@@ -1,0 +1,18 @@
+namespace obt
+
+// Linux set to use huge pages everywhere may back each thread's small block pool, 1 MiB of which
+// it uses a few KiB, and its stack with whole 2 MiB pages. obt has over ten threads, so on such a
+// system most of its memory was pages it never touched: 33 MB resident instead of 14 MB.
+
+priv const PR_SET_THP_DISABLE: i32 = 41
+
+priv shareable extern service HugePagesSys {
+    @target(os: "linux")
+    fn prctl(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 = "prctl";
+}
+
+/// Asks Linux for no transparent huge pages in this process. Call it before other threads start.
+/// A kernel that refuses costs memory and nothing else, so the answer is ignored.
+priv fn huge_pages_off() needs { HugePagesSys } {
+    if std.os.target() is .Linux { let _ = HugePagesSys.prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) }
+}

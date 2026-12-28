@@ -1,7 +1,7 @@
 Package {
     name: "obt"
     entry: "obt.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["prctl"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "obt_model" }
