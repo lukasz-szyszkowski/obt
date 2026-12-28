@@ -9,6 +9,19 @@ namespace obt_net
 const WATCH_GAP_MS: u64 = 5000
 const WATCH_PAUSE_MS: u64 = 5000
 const WATCH_PAUSE_MAX_MS: u64 = 300000
+/// How long the summary waits for the parts of its count that did not come. Less than the turn of
+/// a server in the hub.
+const WATCH_PARTS_MS: u64 = 10000
+
+/// Parts of the unread count that arrived or were refused on this connection, watched or not.
+@derive(Copy)
+struct Parts {
+    side_threads: bool
+    channels: bool
+    channel_threads: bool
+}
+
+fn no_parts() -> Parts { Parts { side_threads: false, channels: false, channel_threads: false } }
 
 /// What the client says it can do for a watched server. The host picks the events by this list:
 /// without the capabilities of steps, progress, side threads, folders and pages it does not send
@@ -26,12 +39,17 @@ pub struct Watching {
     counted: bool
     /// The prompt list arrived, or the host has none.
     asked: bool
+    parts: Parts
+    /// When the summary stops waiting for the parts that are missing.
+    parts_by_ms: u64
+    /// The first request after the server was selected again; "" once it is answered.
+    first_request: str
     /// When each request was first seen, by request id.
     since: Map<str, u64>
 }
 
 fn Watching.new() -> Watching {
-    Watching { on: false, changed: false, state: .Unknown, told: .None, counted: false, asked: false, since: Map.new() }
+    Watching { on: false, changed: false, state: .Unknown, told: .None, counted: false, asked: false, parts: no_parts(), parts_by_ms: NEVER, first_request: "", since: Map.new() }
 }
 
 /// The longest pause before the next attempt: 5 s, doubling up to 5 minutes. `lost` takes between a
@@ -58,7 +76,9 @@ pub fn Engine.demote(mut e: Engine) needs { std.sys.Clock, std.sys.Random } {
     e.calls = Map.new()
     e.threads_rest()
     let state = e.watch.state
+    let parts = e.watch.parts
     e.watch = Watching.new()
+    e.watch.parts = parts
     e.watch.on = true
     e.watch.state = state
     e.watch.counted = e.have_agents
@@ -66,6 +86,7 @@ pub fn Engine.demote(mut e: Engine) needs { std.sys.Clock, std.sys.Random } {
     e.watch.changed = true
     // The host learns with the next request that it can send less.
     if e.phase == Phase.Online {
+        e.watch.parts_by_ms = now_ms() + WATCH_PARTS_MS
         try {
             e.fetch_agents()?
             e.flush_team()?
@@ -95,6 +116,7 @@ pub fn Engine.promote(mut e: Engine, epoch: u64) needs { std.sys.Clock, std.sys.
     e.channels.told_channels = ""
     e.channels.told_threads = Map.new()
     e.layout.loaded = false
+    e.watch.first_request = "r${e.next_request}"
     try {
         e.introduce()?
         // What is known shows at once; the lists that were just asked for follow.
@@ -107,6 +129,7 @@ pub fn Engine.promote(mut e: Engine, epoch: u64) needs { std.sys.Clock, std.sys.
 
 /// The connection of a watched server is ready: only what the summary needs is asked for.
 fn Engine.watch_online(mut e: Engine) needs { std.sys.Clock } fails { LinkError } {
+    e.watch.parts_by_ms = now_ms() + WATCH_PARTS_MS
     e.refresh_all()?
     if e.layout.hides { e.layout_request("hidden", HIDDEN_PATH, "{}")? }
     e.channels_online()?
@@ -153,6 +176,7 @@ fn Engine.watch_lost(mut e: Engine) {
     e.fail_unsent()
     e.watch.counted = false
     e.watch.asked = false
+    e.watch.parts_by_ms = NEVER
     e.watch.changed = true
 }
 
@@ -164,9 +188,43 @@ fn Engine.fail_unsent(mut e: Engine) {
     e.channels_give_back()
 }
 
+/// Whether nothing of the unread count is still on its way.
+fn Engine.watch_complete(e: Engine) -> bool {
+    let parts = e.watch.parts
+    let side = parts.side_threads || !e.features.thread_reads || e.threads.no_unread_route
+    let threads = parts.channel_threads || e.channels.thread_support == ThreadSupport.No
+    side && (!e.channels.supported || (parts.channels && threads))
+}
+
+/// When the summary stops waiting for missing parts; NEVER while it does not wait.
+fn Engine.watch_due(e: Engine) -> u64 {
+    if e.watch.on { e.watch.parts_by_ms } else { NEVER }
+}
+
+/// A part that does not come must not hide the rest: from now on the summary does without it.
+fn Engine.watch_tick(mut e: Engine, now: u64) {
+    if now < e.watch_due() { return }
+    e.watch.parts_by_ms = NEVER
+    e.watch.parts = Parts { side_threads: true, channels: true, channel_threads: true }
+    e.watch.changed = true
+}
+
+/// The host takes the wanted events from the requests, but a snapshot is asked for on another
+/// channel, which may be ahead of them: the running steps would not come. The first reply proves
+/// that the host knows by now.
+fn Engine.watch_known(mut e: Engine, id: str) fails { LinkError } {
+    if e.watch.on || e.watch.first_request != id { return }
+    e.watch.first_request = ""
+    if e.team is .Some(team) {
+        let copy = team.clone()
+        copy.ask_runtime_snapshot()?
+        e.team = .Some(copy)
+    }
+}
+
 /// Whether the summary says how things are now.
 fn Engine.watch_live(e: Engine) -> bool {
-    e.phase == Phase.Online && e.have_agents && e.watch.counted && e.watch.asked
+    e.phase == Phase.Online && e.have_agents && e.watch.counted && e.watch.asked && e.watch_complete()
 }
 
 fn Engine.watch_waiting(e: Engine, request_id: str, chat: obt_model.ChatRef, agent_id: str, kind: obt_model.WaitKind) -> obt_model.Waiting {
@@ -239,6 +297,7 @@ pub fn Engine.watch_tell(mut e: Engine) needs { std.sys.Clock } {
     let state: obt_model.ServerState = if live { .Online } else if e.watch.state == .Online { .Connecting } else { e.watch.state }
     let next = obt_model.Server { id: e.server.clone(), name: e.name.clone(), state, live, unread: 0, waiting: [], seen_ms: 0 }
     if live {
+        e.watch.parts_by_ms = NEVER
         next.unread = e.watch_unread()
         next.waiting = e.watch_asks()
         next.seen_ms = watch_wall_ms()

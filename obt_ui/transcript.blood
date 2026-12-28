@@ -25,8 +25,9 @@ pub fn App.set_zone(mut app: App, seconds_east: i64) {
 
 /// The running turn of an agent in one line.
 priv fn App.activity_row(mut app: App, c: u64, width: u64) -> Line {
-    if app.chats[c].since_ms == 0 { app.chats[c].since_ms = app.now_ms }
-    let seconds = (app.now_ms.saturating_sub(app.chats[c].since_ms) + app.chats[c].before_ms) / 1000
+    // Without a known start there is no time to show: hosts do not tell it for threads.
+    let timed = app.chats[c].since_ms > 0
+    let seconds = if timed { (app.now_ms.saturating_sub(app.chats[c].since_ms) + app.chats[c].before_ms) / 1000 } else { 0u64 }
     app.chats[c].elapsed_s = seconds
 
     let asking = if app.current == app.chats[c].chat { app.card_chat() } else { Option<u64>.None }
@@ -41,7 +42,7 @@ priv fn App.activity_row(mut app: App, c: u64, width: u64) -> Line {
         l.add("${app.spinner()} ", St { ink: .Accent, bold: true })
         l.add("Working", St { ink: .Accent, bold: true })
     }
-    l.add(" · ${duration_text(seconds)}", dim())
+    if timed { l.add(" · ${duration_text(seconds)}", dim()) }
     if app.armed_esc { l.add(" · Esc again to stop", St { ink: .Warn, bold: true }) }
 
     let n = app.chats[c].steps.len()

@@ -50,6 +50,8 @@ pub struct ThreadsState {
     loading: bool
     dirty: bool
     revision: u64
+    /// The running turn of the page on screen.
+    turn: str
     /// What `threads_tick` asks for; agents.
     wanted_lists: Set<str>
     wanted_counts: Set<str>
@@ -77,6 +79,7 @@ pub fn ThreadsState.new() -> ThreadsState {
         loading: false,
         dirty: false,
         revision: 0,
+        turn: "",
         wanted_lists: Set.new(),
         wanted_counts: Set.new(),
         wanted_unread: false,
@@ -545,6 +548,8 @@ fn Engine.threads_answer(mut e: Engine, op: str, key: str, body: str) needs { st
             e.emit(obt_model.Event.PageLoaded(move page))
         },
         "unread" => {
+            e.watch.parts.side_threads = true
+            e.watch.changed = true
             let counts: Map<str, Map<str, u64>> = Map.new()
             for agent_json in items(json, "agents")? {
                 let agent = std.json.Cursor.new(agent_json)
@@ -639,6 +644,8 @@ fn Engine.threads_refused(mut e: Engine, op: str, key: str, status: u64, why: st
             }
         },
         "unread" => {
+            e.watch.parts.side_threads = true
+            e.watch.changed = true
             if !missing {
                 e.threads.wanted_unread = true
                 e.retry_counts()
@@ -725,9 +732,11 @@ fn Engine.threads_left(mut e: Engine) {
     e.threads.revision = 0
 }
 
-/// Shows the running steps of a side thread when it is the one on screen.
-fn Engine.threads_steps(mut e: Engine, agent: str, host_thread_id: str, lines: Vec<obt_model.Step>) {
+/// Shows the running steps of a side thread when it is the one on screen. Until its agent's list
+/// comes, only the turn of the page tells which thread the host means.
+fn Engine.threads_steps(mut e: Engine, agent: str, host_thread_id: str, turn: str, lines: Vec<obt_model.Step>) {
     let chat = e.thread_chat(obt_model.ChatRef.unknown(obt_model.ChatRef.main(agent), host_thread_id))
+    if chat.is_unknown() && e.threads.loaded && !turn.is_empty() && turn == e.threads.turn { chat = e.threads.open.clone() }
     if chat == e.threads.open { e.emit(obt_model.Event.TurnSteps(move chat, lines.clone())) }
 }
 
@@ -892,7 +901,14 @@ fn Engine.side_thread_created(mut e: Engine, i: u64, task: ThreadTask) {
 }
 
 fn Engine.thread_start_answered(mut e: Engine, client_id: str, task: ThreadTask) {
-    if e.find_thread_start(client_id) is .Some(i) { e.side_thread_created(i, task) }
+    let Some(i) = e.find_thread_start(client_id) else { return }
+    let agent = e.threads.starting[i].agent_id.clone()
+    e.side_thread_created(i, task)
+    // No list will announce a turn that is known from the start.
+    let tasks = e.thread_tasks(agent)
+    if find_thread_task(tasks, task.thread.id) is .Some(at) && !tasks[at].thread.turn_id.is_empty() {
+        e.emit(obt_model.Event.TurnStarted(side_thread_chat(agent, task.thread.id), tasks[at].thread.turn_id.clone()))
+    }
 }
 
 /// The list read after a lost reply: the thread may be among the new ones.
@@ -1030,6 +1046,7 @@ fn Engine.show_side_page(mut e: Engine, move page: obt_model.Page) {
     // The reply does not say whether there is more: the first request for older messages does.
     page.older_cursor = if e.features.older_pages && page.messages.len() > 0 { page.messages[0].id.clone() } else { "" }
     let turn = page.active_turn_id.clone()
+    e.threads.turn = turn.clone()
     e.emit(obt_model.Event.PageLoaded(move page))
     let lines = e.steps.get(turn) ?? []
     if lines.len() > 0 { e.emit(obt_model.Event.TurnSteps(e.threads.open.clone(), lines)) }

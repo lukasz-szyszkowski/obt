@@ -626,3 +626,54 @@ test "unread counts that could not be read are asked for again" {
         assert thread_requests(h, THREAD_READS) == 0
     }
 }
+
+test "steps of the thread on screen show although the list of threads is still on its way" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(TASK_LIST.clone(), thread_list_json([thread_task_json("k1", "running", "t1", "")]))
+        h.answers.insert(TASK_READ.clone(), thread_snapshot_json(5, "t1", "m5", "hello"))
+        h.muted = TASK_LIST.clone()
+        let e = connected(mut h)?
+        command(mut e, mut h, obt_model.Command.OpenChat(side_thread_chat("a1", "k1")))?
+        forget_seen(mut h)
+        host_event(mut e, mut h, running_steps_event("th-k1", "t1", "make"))?
+        assert count(h.events, "TurnSteps a1/k1 make") == 1
+        // Another thread's stay out of it.
+        host_event(mut e, mut h, running_steps_event("th-k3", "t3", "ls"))?
+        assert count_containing(h.events, "TurnSteps") == 1
+    }
+}
+
+test "back on a server the running steps are asked for once more when the host knows what is wanted" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        let e = connected(mut h)?
+        e.demote()
+        pass(mut e, mut h, 1000)?
+        // The request goes on another channel than the one that brings the capabilities, and may overtake them.
+        h.muted = "/v1/agents"
+        h.snapshots = 0
+        forget_seen(mut h)
+        e.promote(2)
+        pump(mut e, mut h)?
+        assert h.snapshots == 1
+        respond(mut h, h.ids[0], THREAD_AGENTS)?
+        pump(mut e, mut h)?
+        assert h.snapshots == 2
+        respond(mut h, h.ids[1], "{}")?
+        pump(mut e, mut h)?
+        assert h.snapshots == 2
+    }
+}
+
+test "the turn of a thread started here is announced although the reply already names it" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = threaded_host()
+        h.answers.insert(TASK_START.clone(), thread_task_json("k5", "running", "t5", ""))
+        let e = connected(mut h)?
+        open_thread_list(mut e, mut h)?
+        forget_seen(mut h)
+        send_first_message(mut e, mut h, "u-5")?
+        assert count_containing(h.events, "TurnStarted a1/k5") == 1
+    }
+}

@@ -86,6 +86,8 @@ pub struct App {
     // Equal to `notice` when that is only news, which goes with the next key.
     pub info: str
     pub outbox: Vec<Outgoing>
+    // Running turns of the servers that were left.
+    priv ran: Vec<Ran>
     pub commands: Vec<obt_model.Command>
     pub now_ms: u64
     pub wall_ms: u64
@@ -169,6 +171,7 @@ pub fn App.new(prefix: str) -> App {
         notice: "",
         info: "",
         outbox: [],
+        ran: [],
         commands: [],
         now_ms: 0,
         wall_ms: 0,
@@ -523,6 +526,7 @@ priv fn App.sign_out(mut app: App) {
     app.server_id = ""
     app.server_name = ""
     app.outbox = []
+    app.ran = []
 }
 
 /// The account service ended the session. Nothing is lost: the drafts and the last place are
@@ -636,6 +640,7 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
         .PageLoaded(page) => {
             let c = app.chat_at(page.chat)
             app.chats[c].apply_page(move page, app.view_w, app.view_h.to_i64())
+            app.resume_turn(c)
             if app.chats[c].before_ms > 0 && app.chats[c].since_ms == 0 { app.chats[c].since_ms = app.now_ms }
         },
         .OlderFailed(chat, reason) => {

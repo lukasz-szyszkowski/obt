@@ -295,12 +295,8 @@ pub fn decode_approval(c: std.json.Cursor) -> obt_model.Approval fails { std.jso
 fn decode_steps(c: std.json.Cursor) -> Vec<obt_model.Step> fails { std.json.Bad, LinkError } {
     let out: Vec<obt_model.Step> = []
     for item_json in items(c, "steps")? {
-        let item = std.json.Cursor.new(item_json)
-        out.push(obt_model.Step {
-            call_id: text_or(item, "callId")?,
-            detail: text_or(item, "detail")?,
-            error: text_or(item, "error")?,
-        })
+        let step = step_of(std.json.Cursor.new(item_json))?
+        if !step.detail.trim().is_empty() { out.push(step) }
     }
     out
 }

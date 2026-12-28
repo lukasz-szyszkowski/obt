@@ -311,6 +311,8 @@ fn Engine.disconnect(mut e: Engine) {
     // The host sends the running calls again after a reconnect.
     e.steps = Map.new()
     e.calls = Map.new()
+    e.watch.parts = no_parts()
+    e.watch.first_request = ""
     e.threads_offline()
     e.channels_offline()
     e.layout_offline()
@@ -825,6 +827,7 @@ fn api_error_message(body: str) -> Option<str> {
 fn Engine.response(mut e: Engine, id: str, status: u64, body: str)
     needs { std.sys.Clock, std.sys.Random } fails { LinkError } {
     let .Some(want) = e.take_pending(id) else { return }
+    e.watch_known(id)?
     if status < 200 || status >= 300 {
         if want is .Compat {
             e.lost("the server did not report its version (${status})")
@@ -1171,11 +1174,12 @@ fn Engine.host_event(mut e: Engine, payload: str) needs { std.sys.Clock } fails 
         .Steps { agent_id, thread_id, turn_id, steps } => {
             let lines = e.steps.get(turn_id) ?? []
             add_running(mut lines, steps)
+            if lines.len() == 0 { return }
             e.steps.insert(turn_id.clone(), lines.clone())
             if e.of_main_thread(agent_id, thread_id) {
                 e.emit(obt_model.Event.TurnSteps(obt_model.ChatRef.main(agent_id), lines))
             } else {
-                e.threads_steps(agent_id, thread_id, lines)
+                e.threads_steps(agent_id, thread_id, turn_id, lines)
             }
         },
         .Asked(prompt) => e.asked(prompt.clone()),
@@ -1375,6 +1379,7 @@ pub fn Engine.next_deadline(e: Engine) -> u64 {
         at = std.num.min<u64>(at, e.threads_due())
         at = std.num.min<u64>(at, e.channels_due())
         at = std.num.min<u64>(at, e.layout_due())
+        at = std.num.min<u64>(at, e.watch_due())
     }
     if e.team is .Some(team) { at = std.num.min<u64>(at, team.next_tick()) }
     for i in 0..e.pending.len() {
@@ -1452,6 +1457,7 @@ pub fn Engine.tick(mut e: Engine) needs { std.sys.Clock, std.sys.Random } {
             e.threads_tick(now)?
             e.channels_tick(now)?
             e.layout_tick(now)?
+            e.watch_tick(now)
         }
     } catch {
         LinkError { why } => e.lost(why),

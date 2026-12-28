@@ -317,6 +317,7 @@ fn App.remember_counts(mut app: App, i: u64) {
 pub fn App.park(mut app: App) {
     if app.server_id.is_empty() { return }
     app.note_server(true)
+    app.keep_turns()
     for i in 0..app.chats.len() {
         let text = app.chats[i].draft.text()
         if !text.is_empty() { app.keep_draft(app.server_id.clone(), app.chats[i].chat.clone(), text) }

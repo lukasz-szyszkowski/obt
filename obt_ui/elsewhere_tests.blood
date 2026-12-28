@@ -322,3 +322,54 @@ test "a waiting row of a server that is gone from the list says so and goes away
     assert screen.contains("no longer on your account") && !screen.contains("· vps")
     assert app.server_id == "s1" && app.current == on("a1") && !has(sent_commands(mut app), "server ")
 }
+
+/// The page of thread k1 of a1, with turn `turn` running for `age` ms by the host's word.
+priv fn running_page(turn: str, age: u64) -> obt_model.Event {
+    .PageLoaded(obt_model.Page { chat: tree_side("a1", "k1"), active_turn_id: turn.clone(), revision: 1, messages: [], older_cursor: "", older: false, turn_age_ms: age })
+}
+
+test "the clock of a running turn goes on after a visit to another server" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    for age in [0u64, 9000u64] {
+        let app = on_home()
+        app.switch_to(tree_side("a1", "k1"))
+        app.apply(running_page("", 0))
+        app.apply(.TurnStarted(tree_side("a1", "k1"), "t1"))
+        app.set_now(app.now_ms + 4000)
+        assert draw(mut t, mut app).contains("Working · 4 s")
+        app.choose_server(1)
+        arrives(mut app, "vps")
+        app.set_now(app.now_ms + 20_000)
+        app.choose_server(0)
+        arrives(mut app, "home")
+        app.switch_to(tree_side("a1", "k1"))
+        app.apply(running_page("t1", age))
+        assert draw(mut t, mut app).contains("Working · 24 s")
+        app.set_now(app.now_ms + 1000)
+        app.apply(running_page("t1", age))
+        assert draw(mut t, mut app).contains("Working · 25 s")
+
+        // Another turn that started meanwhile is not taken for the one that was seen.
+        app.choose_server(1)
+        app.choose_server(0)
+        arrives(mut app, "home")
+        app.switch_to(tree_side("a1", "k1"))
+        app.apply(running_page("t2", 0))
+        let screen = draw(mut t, mut app)
+        assert screen.contains("Working") && !screen.contains("Working ·")
+    }
+}
+
+test "a turn whose start nobody knows shows no time" {
+    let t = tui.TestApp.new<u8>(120, 32)
+    let app = on_home()
+    app.switch_to(tree_side("a1", "k1"))
+    app.apply(running_page("t1", 0))
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 5000)
+    let screen = draw(mut t, mut app)
+    assert screen.contains("Working") && !screen.contains("Working ·") && screen.contains("[ Stop ]")
+    // The host's word is taken when it comes later.
+    app.apply(running_page("t1", 65_000))
+    assert draw(mut t, mut app).contains("Working · 1 min 5 s")
+}

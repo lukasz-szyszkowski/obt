@@ -741,6 +741,8 @@ priv fn Engine.channel_list_answer(mut e: Engine, body: str) fails { LinkError, 
     if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
     e.channels.list_failures = 0u32
     e.channels.listed = true
+    e.watch.parts.channels = true
+    e.watch.changed = true
     e.channels.channels = channels
     e.channels.channel_contexts = contexts
     e.channels.channels_body = body.clone()
@@ -777,6 +779,8 @@ priv fn Engine.channel_threads_answer(mut e: Engine, after: str, body: str)
     e.channels.thread_contexts = std.mem.replace(mut e.channels.gathered_contexts, [])
     e.channels.threads_body = std.mem.replace(mut e.channels.gathered_body, "")
     e.channels.threads_listed = true
+    e.watch.parts.channel_threads = true
+    e.watch.changed = true
     if e.channels.thread_support == ThreadSupport.Unknown {
         e.channels.thread_support = .Yes
         let features = e.layout.features
@@ -788,6 +792,8 @@ priv fn Engine.channel_threads_answer(mut e: Engine, after: str, body: str)
 }
 
 priv fn Engine.channel_list_failed(mut e: Engine, why: str) {
+    e.watch.parts.channels = true
+    e.watch.changed = true
     if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
     e.channels.list_stale = true
     if e.channels.list_failures == 0u32 { e.emit(obt_model.Event.Failure(why.clone())) }
@@ -796,6 +802,8 @@ priv fn Engine.channel_list_failed(mut e: Engine, why: str) {
 
 /// `missing`: the host has no such route.
 priv fn Engine.channel_threads_failed(mut e: Engine, missing: bool, why: str) {
+    e.watch.parts.channel_threads = true
+    e.watch.changed = true
     if e.channels.list_flights > 0 { e.channels.list_flights -= 1 }
     if missing && e.channels.thread_support == ThreadSupport.Unknown {
         e.channels.thread_support = .No

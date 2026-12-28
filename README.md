@@ -85,17 +85,21 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 | | macOS arm64 | Linux x86_64 |
 |---|---|---|
 | Memory after start | 21.9 MiB | not measured yet |
+| Memory after start, one more server watched | 25.6 MiB | not measured yet |
+| Memory after 21.5 minutes, one more server watched | about 19 MiB | not measured yet |
 | Memory after several server switches | 23–25 MiB | not measured yet |
 | Memory after 37 minutes of running | not measured yet | 12.9 MiB |
 | Memory after 14 minutes, an agent working meanwhile | not measured yet | 17.0 MiB |
 | CPU time while idle | 0.01 s over 70 s | not measured yet |
+| CPU time while idle, one more server watched | 0.01 s over 2 minutes | not measured yet |
+| CPU time over 21.5 minutes, one more server watched | 0.10 s | not measured yet |
 | CPU time over 37 minutes of running | not measured yet | 3 s (about 0.14 % on average) |
 | CPU time over 14 minutes, an agent working meanwhile | not measured yet | 6 s (about 0.7 % on average) |
 | Chat ready after start | about 2 s | not measured yet |
 | Program size | 4.5 MiB | 5.2 MiB |
 | Package size (`tar.gz`) | no package | 2.5 MiB |
 
-The macOS figures for memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. The Linux figures for memory and CPU time come from two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM), the 37 minutes with the build made before the latest colour change, the 14 minutes with build `5a49c74`. It is not known whether the program was idle during those 37 minutes. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
+The macOS figures for memory, CPU time and start were measured on an Apple Silicon Mac, with `obt` signed in to a live server; the servers had up to 22 agents. The rows with one more server watched were measured with build `5d654fc`. The Linux figures for memory and CPU time come from two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM), the 37 minutes with the build made before the latest colour change, the 14 minutes with build `5a49c74`. It is not known whether the program was idle during those 37 minutes. Sizes are file sizes of release builds as `build.sh` makes them; the package holds the program, the license and this README.
 
 ## Packages
 

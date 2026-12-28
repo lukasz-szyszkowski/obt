@@ -107,6 +107,16 @@ struct Done {
     seconds: u64
 }
 
+/// When a turn that was running on a server that was left had started, as far as it is known.
+struct Ran {
+    server_id: str
+    chat: obt_model.ChatRef
+    turn_id: str
+    since_ms: u64
+    before_ms: u64
+    seen_start: bool
+}
+
 pub struct Chat {
     pub chat: obt_model.ChatRef
     pub entries: Vec<Entry>
@@ -119,6 +129,7 @@ pub struct Chat {
     pub pages: Vec<Older>
     pub revision: u64
     pub turn_id: str
+    // 0 while the start is not known.
     pub since_ms: u64
     // How long the turn had already run at `since_ms`.
     pub before_ms: u64
@@ -962,6 +973,39 @@ priv fn Chat.close_turn(mut c: Chat) {
     c.progress = ""
     c.steps = []
     c.elapsed_s = 0
+}
+
+/// Puts aside the starts of the running turns of the current server, before its chats are dropped.
+fn App.keep_turns(mut app: App) {
+    let kept: Vec<Ran> = []
+    for r in move std.mem.replace(mut app.ran, []) {
+        // Of a chat that did not load during this visit the older start is still the one known.
+        let known = r.server_id == app.server_id && app.chat_index(r.chat) is .Some(c)
+            && (app.chats[c].loaded || !app.chats[c].turn_id.is_empty())
+        if !known { kept.push(move r) }
+    }
+    for c in app.chats {
+        if c.turn_id.is_empty() || c.turn_id == "?" || c.since_ms == 0 { continue }
+        kept.push(Ran {
+            server_id: app.server_id.clone(), chat: c.chat.clone(), turn_id: c.turn_id.clone(),
+            since_ms: c.since_ms, before_ms: c.before_ms, seen_start: c.seen_start,
+        })
+    }
+    app.ran = move kept
+}
+
+/// The page tells of a turn already seen before another server was visited: its clock goes on.
+fn App.resume_turn(mut app: App, c: u64) {
+    if app.chats[c].turn_id.is_empty() || app.chats[c].seen_start || app.chats[c].since_ms > 0 { return }
+    for r in app.ran {
+        if r.server_id != app.server_id || r.turn_id != app.chats[c].turn_id || r.chat != app.chats[c].chat { continue }
+        // A start seen here is more exact than the host's clock, and that one than an older reading.
+        if app.chats[c].before_ms > 0 && !r.seen_start { return }
+        app.chats[c].since_ms = r.since_ms
+        app.chats[c].before_ms = r.before_ms
+        app.chats[c].seen_start = r.seen_start
+        return
+    }
 }
 
 pub fn Chat.end_turn(mut c: Chat) {

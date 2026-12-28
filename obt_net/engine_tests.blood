@@ -34,6 +34,8 @@ priv struct FakeHost {
     prompts: str
     /// Event sent when the client asks for a runtime snapshot; empty: none.
     snapshot: str
+    /// How many times the client asked for one.
+    snapshots: u64
     events: Vec<str>
     /// "server epoch" of each entry of `events`.
     sources: Vec<str>
@@ -68,6 +70,7 @@ priv fn fake_host() -> FakeHost {
         muted: "",
         prompts: r#"{"prompts":[]}"#,
         snapshot: "",
+        snapshots: 0,
         events: [],
         sources: [],
         agents: AGENTS_REPLY,
@@ -178,6 +181,7 @@ priv fn respond(mut h: FakeHost, id: str, body: str) fails { LinkError } {
 priv fn host_message(mut e: Engine, mut h: FakeHost, channel: u8, text: str) fails { LinkError } {
     let kind = json_text(text, "type")
     if channel == CHANNEL_EVENTS {
+        if text.contains("runtime-snapshot-request") { h.snapshots += 1 }
         if text.contains("runtime-snapshot-request") && h.snapshot.len() > 0 { queue_event(mut h, h.snapshot)? }
         return
     }
@@ -1362,4 +1366,16 @@ priv fn borrows(mut e: Engine) -> u64 {
         if a is .Borrow { n += 1 }
     }
     n
+}
+
+test "a running call the host cannot name is no step" {
+    provide { http.Client.Stub(service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let h = fake_host()
+        let e = connected(mut h)?
+        host_event(mut e, mut h, r#"{"type":"running-turn-steps","agentId":"a1","turnId":"t1","steps":[{"callId":"c1","detail":"Working through the next tool-assisted step…","startedAt":"s"},{"callId":"c2","detail":"make","startedAt":"s"},{"callId":"c3","detail":" ","startedAt":"s"}]}"#)?
+        assert last_steps(h) == "TurnSteps a1 make"
+        forget_seen(mut h)
+        host_event(mut e, mut h, r#"{"type":"running-turn-steps","agentId":"a1","turnId":"t2","steps":[{"callId":"c4","detail":"Working through the next tool-assisted step…","startedAt":"s"}]}"#)?
+        assert last_steps(h) == ""
+    }
 }

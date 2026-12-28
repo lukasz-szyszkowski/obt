@@ -806,3 +806,109 @@ test "a watched server where nothing waits reports as soon as its last list came
         assert w.slot("host-3") != LINES
     }
 }
+
+/// Host-2 has 2 unread messages in a main chat, 4 in a side thread, 2 in a channel and 1 in its thread.
+priv fn World.many_unread(mut w: World, muted: str) {
+    let h = w.host("host-2")
+    h.compatibility = r#"{"protocol":{"minimum":9,"maximum":9},"capabilities":["agent-tasks-v1","agent-threads-v1","agent-thread-reads-v1","agent-thread-unread-v1","channel-chats-v1"]}"#
+    h.answers.insert("/v1/agents/conversation-reads", r#"{"a1":{"unreadCount":2}}"#)
+    h.answers.insert(THREAD_UNREAD.clone(), r#"{"agents":[{"agentId":"a1","reads":[{"taskId":"k1","unreadCount":4}]}]}"#)
+    h.answers.insert("/v1/channels", GENERAL.clone())
+    h.answers.insert("/v1/channel-threads/list", ONE_THREAD.clone())
+    h.muted = muted.clone()
+    w.set_host("host-2", h)
+}
+
+/// Host-2 answers the requests it kept waiting whose path is `path`.
+priv fn World.answers(mut w: World, path: str)
+    needs { http.Client, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Fs } fails { LinkError } {
+    let h = w.host("host-2")
+    for i in 0..h.requests.len() {
+        if h.requests[i].ends_with(path) { respond(mut h, h.ids[i], reply_for(h, path))? }
+    }
+    w.set_host("host-2", h)
+    w.run_engine(w.slot("host-2"))?
+    w.settle()?
+    w.wait(500)?
+}
+
+test "a watched server tells no count before every part of it came" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        for late in [THREAD_UNREAD.clone(), "/v1/channels", "/v1/channel-threads/list"] {
+            let w = world()
+            w.many_unread(late)
+            w.on_first(["host-2"])?
+            w.wait(3500)?
+            assert w.phase("host-2") == Phase.Online && !w.summary("host-2").live
+            w.answers(late)?
+            assert w.summary("host-2").live && w.summary("host-2").unread == 9
+            for s in w.seen {
+                if s.event is .ServerChanged(told) && told.id == "host-2" && told.live { assert told.unread == 9 }
+            }
+        }
+    }
+}
+
+test "after a reconnect the last count stays until every part of the new one came" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.many_unread("")
+        w.on_first(["host-2"])?
+        w.wait(20000)?
+        assert w.summary("host-2").live && w.summary("host-2").unread == 9
+        let h = w.host("host-2")
+        h.muted = "/v1/channels"
+        h.answers.insert("/v1/agents/conversation-reads", r#"{"a1":{"unreadCount":3}}"#)
+        w.set_host("host-2", h)
+        let slot = w.slot("host-2")
+        w.engines[slot].socket_failed("the connection broke", 0)
+        w.wait(5500)?
+        assert w.phase("host-2") == Phase.Online
+        let told = w.summary("host-2")
+        assert !told.live && told.unread == 9 && told.seen_ms > 0
+        w.answers("/v1/channels")?
+        assert w.summary("host-2").live && w.summary("host-2").unread == 10
+    }
+}
+
+test "channels that are refused or never listed hold up neither the state nor the next server" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        for (lists, threads) in [(500u64, 500u64), (404u64, 404u64), (0u64, 404u64)] {
+            let w = world()
+            w.many_unread("")
+            let h = w.host("host-2")
+            if lists > 0 { h.refused.insert("/v1/channels", lists) }
+            h.refused.insert("/v1/channel-threads/list", threads)
+            h.refused.insert(THREAD_UNREAD.clone(), threads)
+            w.set_host("host-2", h)
+            w.on_first(["host-2", "host-3"])?
+            w.wait(4500)?
+            assert w.summary("host-2").live && w.summary("host-2").unread == if lists > 0 { 2u64 } else { 4u64 }
+            assert w.slot("host-3") != LINES
+        }
+        let w = world()
+        w.many_unread("/v1/channel")
+        w.on_first(["host-2", "host-3"])?
+        w.wait(4500)?
+        assert !w.summary("host-2").live && w.slot("host-3") == LINES
+        w.wait(10000)?
+        assert w.summary("host-2").live && w.summary("host-2").unread == 6
+        assert w.slot("host-3") != LINES
+    }
+}
+
+test "a server left before its channels came waits for them too" {
+    provide { http.Client.Stub(farm_service()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Random.Fixed } {
+        let w = world()
+        w.many_unread("/v1/channels")
+        w.on_first([])?
+        let _ = w.order(.Watch(["host-1", "host-2"]))?
+        let _ = w.order(.SelectServer("host-2", 2))?
+        w.wait(0)?
+        let _ = w.order(.SelectServer("host-1", 3))?
+        w.wait(500)?
+        assert w.phase("host-2") == Phase.Online && !w.summary("host-2").live
+        w.answers("/v1/channels")?
+        assert w.summary("host-2").live && w.summary("host-2").unread == 9
+    }
+}
