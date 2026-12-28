@@ -298,7 +298,7 @@ test "questions cover one choice, several, free text and a secret that is not ec
     }
     assert secret && multi && free
     let id = r.app.chats[c].cards.asks[0].request_id.clone()
-    r.app.emit(.AnswerPrompt(id, [obt_model.Answer { question_id: "password", values: ["hunter2"] }]))
+    r.app.emit(.AnswerPrompt("vps", id, [obt_model.Answer { question_id: "password", values: ["hunter2"] }]))
     r.pump()
     r.wait(6000)
     assert r.said().contains("(hidden)") && !r.said().contains("hunter2") && r.waiting() == before
@@ -364,7 +364,7 @@ test "an answered approval goes away and the agent goes on" {
     r.wait(1000)
     let before = r.waiting()
     let c = r.app.chat_index(r.app.current) ?? 0
-    r.app.emit(.AnswerApproval(r.app.chats[c].cards.asks[0].request_id.clone(), false))
+    r.app.emit(.AnswerApproval("vps", r.app.chats[c].cards.asks[0].request_id.clone(), false))
     r.pump()
     r.wait(4000)
     assert r.waiting() == before - 1 && r.said().contains("Denied")
@@ -624,4 +624,54 @@ test "every screen draws at each size" {
         r.wait(500)
         assert r.text().contains("Approval")
     }
+}
+
+priv fn Run.listed(r: Run, id: str) -> obt_model.Server {
+    for s in r.app.servers {
+        if s.id == id { return s.clone() }
+    }
+    server("", "", .Unknown, 0, [], 0)
+}
+
+test "the other servers are watched: one is live, one stays offline with what was last seen" {
+    let r = Run.new()?
+    r.sign_in()
+    assert !r.listed("home").live && r.listed("home").unread == 2
+    r.key(terminal.KEY_ENTER, 0)
+    r.wait(8000)
+    let home = r.listed("home")
+    assert home.live && home.state == .Online && home.unread == 2 && home.waiting.len() == 0
+    let office = r.listed("office")
+    assert !office.live && office.state == .Offline && office.unread == 4 && office.waiting.len() == 1
+    // A message arrives there while another server is on screen.
+    r.wait(12_000)
+    assert r.listed("home").unread == 3
+}
+
+test "a request on another server is opened from here and answered there" {
+    let r = connected(0)?
+    let before = r.waiting()
+    r.type_line("/other")
+    r.wait(3000)
+    assert r.waiting() == before && r.listed("home").waiting.len() == 1
+    assert r.app.waiting_elsewhere().len() == 1 && r.text().contains("@ Home Net… · home")
+    r.app.go_elsewhere("home", obt_model.ChatRef.main("home-main"))
+    r.pump()
+    // It was connected already, so the slow server is there at once.
+    r.wait(1000)
+    assert r.app.server_id == "home" && r.app.agents.len() == 3 && r.waiting() == 1
+    assert r.app.current == obt_model.ChatRef.main("home-main") && r.text().contains("systemctl restart dnsmasq")
+    // An answer for the server that was left does nothing here.
+    let id = r.app.chats[r.app.chat_index(r.app.current) ?? 0].cards.asks[0].request_id.clone()
+    r.app.emit(.AnswerApproval("vps", id.clone(), true))
+    r.pump()
+    r.wait(300)
+    assert r.waiting() == 1
+    r.app.emit(.AnswerApproval("home", id, true))
+    r.pump()
+    r.wait(500)
+    assert r.waiting() == 0
+    // The server left behind is watched now, with what waits there.
+    let left = r.listed("vps")
+    assert left.live && left.waiting.len() == before
 }

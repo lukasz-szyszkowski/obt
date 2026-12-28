@@ -1,0 +1,120 @@
+namespace obt_demo
+
+// The servers that are not selected. A watched one tells only its counts and what waits there.
+
+/// A watched server is first reached this long after the selected one is online.
+const WATCH_MS: u64 = 3000
+
+fn watch_key(server: str) -> str {
+    "watch:$server"
+}
+
+/// The server on screen changes. The old one stays connected in the background; true when the new
+/// one already was.
+fn Demo.swap_to(mut d: Demo, id: str) -> bool {
+    let warm = d.linked.contains(id)
+    if d.online && d.server_id != id { d.linked.push(d.server_id.clone()) }
+    d.unlink(id)
+    warm
+}
+
+/// Ends the background connection of a server.
+fn Demo.unlink(mut d: Demo, id: str) {
+    d.cancel(watch_key(id))
+    let linked: Vec<str> = []
+    for l in d.linked {
+        if l != id { linked.push(l.clone()) }
+    }
+    d.linked = move linked
+    let told: Vec<obt_model.Server> = []
+    for t in move std.mem.replace(mut d.told, []) {
+        if t.id != id { told.push(move t) }
+    }
+    d.told = move told
+}
+
+/// Watches exactly these servers.
+fn Demo.watch(mut d: Demo, ids: Vec<str>) {
+    for old in d.watched.clone() {
+        if !ids.contains(old) { d.unlink(old) }
+    }
+    d.watched = ids.clone()
+    let wait = WATCH_MS
+    for id in ids {
+        if d.linked.contains(id) { continue }
+        d.cancel(watch_key(id))
+        d.plan_at(wait, watch_key(id), "", .Watch(id.clone()))
+        wait += 500
+    }
+}
+
+/// Connects to a server in the background, once the selected one is online.
+fn Demo.reach(mut d: Demo, id: str) {
+    if !d.online {
+        d.plan_at(WATCH_MS, watch_key(id), "", .Watch(id.clone()))
+        return
+    }
+    if d.site(id) is .Some(_) {
+        if !d.linked.contains(id) { d.linked.push(id.clone()) }
+        return
+    }
+    // Nobody answers there. What was last seen of it stays on the list.
+    d.send_out("", .ServerChanged(server(id, id, .Offline, 0, [], 0)))
+}
+
+/// Sends the summary of every watched server that changed.
+fn Demo.tell_watched(mut d: Demo) {
+    for id in d.linked.clone() {
+        let .Some(s) = d.site(id) else { continue }
+        let old: Option<u64> = .None
+        for i in 0..d.told.len() {
+            if d.told[i].id == id { old = .Some(i) }
+        }
+        let next = d.summary(s, old)
+        if old is .Some(i) {
+            if same_news(d.told[i], next) { continue }
+            d.told[i] = next.clone()
+        } else {
+            d.told.push(next.clone())
+        }
+        d.send_out("", .ServerChanged(move next))
+    }
+}
+
+priv fn same_news(a: obt_model.Server, b: obt_model.Server) -> bool {
+    if a.unread != b.unread || a.waiting.len() != b.waiting.len() { return false }
+    for i in 0..a.waiting.len() {
+        if a.waiting[i].request_id != b.waiting[i].request_id || a.waiting[i].chat != b.waiting[i].chat { return false }
+    }
+    true
+}
+
+/// What a watched server tells; `old` is where its last summary is.
+fn Demo.summary(d: Demo, s: u64, old: Option<u64>) -> obt_model.Server {
+    let unread: u64 = 0
+    for a in d.sites[s].agents { unread += a.unread + a.thread_unread }
+    for c in d.sites[s].channels { unread += c.unread }
+    let waiting: Vec<obt_model.Waiting> = []
+    for a in d.sites[s].asks {
+        let agent_id = ""
+        let kind: obt_model.WaitKind = .Question
+        if a.prompt is .Some(p) { agent_id = p.agent_id.clone() }
+        if a.approval is .Some(p) {
+            agent_id = p.agent_id.clone()
+            kind = .Approval
+        }
+        let since = d.wall_ms()
+        if old is .Some(i) {
+            for w in d.told[i].waiting {
+                if w.request_id == a.id { since = w.since_ms }
+            }
+        }
+        let channel = ""
+        if !a.chat.is_agent() && d.channel_at(s, a.chat.owner_id) is .Some(c) { channel = d.sites[s].channels[c].name.clone() }
+        let name = d.agent_name(agent_id)
+        waiting.push(obt_model.Waiting { request_id: a.id.clone(), chat: a.chat.clone(), agent_id, agent_name: name, channel_name: channel, thread_title: "", kind, since_ms: since })
+    }
+    let out = server(d.sites[s].id, d.sites[s].name, .Online, unread, move waiting, d.wall_ms())
+    out.live = true
+    out
+}

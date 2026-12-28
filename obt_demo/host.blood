@@ -38,6 +38,8 @@ enum Todo {
     Drop(u64)
     // The next attempt to reach a server that does not answer.
     Retry
+    // server: it is to be watched from now on.
+    Watch(str)
 }
 
 @derive(Copy, Eq)
@@ -92,6 +94,10 @@ struct Demo {
     revision: u64
     seq: u64
     older_fails: bool
+    // Servers the interface wants watched, those that are, and what each told last.
+    watched: Vec<str>
+    linked: Vec<str>
+    told: Vec<obt_model.Server>
 }
 
 fn Demo.new(now: u64, base: std.time.Timestamp) -> Demo {
@@ -112,6 +118,9 @@ fn Demo.new(now: u64, base: std.time.Timestamp) -> Demo {
         revision: 1,
         seq: 0,
         older_fails: false,
+        watched: [],
+        linked: [],
+        told: [],
     }
     d.plan_at(50, "", "", .Emit(.StateLoaded("")))
     d.plan_at(100, "", "", .Emit(.NeedEmail))
@@ -185,6 +194,7 @@ fn Demo.run_due(mut d: Demo) {
         let live = server.is_empty() || (server == d.server_id && (d.online || key == CONNECT))
         d.carry_out(server, live, move todo)
     }
+    d.tell_watched()
 }
 
 fn Demo.send_out(mut d: Demo, server: str, move event: obt_model.Event) {
@@ -223,7 +233,8 @@ fn Demo.carry_out(mut d: Demo, server: str, live: bool, move todo: Todo) {
             d.online = false
             if server == d.server_id { d.send_out(server, .Offline("connection lost", retry_s)) }
         },
-        .Retry => d.connect(500),
+        .Retry => d.connect(500, false),
+        .Watch(id) => d.reach(id),
     }
 }
 
@@ -288,7 +299,7 @@ fn Demo.stamp(d: Demo) -> str {
 }
 
 fn server(id: str, name: str, state: obt_model.ServerState, unread: u64, move waiting: Vec<obt_model.Waiting>, seen_ms: u64) -> obt_model.Server {
-    obt_model.Server { id: id.clone(), name: name.clone(), state, unread, waiting, seen_ms }
+    obt_model.Server { id: id.clone(), name: name.clone(), state, live: false, unread, waiting, seen_ms }
 }
 
 fn Demo.servers(d: Demo) -> Vec<obt_model.Server> {
@@ -305,20 +316,21 @@ fn Demo.servers(d: Demo) -> Vec<obt_model.Server> {
     }
     [
         server("vps", "vps-frankfurt", .Unknown, 0, [], 0),
-        server("home", "home (slow)", .Online, 2, [], now.saturating_sub(5 * 60_000)),
+        server("home", "home (slow)", .Unknown, 2, [], now.saturating_sub(5 * 60_000)),
         server("office", "office", .Offline, 4, [move forgotten], now.saturating_sub(180 * 60_000)),
     ]
 }
 
-/// Connecting takes `ms`, then everything about the server arrives, part by part.
-fn Demo.connect(mut d: Demo, ms: u64) {
+/// Connecting takes `ms`, then everything about the server arrives, part by part: at once when it
+/// was watched until now.
+fn Demo.connect(mut d: Demo, ms: u64, warm: bool) {
     d.cancel(CONNECT)
     d.online = false
-    d.attempt(0, ms)
+    d.attempt(0, ms, warm)
 }
 
 /// One attempt to connect, `after` ms from now.
-fn Demo.attempt(mut d: Demo, after: u64, ms: u64) {
+fn Demo.attempt(mut d: Demo, after: u64, ms: u64, warm: bool) {
     let name = if d.here() is .Some(s) { d.sites[s].name.clone() } else { d.server_id.clone() }
     d.later(after, CONNECT, .Emit(.Connecting(move name)))
     if d.here().is_none() {
@@ -327,7 +339,7 @@ fn Demo.attempt(mut d: Demo, after: u64, ms: u64) {
         return
     }
     // The far server is slow to answer after the connection too.
-    let gap: u64 = if d.server_id == "home" { 2500 } else { 40 }
+    let gap: u64 = if d.server_id == "home" && !warm { 2500 } else { 40 }
     let at = after + ms
     d.later(at, CONNECT, .Welcome(.Online))
     d.later(at + gap, CONNECT, .Welcome(.Agents))
@@ -831,12 +843,14 @@ fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
         .Logout => d.plan_at(100, "", "", .Emit(.LoggedOut)),
         .SelectServer(id, epoch) => {
             d.cancel(CONNECT)
+            let warm = d.swap_to(id)
             d.server_id = id.clone()
             d.epoch = epoch
             d.open = obt_model.ChatRef.main("")
-            d.connect(if id == "home" { 14_000 } else { 500 })
+            d.connect(if warm { 200 } else if id == "home" { 14_000 } else { 500 }, warm)
         },
-        .Reconnect => d.connect(if d.server_id == "home" { 6000 } else { 400 }),
+        .Reconnect => d.connect(if d.server_id == "home" { 6000 } else { 400 }, false),
+        .Watch(ids) => d.watch(ids),
         .RefreshAgents => d.later(100, "", .Welcome(.Agents)),
         .OpenChat(chat) => {
             d.open = chat.clone()
@@ -878,7 +892,8 @@ fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
                 d.send_channels(s)
             }
         },
-        .AnswerPrompt(id, answers) => {
+        .AnswerPrompt(server, id, answers) => {
+            if server != d.server_id { return }
             let text = "Thanks. You answered:\n\n"
             for a in answers {
                 // A secret is never echoed back.
@@ -887,7 +902,10 @@ fn Demo.handle(mut d: Demo, move command: obt_model.Command) {
             }
             d.answered(id, text)
         },
-        .AnswerApproval(id, approved) => d.answered(id, if approved { "Approved. I ran it and it finished without errors." } else { "Denied. I left everything as it was." }),
+        .AnswerApproval(server, id, approved) => {
+            if server != d.server_id { return }
+            d.answered(id, if approved { "Approved. I ran it and it finished without errors." } else { "Denied. I left everything as it was." })
+        },
         .LoadThreads(owner) => {
             if d.here() is .Some(s) { d.send_threads(s, owner) }
         },

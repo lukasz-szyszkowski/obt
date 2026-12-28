@@ -3,7 +3,7 @@ namespace obt_demo
 // What happens on its own, what the "/" commands set going, and the work in the channels.
 
 /// The hint shown at the end of the first chat and in answer to "/help".
-const GUIDE: str = "**Demo guide.** Send one of these in any chat:\n\n```text\n/help       this list\n/ask        questions, one of them secret\n/approve    a command to allow or deny\n/long       a command too long for its card\n/many       several requests in a row\n/elsewhere  requests in other chats\n/thread     a request from a side thread\n/unknown    a request from an unlisted thread\n/resolved   answered on another device\n/slow       many steps, one of them fails\n/stream     a long reply in fragments\n/burst      new messages while you scroll up\n/queue      busy agent: what you send waits\n/failturn   a turn that fails\n/notsent    a message the host refuses\n/error      an error from the host\n/drop       connection lost, then back\n/offline    offline until Ctrl+R\n/olderfail  older messages do not load\n/refuse     a refused folder change\n/readonly   folder and pin rights off or on\n/work       three agents work in # Launch room\n/noagents   the server has no agents for a while\n/noservers  the account has no servers for a while\n/expire     the session ends\n/fatal      a newer version is required\n```\n\nServers: **vps-frankfurt** has everything, **home (slow)** is an old host, **office** is offline.\n\nMoving a chat into *Legal (read only)* is refused, and so is renaming a thread to `deny`. *Travel Booking Planner Flash* has an empty chat. **# Incident review** has no lead.\n\nPgUp scrolls up to the commands, `/help` sends this guide again."
+const GUIDE: str = "**Demo guide.** Send one of these in any chat:\n\n```text\n/help       this list\n/ask        questions, one of them secret\n/approve    a command to allow or deny\n/long       a command too long for its card\n/many       several requests in a row\n/elsewhere  requests in other chats\n/other      a request on another server\n/thread     a request from a side thread\n/unknown    a request from an unlisted thread\n/resolved   answered on another device\n/slow       many steps, one of them fails\n/stream     a long reply in fragments\n/burst      new messages while you scroll up\n/queue      busy agent: what you send waits\n/failturn   a turn that fails\n/notsent    a message the host refuses\n/error      an error from the host\n/drop       connection lost, then back\n/offline    offline until Ctrl+R\n/olderfail  older messages do not load\n/refuse     a refused folder change\n/readonly   folder and pin rights off or on\n/work       three agents work in # Launch room\n/noagents   the server has no agents for a while\n/noservers  the account has no servers for a while\n/expire     the session ends\n/fatal      a newer version is required\n```\n\nServers: **vps-frankfurt** has everything, **home (slow)** is an old host, **office** is offline. The demo watches the servers you are not on.\n\nMoving a chat into *Legal (read only)* is refused, and so is renaming a thread to `deny`. *Travel Booking Planner Flash* has an empty chat. **# Incident review** has no lead.\n\nPgUp scrolls up to the commands, `/help` sends this guide again."
 
 const PLAIN_REPLY: str = "Here is what I found.\n\n## Summary\n\nThe suite is **green**. Accents (café, naïve), wide characters 漢字 and emoji 🎉 render as they should.\n\n- parser: `ok`\n- storage: `ok`\n\n```\nfn main() {\n    println(\"hello\")\n}\n```\n\n| Module | Tests |\n|---|--:|\n| parser | 41 |\n| storage | 102 |\n\nSend `/help` to see what else the demo can do."
 
@@ -73,7 +73,7 @@ fn Demo.start_scenes(mut d: Demo, s: u64) {
     ])))
     d.plan_at(12_000, "", server, .News(obt_model.ChatRef.main("price-sonnet")))
     d.plan_at(30_000, "", server, .News(obt_model.ChatRef.main("german")))
-    d.plan_at(15_000, "", "", .Emit(.ServerChanged(obt_model.Server { id: "home", name: "home (slow)", state: .Online, unread: 5, waiting: [], seen_ms: d.wall_ms() + 15_000 })))
+    d.plan_at(15_000, "", "home", .News(obt_model.ChatRef.main("home-quick")))
 }
 
 /// Carries out a message that starts with "/"; any other one gets the usual answer.
@@ -108,6 +108,10 @@ fn Demo.run_command(mut d: Demo, chat: obt_model.ChatRef, text: str) {
         d.later(2500, "", .Ask(prompt(obt_model.ChatRef.main("german"), "german", "ask-$n", [
             question("term", "Term", "How should \"workspace\" read?", false, false, [choice("Arbeitsbereich", ""), choice("Workspace", "as in the app")]),
         ])))
+    } else if command == "/other" {
+        let (server, agent, name) = if d.server_id == "vps" { ("home", "home-main", "home (slow)") } else { ("vps", "backup-sonnet", "vps-frankfurt") }
+        d.tell_note(chat, "A request is on its way on **$name**. Open it from the list on the left.")
+        d.plan_at(1500, "", server, .Ask(approval(agent, "apr-$n", obt_model.ChatRef.main(agent), "systemctl restart dnsmasq", "the resolver stopped answering")))
     } else if command == "/thread" {
         d.tell_note(chat, "The request is in the thread *Changelog 0.4* of Release Pipeline Helper Sonnet.")
         let thread = obt_model.ChatRef { kind: .Agent, owner_id: "release", thread_id: "changelog" }
@@ -166,6 +170,7 @@ fn Demo.run_command(mut d: Demo, chat: obt_model.ChatRef, text: str) {
         d.later(8000, "", .Welcome(.Agents))
         d.later(8010, "", .Welcome(.Channels))
     } else if command == "/noservers" {
+        for id in d.linked.clone() { d.unlink(id) }
         d.plan_at(300, "", "", .Emit(.Servers([])))
         d.plan_at(8000, "", "", .Emit(.Servers(d.servers())))
     } else if command == "/expire" {
@@ -198,7 +203,7 @@ fn Demo.go_offline(mut d: Demo, retry_s: u64) {
     d.cancel(CONNECT)
     // The message has to be accepted before the line drops.
     d.later(600, CONNECT, .Drop(retry_s))
-    d.attempt(600 + retry_s * 1000, 500)
+    d.attempt(600 + retry_s * 1000, 500, false)
 }
 
 fn Demo.set_rights(mut d: Demo, on: bool) {
