@@ -5,13 +5,16 @@ namespace obt_ui
 // The view never moves on its own. Before the list changes, the rows on screen are remembered by
 // message id; after it, the same content is put back at the same height on the screen.
 
-/// Above this many messages, while at the end, the oldest fetched pages are released.
-const TRIM_ABOVE: u64 = 600
-const TRIM_TO: u64 = 400
-/// This many messages keep formatted lines; others are formatted again when revisited.
-const CACHE_LIMIT: u64 = 200
+/// Above this many messages, while at the end, the oldest are released.
+const TRIM_ABOVE: u64 = 200
+const TRIM_TO: u64 = 100
+/// This many messages above and below the screen keep formatted lines, which take several times
+/// more memory than the text. Others are formatted again when revisited.
+const CACHE_AROUND: u64 = 8
 /// Finished turns whose steps are kept: the host sends steps only while a turn runs.
-const TURNS_KEPT: u64 = 100
+const TURNS_KEPT: u64 = 20
+/// The same for a conversation whose messages are not here.
+const TURNS_KEPT_AWAY: u64 = 3
 /// Widest line of prose; code and tables take the whole width.
 const PROSE_COLS: u64 = 110
 
@@ -823,7 +826,9 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
     let first = if messages.len() > 0 { messages[0].id.clone() } else { "" }
     let keep = c.entries.len()
     let joined = false
-    if c.loaded && !first.is_empty() {
+    // A conversation that grew long while it was followed starts over from the page.
+    let too_long = c.entries.len() > TRIM_ABOVE && c.list.is_following_tail() && c.floor == 0 && !c.older_asked()
+    if c.loaded && !first.is_empty() && !too_long {
         for i in 0..c.entries.len() {
             if !c.entries[i].pending && c.entries[i].msg.id == first {
                 keep = i
@@ -956,24 +961,36 @@ pub fn Chat.delta(mut c: Chat, move d: obt_model.Delta, width: u64) {
     if !c.list.is_following_tail() { c.new_below = true }
 }
 
+/// Forgets the steps of all but the latest finished turns.
+fn Chat.drop_done(mut c: Chat) {
+    let most = if c.loaded { TURNS_KEPT } else { TURNS_KEPT_AWAY }
+    if c.done.len() <= most { return }
+    let drop = c.done.len() - most
+    let n: u64 = 0
+    let kept: Vec<Done> = []
+    for d in move std.mem.replace(mut c.done, []) {
+        if n >= drop { kept.push(move d) }
+        n += 1
+    }
+    c.done = move kept
+}
+
 /// Keeps the steps of the turn that ends and forgets its progress.
 priv fn Chat.close_turn(mut c: Chat) {
     // "?" stands for a turn the host gave no id.
     if !c.turn_id.is_empty() && c.turn_id != "?" && c.steps.len() > 0 {
         let kept: Vec<Done> = []
-        let drop = if c.done.len() >= TURNS_KEPT { c.done.len() + 1 - TURNS_KEPT } else { 0 }
-        let n: u64 = 0
         let seconds = c.elapsed_s
         for d in move std.mem.replace(mut c.done, []) {
             if d.turn_id == c.turn_id {
                 if seconds == 0 { seconds = d.seconds }
-            } else if n >= drop {
+            } else {
                 kept.push(move d)
             }
-            n += 1
         }
         kept.push(Done { turn_id: c.turn_id.clone(), steps: std.mem.replace(mut c.steps, []), seconds })
         c.done = move kept
+        c.drop_done()
     }
     c.turn_id = ""
     c.since_ms = 0
@@ -1115,13 +1132,8 @@ pub fn Chat.window(mut c: Chat, width: u64, height: u64, wm: ui.tokens.WidthMeth
 }
 
 priv fn Chat.evict(mut c: Chat, first: u64, end: u64) {
-    let cached: u64 = 0
-    for e in c.entries {
-        if e.width != 0 { cached += 1 }
-    }
-    if cached <= CACHE_LIMIT { return }
     for i in 0..c.entries.len() {
-        if i + 32 < first || i > end + 32 { c.forget(i) }
+        if c.entries[i].width != 0 && (i + CACHE_AROUND < first || i >= end + CACHE_AROUND) { c.forget(i) }
     }
 }
 
@@ -1139,9 +1151,14 @@ pub fn Chat.forget_all(mut c: Chat) {
     }
 }
 
-/// Keeps memory to the history window by releasing the oldest fetched pages.
+/// Whether an older page is on its way. It continues what is here now, so nothing may go before it.
+priv fn Chat.older_asked(c: Chat) -> bool {
+    !c.asked_cursor.is_empty() && c.asked_cursor == c.older_cursor && !c.older_failed
+}
+
+/// Releases the oldest fetched pages once the view is back at the end. The host sends them again.
 pub fn Chat.trim(mut c: Chat, width: u64, vh: i64) {
-    if !c.list.is_following_tail() || c.floor > 0 || c.entries.len() <= TRIM_ABOVE || c.pages.len() == 0 { return }
+    if !c.list.is_following_tail() || c.floor > 0 || c.entries.len() <= TRIM_ABOVE || c.pages.len() == 0 || c.older_asked() { return }
     let drop: u64 = 0
     while c.pages.len() > 0 && c.entries.len() - drop > TRIM_TO {
         let last = c.pages.len() - 1

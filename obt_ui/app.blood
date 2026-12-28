@@ -6,6 +6,10 @@ namespace obt_ui
 const QUEUED_CUT: u64 = 400
 /// How long one step of the mark of something that works stays.
 const SPIN_MS: u64 = 250
+/// This many conversations opened last keep their messages.
+const CHATS_KEPT: u64 = 4
+/// Freed memory goes back to the system this long after, so that one pass serves many changes.
+const TIDY_MS: u64 = 3000
 
 @derive(Copy, Eq)
 pub enum Screen { Start, Email, Code, Servers, Chats, Dead }
@@ -93,6 +97,8 @@ pub struct App {
     pub wall_ms: u64
     // When the screen has to be drawn again without an event; 0 when it can wait.
     priv redraw_ms: u64
+    // When freed memory should go back to the system; 0 when there is none to give back.
+    priv tidy_ms: u64
     // Size of the conversation area at the last draw; scrolling needs it.
     pub view_w: u64
     pub view_h: u64
@@ -176,6 +182,7 @@ pub fn App.new(prefix: str) -> App {
         now_ms: 0,
         wall_ms: 0,
         redraw_ms: 0,
+        tidy_ms: 0,
         view_w: 80,
         view_h: 20,
         layout: Layout.new(),
@@ -237,6 +244,24 @@ pub fn App.wake_ms(app: App) -> u64 {
 /// Called at the start of a draw.
 pub fn App.clear_wake(mut app: App) {
     app.redraw_ms = 0
+}
+
+/// Notes that much memory was freed. The allocator keeps it unless told otherwise, on Linux for
+/// as long as the program runs.
+pub fn App.tidy_later(mut app: App) {
+    if app.tidy_ms == 0 { app.tidy_ms = app.now_ms + TIDY_MS }
+}
+
+/// When `tidy_due` has to be asked again, on the clock of `set_now`; 0 when nothing waits.
+pub fn App.tidy_wake_ms(app: App) -> u64 {
+    app.tidy_ms
+}
+
+/// Whether to give freed memory back now. True once for each time it was due.
+pub fn App.tidy_due(mut app: App) -> bool {
+    if app.tidy_ms == 0 || app.now_ms < app.tidy_ms { return false }
+    app.tidy_ms = 0
+    true
 }
 
 pub fn App.take_commands(mut app: App) -> Vec<obt_model.Command> {
@@ -459,11 +484,13 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
     app.card_disarm()
     if app.current != chat && app.chat_index(app.current) is .Some(old) {
         app.chats[old].forget_all()
-        // Long background conversations are dropped whole: OpenChat loads them again on return.
+        // Of a long one only the end stays: OpenChat loads it again on return.
         if app.chats[old].entries.len() > 200 { app.reset_history(old) }
+        app.tidy_later()
     }
     app.current = chat.clone()
     app.note_opened(chat)
+    app.drop_old_chats()
     app.restoring = false
     app.sought = .None
     let c = app.chat_at(chat)
@@ -472,10 +499,30 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
     if !chat.is_draft() { app.emit(.OpenChat(chat.clone())) }
 }
 
+/// Keeps the messages of the conversations opened last only. The others stay with their drafts and
+/// cards, and load again on return; without a connection they could not, so then nothing goes.
+priv fn App.drop_old_chats(mut app: App) {
+    if app.link != .Online { return }
+    let from = app.opened.len().saturating_sub(CHATS_KEPT)
+    for i in 0..app.chats.len() {
+        if !app.chats[i].loaded || app.chats[i].chat.is_draft() || app.chats[i].chat == app.current { continue }
+        let recent = false
+        for k in from..app.opened.len() {
+            if app.opened[k] == app.chats[i].chat { recent = true }
+        }
+        if !recent { app.reset_history(i) }
+    }
+}
+
+/// Forgets the messages up to the last one, which the list shows, and those not sent yet.
 priv fn App.reset_history(mut app: App, i: u64) {
+    let last = app.chats[i].entries.len()
+    while last > 0 && app.chats[i].entries[last - 1].pending { last -= 1 }
     let kept: Vec<Entry> = []
+    let n: u64 = 0
     for e in move std.mem.replace(mut app.chats[i].entries, []) {
-        if e.pending { kept.push(move e) }
+        n += 1
+        if e.pending || n == last { kept.push(move e) }
     }
     app.chats[i].entries = move kept
     app.chats[i].list.clear()
@@ -484,6 +531,7 @@ priv fn App.reset_history(mut app: App, i: u64) {
     }
     app.chats[i].list.set_follow_tail(true, 0)
     app.chats[i].loaded = false
+    app.chats[i].drop_done()
     app.chats[i].pages = []
     app.chats[i].older_cursor = ""
     app.chats[i].asked_cursor = ""
@@ -492,6 +540,7 @@ priv fn App.reset_history(mut app: App, i: u64) {
 
 /// Drops everything that belongs to the selected server.
 priv fn App.drop_server(mut app: App) {
+    app.tidy_later()
     app.features = no_features()
     app.agents = []
     app.channels = []
@@ -638,6 +687,7 @@ pub fn App.apply(mut app: App, move ev: obt_model.Event) {
         .ThreadStarted(client_id, chat, thread) => app.thread_started(client_id, chat, thread),
         .ThreadFailed(_, reason) => { app.notice = clean_line(reason) },
         .PageLoaded(page) => {
+            app.tidy_later()
             let c = app.chat_at(page.chat)
             app.chats[c].apply_page(move page, app.view_w, app.view_h.to_i64())
             app.resume_turn(c)

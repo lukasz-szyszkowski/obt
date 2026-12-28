@@ -1,0 +1,137 @@
+namespace obt_ui
+
+// What stays in memory after a long use: the bounds hold for any number of conversations.
+
+priv fn held(app: App, id: str) -> u64 {
+    if app.chat_index(on(id)) is .Some(c) { app.chats[c].entries.len() } else { 0 }
+}
+
+priv fn formatted_now(app: App) -> u64 {
+    let n: u64 = 0
+    for c in app.chats {
+        for e in c.entries {
+            if e.width != 0 { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn crowd(n: u64) -> App {
+    let app = online()
+    let list: Vec<obt_model.Agent> = []
+    for i in 0..n { list.push(agent("a$i", "Agent $i")) }
+    app.apply(.Agents(list))
+    app
+}
+
+test "only the conversations opened last keep their messages, the others the last one" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = crowd(40)
+    for i in 0..40u64 {
+        app.switch_to(on("a$i"))
+        app.apply(page("a$i", numbered(0, 50), "c", false))
+        let _ = draw(mut t, mut app)
+    }
+    let all: u64 = 0
+    for c in app.chats { all += c.entries.len() }
+    assert all == 4 * 50 + 36
+    assert held(app, "a39") == 50 && held(app, "a36") == 50 && held(app, "a35") == 1
+    assert formatted_now(app) < 40
+
+    // On return the last message stands there until the page comes, once.
+    let _ = app.take_commands()
+    app.switch_to(on("a2"))
+    assert has(sent_commands(mut app), "open a2")
+    assert draw(mut t, mut app).contains("message number 49")
+    app.apply(page("a2", numbered(0, 50), "c", false))
+    assert held(app, "a2") == 50 && draw(mut t, mut app).contains("message number 48")
+
+    // Without a connection nothing could load again.
+    app.apply(.Offline("gone", 5))
+    for i in 3..9u64 { app.switch_to(on("a$i")) }
+    assert held(app, "a39") == 50 && held(app, "a2") == 50
+}
+
+test "scrolling a long conversation keeps formatted only what is around the screen" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", numbered(1950, 2000), "c1950", false))
+    let _ = draw(mut t, mut app)
+    let most: u64 = 0
+    for k in 0..39u64 {
+        let from = 1900 - k * 50
+        press(mut app, terminal.KEY_HOME)
+        let before = draw(mut t, mut app)
+        app.apply(page("a1", numbered(from, from + 50), if from == 0 { "" } else { "c$from" }, true))
+        // The arriving page moves nothing.
+        assert draw(mut t, mut app).contains("message number ${from + 50}") && before.contains("message number ${from + 50}")
+        for _ in 0..3u64 {
+            press(mut app, terminal.KEY_PAGE_UP)
+            let _ = draw(mut t, mut app)
+        }
+        most = std.num.max<u64>(most, formatted_now(app))
+    }
+    assert held(app, "a1") == 2000 && most < 60
+
+    // Back at the end the old pages go, but not while one more is on its way.
+    press(mut app, terminal.KEY_END)
+    let end = draw(mut t, mut app)
+    assert held(app, "a1") <= 100 && end.contains("message number 1999")
+    assert draw(mut t, mut app) == end
+}
+
+test "no page is released while the one before it is on its way" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", numbered(1000, 1300), "c1000", false))
+    press(mut app, terminal.KEY_HOME)
+    let _ = draw(mut t, mut app)
+    app.apply(page("a1", numbered(900, 1000), "c900", true))
+    press(mut app, terminal.KEY_HOME)
+    let _ = draw(mut t, mut app)
+    press(mut app, terminal.KEY_END)
+    let _ = draw(mut t, mut app)
+    assert held(app, "a1") == 400
+    app.apply(page("a1", numbered(800, 900), "c800", true))
+    let _ = draw(mut t, mut app)
+    assert held(app, "a1") == 300 && app.chats[0].older_cursor == "c1000"
+}
+
+test "a conversation followed for days starts over from the newest page" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    for i in 0..60u64 {
+        app.apply(page("a1", numbered(i * 10, i * 10 + 50), "c${i * 10}", false))
+        assert draw(mut t, mut app).contains("message number ${i * 10 + 49}")
+        assert held(app, "a1") <= 250
+    }
+    assert held(app, "a1") < 250 && !app.chats[0].older_cursor.is_empty()
+}
+
+test "steps of finished turns are kept for a few turns only" {
+    let app = crowd(3)
+    for chat in ["a1", "a2"] {
+        for i in 0..60u64 {
+            app.apply(.TurnStarted(on(chat), "t$i"))
+            app.apply(.TurnSteps(on(chat), [obt_model.Step { call_id: "1", detail: "make $i", error: "" }]))
+            app.apply(.TurnCompleted(on(chat), "completed"))
+        }
+    }
+    let here = app.chat_index(on("a1")) ?? 9
+    let away = app.chat_index(on("a2")) ?? 9
+    assert app.chats[here].done.len() == TURNS_KEPT && app.chats[away].done.len() == TURNS_KEPT_AWAY
+    assert app.chats[away].done[TURNS_KEPT_AWAY - 1].turn_id == "t59"
+}
+
+test "freed memory goes back once, some time after a conversation is left" {
+    let app = online()
+    app.set_now(100_000)
+    let _ = app.tidy_due()
+    assert !app.tidy_due() && app.tidy_wake_ms() == 0
+    app.switch_to(on("a2"))
+    app.apply(page("a2", numbered(0, 50), "", false))
+    let due = app.tidy_wake_ms()
+    assert due > 100_000 && !app.tidy_due()
+    app.set_now(due)
+    assert app.tidy_due() && !app.tidy_due() && app.tidy_wake_ms() == 0
+}

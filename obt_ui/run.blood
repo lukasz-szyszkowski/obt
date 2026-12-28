@@ -8,6 +8,9 @@ namespace obt_ui
 priv enum NoMsg { Unused }
 
 const EVENT_BATCH: u64 = 256
+/// Shortest time between two frames. A turned wheel or an arriving answer brings many more events
+/// than that, and a frame costs the same for one as for all of them.
+const FRAME_NS: u64 = 33_000_000
 
 priv fn random_prefix() -> str needs { std.sys.Random } {
     let out = "tui-"
@@ -119,6 +122,7 @@ pub fn run(
     let status: i32 = 0
     let quit = false
     let titled = ""
+    let drawn_ns: u64 = 0
 
     while !quit && h.is_tty() {
         app.set_now(h.now() / 1_000_000)
@@ -140,7 +144,9 @@ pub fn run(
         forward(mut app, commands)
 
         if app.wake_ms() > 0 && h.now() / 1_000_000 >= app.wake_ms() { rt.mark_dirty() }
-        if rt.is_dirty() {
+        let frame_ns = drawn_ns + FRAME_NS
+        if rt.is_dirty() && (drawn_ns == 0 || h.now() >= frame_ns) {
+            drawn_ns = h.now()
             app.theme.setup(mut rt)
             // The runtime writes the title every time it is set.
             let title = app.title()
@@ -157,7 +163,11 @@ pub fn run(
             forward(mut app, commands)
         }
 
-        let next_frame = earliest(app.wake_ms(), app.state_wake_ms()) * 1_000_000
+        if app.tidy_due() { let _ = std.mem.trim_heap() }
+
+        // A frame held back waits for its turn, whatever asked for it.
+        let next_frame = if rt.is_dirty() { frame_ns } else { app.wake_ms() * 1_000_000 }
+        next_frame = earliest(next_frame, earliest(app.state_wake_ms(), app.tidy_wake_ms()) * 1_000_000)
         let deadline = rt.keys.wait_deadline(next_frame)
         // A full batch: more may be waiting in the channel, so do not sleep.
         if taken == EVENT_BATCH { deadline = 1 }
