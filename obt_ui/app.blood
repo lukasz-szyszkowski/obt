@@ -4,6 +4,8 @@ namespace obt_ui
 
 // The host cuts a waiting message at 500 characters; a shorter one is there in full.
 const QUEUED_CUT: u64 = 400
+/// How long one step of the mark of something that works stays.
+const SPIN_MS: u64 = 250
 
 @derive(Copy, Eq)
 pub enum Screen { Start, Email, Code, Servers, Chats, Dead }
@@ -202,6 +204,17 @@ pub fn App.set_wall(mut app: App, wall_ms: u64) {
 /// Asks for a frame at `at_ms` on the clock of `set_now`. Lasts until the next draw.
 pub fn App.redraw_at(mut app: App, at_ms: u64) {
     if app.redraw_ms == 0 || at_ms < app.redraw_ms { app.redraw_ms = at_ms }
+}
+
+/// The mark of something that works, the same everywhere on the screen. It stands still without a
+/// connection: nobody knows then what goes on.
+pub fn App.spinner(app: App) -> str {
+    if app.link == .Online { tui.kit.spinner_glyph(app.now_ms / SPIN_MS).clone() } else { "·" }
+}
+
+/// Asks for the next step of `spinner`. Only for a mark that is really on screen.
+pub fn App.spin(mut app: App) {
+    if app.link == .Online { app.redraw_at(app.now_ms + SPIN_MS) }
 }
 
 /// When to draw again without an event. 0 means wait for one: nothing is drawn while idle.

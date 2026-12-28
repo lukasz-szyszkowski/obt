@@ -310,7 +310,7 @@ priv fn active_kind(kind: WorkKind) -> bool {
 
 priv fn work_mark(app: App, kind: WorkKind) -> (str, St) {
     match kind {
-        .Working => (if app.link == .Online { tui.kit.spinner_glyph(app.now_ms / 1000).clone() } else { "·" }, St { ink: .Accent }),
+        .Working => (app.spinner(), St { ink: .Accent }),
         .Queued => ("⋮", dim()),
         .Blocked => ("·", dim()),
         .NeedsApproval => ("!", St { ink: .Warn, bold: true }),
@@ -482,7 +482,7 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
         }
     }
     // One clock for the times and the marks; no clock when nobody works.
-    if ticking && app.link == .Online && !app.covered() { app.redraw_at(app.now_ms + 1000) }
+    if ticking && !app.covered() { app.spin() }
     for s in app.work.seen {
         if s.owner == tasks_key(chat) && s.ended_ms != 0 && app.now_ms < s.ended_ms + DONE_MS { app.redraw_at(s.ended_ms + DONE_MS) }
     }
@@ -499,7 +499,7 @@ pub fn App.work_rows(mut app: App, width: u64, height: u64, with_card: bool) -> 
         if active == 0 {
             out.push(app.bar_line(chat, rows[0], name_w, width, lead))
         } else {
-            let l = line(if ticking && app.link == .Online { "${tui.kit.spinner_glyph(app.now_ms / 1000)} " } else { "· " }, St { ink: .Accent })
+            let l = line(if ticking { "${app.spinner()} " } else { "· " }, St { ink: .Accent })
             l.add("$active working", St { bold: true })
             if oldest > 0 { l.add(" · ${short_time(oldest)}", dim()) }
             if waits { l.add(" · ! needs you", St { ink: .Warn }) }

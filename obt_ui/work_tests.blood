@@ -136,7 +136,7 @@ test "the clock of the bar runs only while someone works" {
 
     app.apply(crew_tasks([crew_task("t1", "copy", .Running, "2026-12-27T13:08:48Z")]))
     assert draw(mut t, mut app).contains("1m 12s")
-    assert app.wake_ms() == 11_000
+    assert app.wake_ms() == 10_250
     // A second later only the time and the mark change.
     app.set_now(11_000)
     app.set_wall(CREW_NOW_MS + 1000)

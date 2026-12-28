@@ -434,10 +434,10 @@ priv fn list_current(rows: Vec<ListRow>) -> u64 {
 }
 
 /// The sign of the most important state of a row.
-priv fn list_sign(m: Marks) -> (str, St) {
+priv fn App.list_sign(app: App, m: Marks) -> (str, St) {
     if m.permit { return ("!", St { ink: .Warn, bold: true }) }
     if m.question { return ("?", St { ink: .Warn, bold: true }) }
-    if m.working { return ("⠹", St { ink: .Accent }) }
+    if m.working { return (app.spinner(), St { ink: .Accent }) }
     if m.failed { return ("✗", St { ink: .Danger }) }
     if m.queued { return ("⋮", dim()) }
     if m.stopped { return ("■", dim()) }
@@ -459,7 +459,9 @@ priv fn list_age(ms: u64) -> (str, u64) {
 priv fn App.list_line(mut app: App, r: ListRow, width: u64, selected: bool, last: bool) -> Line {
     let wide = width >= LIST_DETAIL_FROM
     let l = line(if r.current { "▌" } else { " " }, St { ink: .Accent, bold: true })
-    let (state, state_st) = list_sign(r.marks)
+    let (state, state_st) = app.list_sign(r.marks)
+    // Only rows that are drawn come here; under a window the mark stands still.
+    if r.marks.working && !r.marks.permit && !r.marks.question && !app.window_open() { app.spin() }
     let strong = r.current || (r.marks.unread > 0 && r.marks.fresh)
     let name_st = St { bold: strong }
     if r.kind == .Folder {

@@ -118,6 +118,7 @@ pub fn run(
     let input: Vec<terminal.Event> = []
     let status: i32 = 0
     let quit = false
+    let titled = ""
 
     while !quit && h.is_tty() {
         app.set_now(h.now() / 1_000_000)
@@ -141,7 +142,12 @@ pub fn run(
         if app.wake_ms() > 0 && h.now() / 1_000_000 >= app.wake_ms() { rt.mark_dirty() }
         if rt.is_dirty() {
             app.theme.setup(mut rt)
-            rt.set_title(app.title())
+            // The runtime writes the title every time it is set.
+            let title = app.title()
+            if title != titled {
+                rt.set_title(title)
+                titled = move title
+            }
             let _ = rt.render(h.now(), |mut v| { app.draw(mut v) })
             if !rt.flush(mut h) {
                 status = 1

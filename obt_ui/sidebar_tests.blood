@@ -42,13 +42,13 @@ test "main view: agent list beside or behind a key, status at the bottom" {
         assert screen.contains("Message Tester")
         if s.cols >= 90 {
             assert screen.contains("Filter…")
-            assert screen.contains("⠹ @ Release Bot")
+            assert screen.contains("⠋ @ Release Bot")
             assert screen.contains("model-x")
         } else {
             assert !screen.contains("Release Bot")
             let _ = ctrl(mut app, 'l')
             let list = draw(mut t, mut app)
-            assert list.contains("⠹ @ Release Bot") && list.contains("3")
+            assert list.contains("⠋ @ Release Bot") && list.contains("3")
             press(mut app, terminal.KEY_DOWN)
             press(mut app, terminal.KEY_ENTER)
             assert app.current == on("a2") && app.panel == .None
@@ -98,7 +98,7 @@ test "the list of the 100x30 mock-up" {
         " ? @ Invoice Checker Flash 9m",
         " ! @ Release Helper Sonnet 2m",
         " ▾ Pinned",
-        " ⠹ # Launch room            3 ▸",
+        " ⠋ # Launch room            3 ▸",
         "   @ Daily Planner Sonnet",
         " ▾ Product                  2",
         "   # Pricing page           ·",
@@ -109,13 +109,13 @@ test "the list of the 100x30 mock-up" {
         " ▾ Operations               !",
         " ! @ Release Helper Sonnet    ▾",
         "▌!   ├ Fix flaky deploy    2m",
-        " ⠹   ├ Changelog 0.4",
+        " ⠋   ├ Changelog 0.4",
         "     ├ Rollback plan        3",
         "     └ … 4 more threads",
         " ? @ Invoice Checker Flash",
         "   @ Log Watcher Flash      ·",
         " ▸ Operations / Backups     1",
-        " ▸ Research               ⠹ 3",
+        " ▸ Research               ⠋ 3",
         " ▾ No folder",
         "   @ Translator Polish Sonnet",
         "   @ Translator Ger… Sonnet ·",
@@ -134,7 +134,7 @@ test "the wide list of the 80x24 mock-up shows the last message or step" {
         " ? @ Invoice Checker Flash         Main                                    9m",
         " ! @ Release Helper Sonnet         Fix flaky deploy                        2m",
         " ▾ Pinned",
-        " ⠹ # Launch room                   3 working · Copy Helper Sonnet: Reading… 3 ▸",
+        " ⠋ # Launch room                   3 working · Copy Helper Sonnet: Reading… 3 ▸",
         "   @ Daily Planner Sonnet          Your plan for Monday is ready.",
         " ▾ Product                                                                  2",
         "   # Pricing page                  Market Scout Flash: Both start at 12 EU… ·",
@@ -145,7 +145,7 @@ test "the wide list of the 80x24 mock-up shows the last message or step" {
         " ▾ Operations                                                               !",
         " ! @ Release Helper Sonnet         The release is ready to go.                ▾",
         "▌!   ├ Fix flaky deploy            needs your approval                     2m",
-        " ⠹   ├ Changelog 0.4               git log",
+        " ⠋   ├ Changelog 0.4               git log",
         "     ├ Rollback plan               Three steps, none needs downtime.        3",
         "     └ … 4 more threads",
         " ? @ Invoice Checker Flash         Which month do you mean?",
@@ -165,13 +165,13 @@ test "the list of the 60x15 mock-up" {
         " ? @ Invoice Checker Flash                             9m",
         " ! @ Release Helper Sonnet                             2m",
         " ▾ Pinned",
-        " ⠹ # Launch room                                        3 ▸",
+        " ⠋ # Launch room                                        3 ▸",
         "   @ Daily Planner Sonnet",
         " ▸ Product                                              2",
         " ▾ Operations                                           !",
         " ! @ Release Helper Sonnet                                ▾",
         "▌!   ├ Fix flaky deploy                                2m",
-        " ⠹   ├ Changelog 0.4",
+        " ⠋   ├ Changelog 0.4",
         "   ↓ 12 more · 2 new",
     ]
 }
@@ -236,6 +236,7 @@ test "the selection stays on its row when the list changes around it" {
 
 test "the group of what waits keeps its height while the user moves in the list" {
     let app = tree_demo()
+    list_nobody_works(mut app)
     app.set_now(10_000)
     app.layout = Layout { cols: 100, rows: 30, body_x: 34, body_w: 65, body_h: 29 }
     let _ = list_text(mut app, 32, 28)
@@ -270,6 +271,7 @@ priv fn row_at(rows: Vec<str>, needle: str) -> u64 {
 
 test "the age of what waits changes by itself" {
     let app = tree_demo()
+    list_nobody_works(mut app)
     app.set_now(5_000)
     let _ = list_text(mut app, 32, 28)
     // Both ages turn over in a minute.
@@ -481,4 +483,101 @@ test "connecting, offline and empty are three different lists" {
     app.apply(.Agents([]))
     let empty = list_text(mut app, 32, 20)
     assert empty.contains(" No agents on this server yet.")
+}
+
+/// Without marks that move, so that only other reasons to draw again are left.
+priv fn list_nobody_works(mut app: App) {
+    app.apply(.TurnCompleted(on("scoutf"), "completed"))
+    for i in 0..app.channels.len() { app.channels[i].active_tasks = 0 }
+    let threads = app.threads.get(on("release").owner_key()) catch { std.NotFound { .. } => [] }
+    let quiet: Vec<obt_model.Thread> = []
+    for t in threads {
+        let t = t.clone()
+        t.state = .Idle
+        quiet.push(move t)
+    }
+    app.apply(.Threads(on("release"), quiet))
+}
+
+test "the mark of what works turns with the clock of the conversation, and only it is written" {
+    let t = tui.TestApp.new<u8>(120, 40)
+    let app = tree_demo()
+    app.set_now(10_000)
+    let first = draw(mut t, mut app)
+    let mark = tui.kit.spinner_glyph(40)
+    assert first.contains("$mark # Launch room") && first.contains("$mark   ├ Changelog 0.4") && first.contains("$mark 3")
+    assert app.wake_ms() == 10_250
+    let _ = draw(mut t, mut app)
+    assert t.ansi_len() == 0
+
+    app.set_now(10_250)
+    let second = draw(mut t, mut app)
+    assert second == first.replace(mark, tui.kit.spinner_glyph(41))
+    assert t.ansi_len() > 0 && t.ansi_len() < 200
+    assert app.wake_ms() == 10_500
+}
+
+test "marks out of sight ask for no frames" {
+    let t = tui.TestApp.new<u8>(120, 40)
+    let app = tree_demo()
+    app.set_now(10_000)
+    app.apply(.InputResolved(on("release"), "\"f1\""))
+    let _ = draw(mut t, mut app)
+    assert app.wake_ms() == 10_250
+    // Under a window, in a hidden list and without a connection.
+    let _ = app.open_palette(.All)
+    let _ = draw(mut t, mut app)
+    assert app.wake_ms() == 0 || app.wake_ms() > 10_250
+    press(mut app, terminal.KEY_ESCAPE)
+    let _ = draw(mut t, mut app)
+    assert app.wake_ms() == 10_250
+    let _ = app.perform(.ToggleSidebar)
+    let _ = draw(mut t, mut app)
+    assert app.wake_ms() == 0 || app.wake_ms() > 10_250
+    let _ = app.perform(.ToggleSidebar)
+    app.apply(.Offline("test", 100))
+    let still = draw(mut t, mut app)
+    assert still.contains("· # Launch room") && (app.wake_ms() == 0 || app.wake_ms() > 10_250)
+
+    // Rows below the last visible one do not count.
+    let low = tui.TestApp.new<u8>(120, 10)
+    let small = online()
+    let many: Vec<obt_model.Agent> = []
+    for i in 0..30 { many.push(agent("a$i", "Agent $i")) }
+    many[29].busy = true
+    small.apply(.Agents(many))
+    small.set_now(10_000)
+    assert !draw(mut low, mut small).contains("Agent 29") && small.wake_ms() == 0
+}
+
+test "the turning mark neither delays an approval nor moves what is clicked and marked" {
+    let t = tui.TestApp.new<u8>(120, 40)
+    let app = online()
+    app.apply(.Agents([agent("a1", "Tester"), busy_agent("a2", "Release Bot")]))
+    app.apply(approval("a1", "ls"))
+    app.set_now(10_000)
+    let row = row_of(draw(mut t, mut app), "Release Bot").to_u32()
+    let at = app.cards.since_ms
+    let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 6, row, mods: 0 }, b"")
+    for i in 1..5 {
+        app.set_now(10_000 + i * 250)
+        let _ = draw(mut t, mut app)
+        assert app.wake_ms() == app.now_ms + 250
+        assert app.cards.since_ms == at
+    }
+    // Pressed on one step of the mark and let go on another, it is the same row.
+    let _ = app.on_event(terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 6, row, mods: 0 }, b"")
+    assert app.current == on("a2")
+    app.switch_to(on("a1"))
+    let _ = draw(mut t, mut app)
+    app.set_now(app.now_ms + 1200)
+    let _ = draw(mut t, mut app)
+    let _ = ctrl(mut app, 'y')
+    assert has(sent_commands(mut app), "approval 7 true")
+}
+
+priv fn busy_agent(id: str, name: str) -> obt_model.Agent {
+    let a = agent(id, name)
+    a.busy = true
+    a
 }

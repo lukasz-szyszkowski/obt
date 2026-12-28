@@ -41,7 +41,7 @@ test "what waits and what works keeps the colour of its state" {
     let permit = kind_row(mut app, "Fix flaky deploy")
     assert kind_is(permit.spans, "!", .Warn)
     let working = kind_row(mut app, "Changelog")
-    assert kind_is(working.spans, "⠹", .Accent)
+    assert kind_is(working.spans, "⠋", .Accent)
     let unread = kind_row(mut app, "Rollback plan")
     assert kind_is(unread.spans, "3", .Accent)
 }

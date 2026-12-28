@@ -36,10 +36,9 @@ priv fn App.activity_row(mut app: App, c: u64, width: u64) -> Line {
         l.add(if permit { "! " } else { "? " }, St { ink: .Warn, bold: true })
         l.add(if permit { "Waiting for your approval" } else { "Waiting for your answer" }, St { ink: .Warn, bold: true })
     } else {
-        let online = app.link == .Online
         // The spinner and the clock move while they are on screen.
-        if online && !app.covered() { app.redraw_at(app.now_ms + 250) }
-        l.add(if online { "${tui.kit.spinner_glyph(app.now_ms / 250)} " } else { "· " }, St { ink: .Accent, bold: true })
+        if !app.covered() { app.spin() }
+        l.add("${app.spinner()} ", St { ink: .Accent, bold: true })
         l.add("Working", St { ink: .Accent, bold: true })
     }
     l.add(" · ${duration_text(seconds)}", dim())
