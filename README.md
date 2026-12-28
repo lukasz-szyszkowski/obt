@@ -112,23 +112,19 @@ Most terminals keep Cmd+P for themselves. To send it as Ctrl+P (these settings a
 | Memory after start, one more server watched | 25.6 MiB | not measured yet |
 | Memory after 21.5 minutes, one more server watched | about 19 MiB | not measured yet |
 | Memory after several server switches | 23–25 MiB | not measured yet |
-| Memory after 37 minutes of running | not measured yet | 12.9 MiB |
-| Memory after 14 minutes, an agent working meanwhile | not measured yet | 17.0 MiB |
+| Memory after 3.5 minutes of opening threads and scrolling | not measured yet | 13.3 MiB |
 | CPU time while idle | 0.01 s over 70 s | not measured yet |
 | CPU time while idle, one more server watched | 0.01 s over 2 minutes | not measured yet |
 | CPU time over 21.5 minutes, one more server watched | 0.10 s | not measured yet |
-| CPU time over 37 minutes of running | not measured yet | 3 s (about 0.14 % on average) |
-| CPU time over 14 minutes, an agent working meanwhile | not measured yet | 6 s (about 0.7 % on average) |
+| CPU time over 3.5 minutes of opening threads and scrolling | not measured yet | 5 s (about 2.3 % on average) |
 | Chat ready after start | about 2 s | not measured yet |
 | Program size | 4.5 MiB | 5.2 MiB |
 | Package size (`tar.gz`) | 2.3 MiB | 2.5 MiB |
 
 How these were measured:
 
-- **macOS memory, CPU time and start:** an Apple Silicon Mac, with `obt` signed in to a live server. The servers had up to 22 agents. The rows with one more server watched are from build `5d654fc`.
-- **Linux memory and CPU time:** two `ps -o rss,time,etime` readings on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM).
-  - 37 minutes: a build older than `5a49c74`. It is not known whether the program was idle during that time.
-  - 14 minutes: build `5a49c74`.
+- **macOS memory, CPU time and start:** an Apple Silicon Mac, with `obt` signed in to a live server. The servers had up to 22 agents. The rows with one more server watched are from build `5d654fc`. These measurements are from builds older than 0.0.3.
+- **Linux memory and CPU time:** one `ps -o rss,time,etime` reading of version 0.0.3 on an old x86_64 MacBook Air with Linux (i5-3427U, no AVX2, 3.7 GB RAM). The system had transparent huge pages set to `always`. `obt` turns them off for itself, because older builds grew past 30 MB there.
 - **Sizes:** file sizes. Programs are release builds as `build.sh` makes them. Packages are the release archives, with the program, the license and the README.
 
 ## Packages
