@@ -135,3 +135,229 @@ test "freed memory goes back once, some time after a conversation is left" {
     app.set_now(due)
     assert app.tidy_due() && !app.tidy_due() && app.tidy_wake_ms() == 0
 }
+
+/// A conversation as agents write them: prose, lists, code and tables of uneven height, with
+/// every line telling which message it is.
+priv fn essays(from: u64, to: u64) -> Vec<obt_model.Message> {
+    let out: Vec<obt_model.Message> = []
+    for i in from..to {
+        let text = if i % 4 == 0 { "question $i" } else { "## Part $i\n" }
+        if i % 4 != 0 {
+            for k in 0..(i * 7) % 5 + 1 { text.push("\nprose $i.$k ${"with **some** longer words here ".repeat((i + k) % 6 + 1)}\n") }
+        }
+        if i % 4 == 2 {
+            text.push("\n```sh\n")
+            for k in 0..(i * 5) % 17 { text.push("run $i.$k\n") }
+            text.push("```\n")
+        }
+        if i % 4 == 3 {
+            text.push("\n| name | size of $i |\n|---|---|\n")
+            for k in 0..(i * 3) % 13 { text.push("| cell $i.$k | $k |\n") }
+        }
+        out.push(msg("m$i", if i % 4 == 0 { .User } else { .Assistant }, text))
+    }
+    out
+}
+
+/// The conversation on screen without its last rows, which other things take.
+priv fn body(screen: str, rows: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for l in screen.lines() {
+        if n > 0 && n <= rows {
+            // The list beside it changes on its own.
+            let at = l.find_from("│", 0) ?? 0
+            out.push(l[at..l.len()].clone())
+        }
+        n += 1
+    }
+    out
+}
+
+/// The message at the top of the screen and how far its first line is above it.
+priv fn top_of(app: App) -> (str, i64) {
+    let c = app.chat_index(app.current) ?? 0
+    let offset = app.chats[c].view_offset(app.view_h.to_i64())
+    let row = app.chats[c].list.seek(offset).row
+    (app.chats[c].entries[row].msg.id.clone(), offset - app.chats[c].list.top(row))
+}
+
+test "a scrolled view of uneven messages stands still while things change around it" {
+    for up in [1u64, 3, 9, 20, 45, 70] {
+        let t = tui.TestApp.new<u8>(100, 30)
+        let app = online()
+        app.apply(page("a1", essays(100, 200), "c100", false))
+        let _ = draw(mut t, mut app)
+        for _ in 0..up {
+            press(mut app, terminal.KEY_PAGE_UP)
+            let _ = draw(mut t, mut app)
+        }
+        app.scroll(-7)
+        let before = body(draw(mut t, mut app), 18)
+        let at = top_of(app)
+
+        app.apply(.TurnStarted(on("a1"), "t1"))
+        let steps: Vec<obt_model.Step> = []
+        for i in 0..12u64 {
+            steps.push(obt_model.Step { call_id: "$i", detail: "make part $i", error: "" })
+            app.apply(.TurnSteps(on("a1"), steps.clone()))
+            assert body(draw(mut t, mut app), 18) == before
+        }
+        for i in 0..12u64 {
+            app.apply(delta("a1", "m200", "more words of the answer\n\n", 2 + i))
+            assert body(draw(mut t, mut app), 18) == before
+        }
+        app.apply(.TurnCompleted(on("a1"), "completed"))
+        app.apply(page("a1", essays(155, 205), "c155", false))
+        // Several events between two frames, as while the wheel turns.
+        app.scroll(5)
+        app.apply(page("a1", essays(155, 206), "c155", false))
+        app.scroll(-5)
+        let gone = top_of(app)
+        assert "$up ${gone.0} ${gone.1}" == "$up ${at.0} ${at.1}"
+        assert body(draw(mut t, mut app), 18) == before
+        app.apply(page("a1", essays(50, 100), "c50", true))
+        assert body(draw(mut t, mut app), 18) == before
+        let now = top_of(app)
+        assert now.0 == at.0 && now.1 == at.1
+
+        // Down and up again by the same number of lines ends at the same place.
+        for dy in [-40i64, 40, 3, -3, -200, 200] {
+            app.scroll(dy)
+            let _ = draw(mut t, mut app)
+        }
+        let back = top_of(app)
+        assert up < 9 || (back.0 == at.0 && back.1 == at.1)
+    }
+}
+
+test "another width leaves the same message at the top" {
+    for up in [2u64, 9, 20, 45] {
+        let t = tui.TestApp.new<u8>(100, 30)
+        let app = online()
+        app.apply(page("a1", essays(100, 200), "c100", false))
+        let _ = draw(mut t, mut app)
+        for _ in 0..up {
+            press(mut app, terminal.KEY_PAGE_UP)
+            let _ = draw(mut t, mut app)
+        }
+        let at = top_of(app)
+        for cols in [140u16, 100, 95, 100] {
+            t = tui.TestApp.new<u8>(cols, 30)
+            let _ = draw(mut t, mut app)
+            assert top_of(app).0 == at.0
+        }
+    }
+}
+
+test "opened steps, taller than anyone guessed, do not pull the view to the end" {
+    for up in [25i64, 40, 55, 70, 85, 100, 115, 130] {
+        let t = tui.TestApp.new<u8>(100, 30)
+        let app = online()
+        let messages = essays(100, 140)
+        app.apply(page("a1", messages.clone(), "c100", false))
+        for n in 0..3u64 {
+            app.apply(.TurnStarted(on("a1"), "t$n"))
+            let steps: Vec<obt_model.Step> = []
+            for i in 0..45u64 { steps.push(obt_model.Step { call_id: "$i", detail: "make part $n.$i", error: "" }) }
+            app.apply(.TurnSteps(on("a1"), move steps))
+            let answer = msg("done$n", .Assistant, "done $n")
+            answer.turn_id = "t$n"
+            messages.push(move answer)
+            app.apply(page("a1", messages.clone(), "c100", false))
+            app.apply(.TurnCompleted(on("a1"), "completed"))
+            let _ = app.perform(.Expand("steps:t$n"))
+        }
+        let _ = app.perform(.ScrollEnd)
+        let _ = draw(mut t, mut app)
+        app.scroll(0 - up)
+        let before = body(draw(mut t, mut app), 18)
+        let at = top_of(app)
+        app.scroll(9)
+        app.scroll(-9)
+        assert body(draw(mut t, mut app), 18) == before
+        // Another width guesses every height again.
+        t = tui.TestApp.new<u8>(98, 30)
+        let _ = draw(mut t, mut app)
+        let now = top_of(app)
+        assert "$up ${now.0} ${now.1}" == "$up ${at.0} ${at.1}"
+    }
+}
+
+test "text selected in a scrolled view stays selected while messages arrive" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.apply(page("a1", essays(100, 200), "c100", false))
+    let _ = draw(mut t, mut app)
+    for _ in 0..20u64 {
+        press(mut app, terminal.KEY_PAGE_UP)
+        let _ = draw(mut t, mut app)
+    }
+    let _ = hand(mut app, terminal.MOUSE_PRESS, (60, 4))
+    let _ = hand(mut app, terminal.MOUSE_DRAG, (70, 15))
+    let _ = hand(mut app, terminal.MOUSE_RELEASE, (70, 15))
+    let _ = draw(mut t, mut app)
+    let text = app.selected_text()
+    let before = body(draw(mut t, mut app), 18)
+    assert text.lines().len() > 3
+    for i in 0..6u64 { app.apply(delta("a1", "m200", "more words\n\n", 2 + i)) }
+    app.apply(page("a1", essays(50, 100), "c50", true))
+    assert body(draw(mut t, mut app), 18) == before && app.selected_text() == text
+    // Also once the selected messages are far away.
+    for _ in 0..30u64 {
+        app.scroll(-40)
+        let _ = draw(mut t, mut app)
+    }
+    assert app.selected_text() == text
+}
+
+priv fn side(id: str) -> obt_model.ChatRef {
+    obt_model.ChatRef { kind: .Agent, owner_id: "a1", thread_id: id.clone() }
+}
+
+priv fn side_page(id: str, from: u64, to: u64) -> obt_model.Event {
+    .PageLoaded(obt_model.Page { chat: side(id), active_turn_id: "", revision: 1, messages: numbered(from, to), older_cursor: "", older: false, turn_age_ms: 0 })
+}
+
+test "what the host cannot send again stays, up to a higher bound" {
+    let t = tui.TestApp.new<u8>(100, 30)
+    let app = online()
+    app.switch_to(side("k1"))
+    // This host has no older pages of threads.
+    for i in 0..40u64 { app.apply(side_page("k1", i * 10, i * 10 + 50)) }
+    let _ = draw(mut t, mut app)
+    let c = app.chat_at(side("k1"))
+    assert app.chats[c].entries.len() == 440
+    for i in 2..12u64 {
+        app.switch_to(side("k$i"))
+        app.apply(side_page("k$i", 0, 50))
+    }
+    assert app.chats[c].entries.len() == 440
+    app.switch_to(side("k1"))
+    app.apply(side_page("k1", 400, 450))
+    assert app.chats[c].entries.len() == 450
+
+    for i in 45..400u64 { app.apply(side_page("k1", i * 10, i * 10 + 50)) }
+    assert app.chats[c].entries.len() <= 1000 && draw(mut t, mut app).contains("message number 4039")
+    for i in 20..80u64 {
+        app.switch_to(side("k$i"))
+        app.apply(side_page("k$i", 0, 50))
+    }
+    let all: u64 = 0
+    for chat in app.chats { all += chat.entries.len() }
+    assert all < 2300
+}
+
+test "a channel, and a thread of a host with older pages, start over like any conversation" {
+    let app = crew()
+    app.apply(.Supports(cmd_features(true)))
+    let thread = side("k1")
+    for chat in [crew_room(), thread] {
+        app.switch_to(chat)
+        for i in 0..40u64 {
+            app.apply(.PageLoaded(obt_model.Page { chat: chat.clone(), active_turn_id: "", revision: 1, messages: numbered(i * 10, i * 10 + 50), older_cursor: "c$i", older: false, turn_age_ms: 0 }))
+            assert app.chats[app.chat_at(chat)].entries.len() <= 250
+        }
+        assert !app.chats[app.chat_at(chat)].older_cursor.is_empty()
+    }
+}

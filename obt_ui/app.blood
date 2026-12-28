@@ -8,6 +8,8 @@ const QUEUED_CUT: u64 = 400
 const SPIN_MS: u64 = 250
 /// This many conversations opened last keep their messages.
 const CHATS_KEPT: u64 = 4
+/// So many messages in all stay of the other conversations whose host cannot send them again.
+const LONE_MESSAGES: u64 = 2000
 /// Freed memory goes back to the system this long after, so that one pass serves many changes.
 const TIDY_MS: u64 = 3000
 
@@ -485,7 +487,7 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
     if app.current != chat && app.chat_index(app.current) is .Some(old) {
         app.chats[old].forget_all()
         // Of a long one only the end stays: OpenChat loads it again on return.
-        if app.chats[old].entries.len() > 200 { app.reset_history(old) }
+        if app.chats[old].entries.len() > 200 && app.comes_back(app.current) { app.reset_history(old) }
         app.tidy_later()
     }
     app.current = chat.clone()
@@ -504,14 +506,29 @@ pub fn App.switch_to(mut app: App, to: obt_model.ChatRef) {
 priv fn App.drop_old_chats(mut app: App) {
     if app.link != .Online { return }
     let from = app.opened.len().saturating_sub(CHATS_KEPT)
-    for i in 0..app.chats.len() {
-        if !app.chats[i].loaded || app.chats[i].chat.is_draft() || app.chats[i].chat == app.current { continue }
-        let recent = false
-        for k in from..app.opened.len() {
-            if app.opened[k] == app.chats[i].chat { recent = true }
+    let kept: Vec<obt_model.ChatRef> = []
+    let room = LONE_MESSAGES
+    let k = app.opened.len()
+    while k > 0 {
+        k -= 1
+        let stays = k >= from
+        if !app.comes_back(app.opened[k]) && app.chat_index(app.opened[k]) is .Some(i) {
+            let n = app.chats[i].entries.len()
+            if n <= room { stays = true }
+            room = room.saturating_sub(n)
         }
-        if !recent { app.reset_history(i) }
+        if stays { kept.push(app.opened[k].clone()) }
     }
+    for i in 0..app.chats.len() {
+        if !app.chats[i].loaded || app.chats[i].chat.is_draft() || kept.contains(app.chats[i].chat) { continue }
+        app.reset_history(i)
+    }
+}
+
+/// Whether the host sends the older messages of a conversation when asked. Not every host does for
+/// the threads of an agent: what is read of those is here only.
+priv fn App.comes_back(app: App, chat: obt_model.ChatRef) -> bool {
+    !chat.is_agent() || chat.is_main() || app.features.older_pages
 }
 
 /// Forgets the messages up to the last one, which the list shows, and those not sent yet.

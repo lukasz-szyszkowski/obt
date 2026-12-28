@@ -288,7 +288,7 @@ priv fn only_deco(l: Line) -> bool {
 }
 
 /// The selected text as its author wrote it: no frames, markers, indents or breaks added here.
-priv fn App.selected_text(mut app: App) -> str {
+fn App.selected_text(mut app: App) -> str {
     let .Some(range) = app.select_range() else { return "" }
     let .Some(c) = app.chat_index(app.current) else { return "" }
     let out: Vec<str> = []

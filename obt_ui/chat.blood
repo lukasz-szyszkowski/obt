@@ -8,6 +8,9 @@ namespace obt_ui
 /// Above this many messages, while at the end, the oldest are released.
 const TRIM_ABOVE: u64 = 200
 const TRIM_TO: u64 = 100
+/// The same for messages the host cannot send again.
+const LONE_ABOVE: u64 = 1000
+const LONE_TO: u64 = 800
 /// This many messages above and below the screen keep formatted lines, which take several times
 /// more memory than the text. Others are formatted again when revisited.
 const CACHE_AROUND: u64 = 8
@@ -507,7 +510,8 @@ pub fn Chat.view_offset(c: Chat, vh: i64) -> i64 {
 priv fn Chat.show_from(mut c: Chat, y: i64, vh: i64) {
     let at = std.num.max<i64>(y, 0)
     let row = c.list.seek(at).row
-    let covered: i64 = 0
+    // The part of the first message above the view covers nothing of it.
+    let covered = c.list.top(row) - at
     while row < c.entries.len() && covered <= vh + 1 {
         let _ = c.ensure(row, c.width, c.wm)
         covered += c.list.height(row)
@@ -826,8 +830,11 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
     let first = if messages.len() > 0 { messages[0].id.clone() } else { "" }
     let keep = c.entries.len()
     let joined = false
-    // A conversation that grew long while it was followed starts over from the page.
-    let too_long = c.entries.len() > TRIM_ABOVE && c.list.is_following_tail() && c.floor == 0 && !c.older_asked()
+    // A conversation that grew long while it was followed starts over from the page, when the host
+    // can send again what came before it.
+    let at_end = c.list.is_following_tail() && c.floor == 0
+    let too_long = c.entries.len() > TRIM_ABOVE && at_end && !c.older_asked() && !older_cursor.is_empty()
+    let lone = older_cursor.is_empty() && c.older_cursor.is_empty()
     if c.loaded && !first.is_empty() && !too_long {
         for i in 0..c.entries.len() {
             if !c.entries[i].pending && c.entries[i].msg.id == first {
@@ -913,7 +920,17 @@ pub fn Chat.apply_page(mut c: Chat, move page: obt_model.Page, width: u64, vh: i
         }
     }
 
-    c.entries = move entries
+    if lone && at_end && entries.len() > LONE_ABOVE {
+        // The page itself always comes again.
+        let drop = std.num.min<u64>(entries.len() - LONE_TO, keep)
+        let i: u64 = 0
+        for e in move entries {
+            if i >= drop || e.pending { c.entries.push(move e) }
+            i += 1
+        }
+    } else {
+        c.entries = move entries
+    }
     c.revision = revision
     c.loaded = true
     if active_turn_id.is_empty() {
@@ -1072,6 +1089,7 @@ pub fn Chat.scroll(mut c: Chat, dy: i64, width: u64, wm: ui.tokens.WidthMethod, 
             got += c.list.height(row)
         }
     } else {
+        got = c.list.top(row) - offset
         while row < c.entries.len() && got < need + vh {
             let _ = c.ensure(row, width, wm)
             got += c.list.height(row)
